@@ -2444,4 +2444,82 @@ mod tests {
 
         server_handle.abort();
     }
+
+    #[tokio::test]
+    async fn reap_skips_active_artifact_until_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MsConfig {
+            data_root: dir.path().to_path_buf(),
+            runtime_dir: dir.path().join("run"),
+            delete_models_on_complete: true,
+            keep_top_n_models: 1,
+            ..Default::default()
+        };
+        let db = Db::open(cfg.db_path()).unwrap();
+        let hw = ms_core::types::HardwareProfile {
+            id: "hw-test".into(),
+            hostname: "localhost".into(),
+            detected_at: "2026-01-01T00:00:00Z".into(),
+            cpu_model: "test".into(),
+            cpu_cores: 8,
+            ram_bytes: 64 * GIB,
+            rapl_readable: false,
+            docker_root_dir: None,
+            docker_root_free_bytes: None,
+            docker_root_on_root_fs: false,
+            data_root_free_bytes: Some(500 * GIB),
+            devices: vec![],
+        };
+        let st = Arc::new(DaemonState::new(cfg.clone(), db, hw, vec![]));
+
+        let art_id = "art-terminal-reap";
+        let art_dir = cfg.models_cache_dir().join(art_id);
+        fs::create_dir_all(&art_dir).unwrap();
+        let weight_path = art_dir.join("model.gguf");
+        fs::write(&weight_path, vec![1u8; 4096]).unwrap();
+
+        st.db
+            .upsert_model(ms_core::types::ModelRecord {
+                id: "org/m1".into(),
+                display_name: "m1".into(),
+                source_spec: "org/m1".into(),
+                priority: 100,
+                status: ms_core::types::ModelStatus::Completed,
+                error_message: None,
+                added_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .await
+            .unwrap();
+        st.db
+            .upsert_artifact(ArtifactRecord {
+                id: art_id.into(),
+                model_id: "org/m1".into(),
+                hf_repo: "org/m1".into(),
+                hf_commit_sha: "abc".into(),
+                filename: "model.gguf".into(),
+                shard_files: vec![],
+                quantization: "Q4_K_M".into(),
+                format: ArtifactFormat::Gguf,
+                size_bytes: 4096,
+                sha256: None,
+                local_path: Some(weight_path.to_string_lossy().into_owned()),
+                gguf_meta: None,
+                fetched_at: Some("2026-01-01T00:00:00Z".into()),
+            })
+            .await
+            .unwrap();
+
+        // While active_artifact_id still points at the finished artifact, reap protects it
+        *st.active_artifact_id.write().await = Some(art_id.into());
+        let (deleted_while_active, _) = reap_unreferenced_models(&st, None).await.unwrap();
+        assert_eq!(deleted_while_active, 0);
+        assert!(weight_path.exists());
+
+        // Once active_artifact_id is cleared on terminal transition, reap deletes it immediately
+        *st.active_artifact_id.write().await = None;
+        let (deleted_after_clear, freed) = reap_unreferenced_models(&st, None).await.unwrap();
+        assert_eq!(deleted_after_clear, 1);
+        assert_eq!(freed, 4096);
+        assert!(!weight_path.exists());
+    }
 }

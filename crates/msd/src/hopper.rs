@@ -1266,6 +1266,7 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
             .unwrap_or(false);
         if became_terminal {
             warm_stage = None;
+            *st.active_artifact_id.write().await = None;
             if let Some(inf) = warm_inf.take() {
                 st.set_phase(ActivePhase::TearingDown {
                     config_id: inf.config_id.clone(),
