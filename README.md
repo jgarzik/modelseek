@@ -1,176 +1,223 @@
 # ModelSeek
 
-**ModelSeek** is a local-first, autonomous qualification harness for evaluating coding LLMs on your own Linux hardware using real multi-step coding agents ([OpenCode](https://github.com/anomalyco/opencode)).
+[![CI](https://github.com/jgarzik/modelseek/actions/workflows/ci.yml/badge.svg)](https://github.com/jgarzik/modelseek/actions/workflows/ci.yml)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](Cargo.toml)
+[![Rust](https://img.shields.io/badge/rust-edition%202024-orange.svg)](Cargo.toml)
 
-Instead of measuring static token completion benchmarks, ModelSeek runs candidate models end-to-end as autonomous coding agents across isolated Docker sandboxes, grades produced `git diff` patches independently against hidden tests, and ranks `(model, quantization, accelerator, context, runtime)` configurations by accuracy, throughput, and weighted productivity.
+> Find out which local coding LLM actually ships working code on **your** hardware — autonomously, safely, and end-to-end.
 
----
+Public benchmarks measure single-shot code snippets on datacenter clusters. They don't tell you whether a quantized model running at full coding context on your own GPU or workstation can navigate a real repository, invoke tools reliably, recover from compiler errors, and avoid infinite loops inside a real coding agent.
 
-## Key Features
-
-- **3-Container Security & Isolation Boundary** (zero-`sudo` via the `docker` group):
-  1. **Inference Container**: runs `llama-server` (`cpu`, `gpu:nvidia` CUDA, or `gpu:intel` Vulkan) with read-only weight mounts and `--read-only` rootfs.
-  2. **Agent Sandbox Container**: ephemeral `--network none --read-only` container running OpenCode against a clean copy of the task repo. Its only egress is a Unix domain socket bridged via `ms-bridge` to `msd`'s in-process OpenAI telemetry proxy.
-  3. **Independent Evaluator Container**: fresh base repo + agent `git diff` patch + read-only `/hidden` test suite. The agent never sees or can tamper with hidden tests.
-- **Live Qualification Hopper (`msd` + `msc`)**:
-  - Auto-spawned background daemon (`msd`) communicating over `$XDG_RUNTIME_DIR/modelseek/msd.sock` with SQLite WAL persistence, crash recovery, and idle auto-shutdown.
-  - Add models mid-campaign (`msc add`); newly added configs preempt into Stage-1 smoke checks at stage boundaries so broken models fail fast in minutes while strong contenders advance.
-  - All read-only queries (`status`, `leaderboard`, `runs`, `inspect`, `logs`, `report`) work instantaneously both mid-run and offline when `msd` is stopped.
-- **Staged Progressive Elimination**:
-  - **Stage 0 (Static Feasibility)**: parses GGUF metadata headers / Hugging Face `config.json` to compute exact KV-cache memory and auto-fit the largest viable context window per device (`skipped:vram_oom` / `skipped:ram_oom` before downloading).
-  - **Stage 1 (L1 Agent Gate, 8 tasks)**: verifies core tool calling, file editing, shell execution, and error recovery (`fail_fast_failures = 2`). Failing configs are marked `DISQUALIFIED` and cannot outrank qualified models regardless of `tok/s`.
-  - **Stage 2 (L2 Engineering Fundamentals, 12 tasks)**: deterministic Rust, C, and x86-64 assembly tasks (data structures, binary parsing, concurrency, debugging, optimization, CLI spec, test authoring).
-  - **Stage 3 (L3 External Repos)**: bring your own real-world offline repositories via `msc suite add <dir>`, evaluated across repeats for top-K finalists.
-- **High-Precision Telemetry & Loop Hardening**:
-  - In-process OpenAI SSE proxy records per-turn TTFT, prefill/decode `tok/s`, token counts, tool-call validity, and enforces identical-call, consecutive non-mutating tool, and per-level turn loop guards.
-  - 1 Hz host/container sampler records peak RAM, VRAM (NVML), inference RSS, swap delta, and RAPL energy where readable.
-- **Strict Disk & `/` Filesystem Hygiene**:
-  - Zero Docker named or anonymous volumes; all containers run `--read-only` as host `uid:gid` with ephemeral bind-mounts under `~/.local/share/modelseek/work/` cleaned up via RAII guards.
-  - Refuses to store data on `/` by default; auto-deletes unreferenced model weights after a qualification finishes (keeping the current Pareto champion cached) and compresses finished run logs with `zstd`.
+**ModelSeek** is a local-first, autonomous qualification harness built in Rust. Throw candidate Hugging Face models or local GGUFs into its live queue (`msc add ... --quant best`), walk away, and come back to an objective, Pareto-ranked leaderboard showing which `(model, quantization, accelerator, context)` combination delivers the highest real-world coding accuracy and throughput on your machine.
 
 ---
 
-## Architecture
+## See It in Action
 
 ```text
-msc (CLI) ── HTTP/JSON + SSE over Unix socket ──▶ msd (auto-spawned daemon)
-                                                    ├── Hardware Prober (CPU / CUDA / Vulkan / NPU)
-                                                    ├── HF GGUF Resolver & Cache Manager
-                                                    ├── Serial Hopper & Priority Scheduler
-                                                    ├── In-Process OpenAI Telemetry Proxy (UDS)
-                                                    ├── 1 Hz System/NVML/RAPL Sampler
-                                                    └── Docker Orchestrator (bollard)
-                                                          ├── Inference Container  (llama-server)
-                                                          ├── Sandbox Container    (--network none, OpenCode + ms-bridge)
-                                                          └── Evaluator Container  (--network none, hidden tests)
+$ msc add Qwen/Qwen3-Coder-30B-A3B-Instruct mistralai/Devstral-Small-2-24B-Instruct-2512 --quant best
+Queued 2 model(s) for metadata resolution (staged mode).
+  + Qwen/Qwen3-Coder-30B-A3B-Instruct (resolving)
+  + mistralai/Devstral-Small-2-24B-Instruct-2512 (resolving)
+Run `msc watch` or `msc status` to follow progress.
+
+$ msc leaderboard
+RANK  PARETO  CONFIG                                 CTX   L1   L2     L3   W-SCORE  DEC t/s  PRE t/s  PTS/HR  MEM
+   1  ★       Candidate-A Q5_K_M gpu:nvidia          256K  8/8  11/12  ---   93.2%    142.4     1620   108.6   22.1G
+   2  ★       Candidate-B Q4_K_M gpu:nvidia          128K  8/8   9/12  ---   79.5%    198.1     2410    96.4   17.4G
+   3          Candidate-C Q6_K gpu:nvidia            256K  8/8   7/12  ---   65.9%     74.3      890    48.2   27.8G
+--- DISQUALIFIED (Failed L1 Gate) ---
+   -          Candidate-D Q4_K_M cpu                 128K  6/8   ---   ---    ---       6.2      ---     ---   19.2G
 ```
 
-Workspace layout (`4` Rust crates):
-- [`crates/ms-core`](crates/ms-core): shared types, configuration, SQLite read-only schema/queries, scoring/Pareto math, log I/O.
-- [`crates/msd`](crates/msd): background qualification daemon (hardware prober, HF downloader, Docker orchestration, proxy, sandbox/evaluator runners, scheduler, IPC server).
-- [`crates/msc`](crates/msc): thin CLI client with offline read-only fallback, live SSE `watch`, and table/Markdown/JSON/CSV rendering.
-- [`crates/ms-bridge`](crates/ms-bridge): tiny static TCP-to-UDS relay embedded in the sandbox image.
-
-See [design.md](design.md) for the full architecture, database schema, and scoring specification.
+- **Accuracy-first, non-gameable ranking**: Models must pass the **L1 Agent Gate** (tool calling, editing, shell execution, error recovery) before they can compete on **L2 Engineering Fundamentals** (Rust, C, x86-64 assembly) or your own **L3 repositories**. Fast models that break tool calling are disqualified automatically.
+- **Pareto frontier (`★`)**: Instantly highlights the best accuracy-vs-speed tradeoffs on your hardware alongside real per-turn TTFT, prefill/decode `tok/s`, weighted `pts/hr`, and peak VRAM/RAM.
 
 ---
 
-## Prerequisites
+## Why ModelSeek?
+
+- **Real coding agents, not prompt trivia**: Runs candidate models inside [OpenCode](https://github.com/anomalyco/opencode) on multi-file repositories with real compilers and test suites, then grades only the resulting `git diff` patch.
+- **Automatic highest-resolution & max-context fitting (`--quant best`)**: Parses Hugging Face `config.json` (including multimodal `text_config`, hybrid linear/full attention, and MLA KV geometries) and GGUF headers before downloading. Automatically selects the highest quantization that fits your device at maximum coding context (up to 256K), falling back to hybrid GPU+CPU `--fit on` offload for large MoE models that exceed VRAM alone.
+- **Zero-`sudo` 3-container isolation**:
+  1. **Inference Container**: `llama-server` (`cpu`, `gpu:nvidia` CUDA, or `gpu:intel` Vulkan) with read-only weight mounts and `--read-only` rootfs.
+  2. **Agent Sandbox Container**: ephemeral `--network none --read-only` container running OpenCode against a clean repo copy; its only egress is a Unix socket bridged by `ms-bridge` to `msd`'s OpenAI telemetry proxy.
+  3. **Independent Evaluator Container**: fresh base repo + candidate `git diff` + read-only `/hidden` test suite. The agent can never see or tamper with grading tests.
+- **Fail-fast live hopper & hands-off disk hygiene**: Add models mid-campaign (`msc add`); broken configs fail fast in minutes during L1; downloads support resumable HTTP `Range` retries; unreferenced multi-gigabyte GGUFs are deleted automatically on completion (pinning only the `#1` champion); finished run logs compress cleanly with `zstd`.
+- **Instant offline & live queries**: `status`, `leaderboard`, `runs`, `inspect`, `logs`, and `report quant-cliff` work in milliseconds both mid-run (over Unix socket/SSE) and offline (directly from SQLite WAL) without spawning the daemon.
+
+---
+
+## Quick Start
+
+### Prerequisites
 
 - **Linux x86_64** with Docker Engine and your user in the `docker` group (zero `sudo` required at runtime).
-- **Rust toolchain** (edition 2024 / stable Cargo).
-- **Optional GPU runtimes**:
+- **Rust toolchain** (stable Cargo, edition 2024).
+- **Optional accelerators**:
   - NVIDIA CUDA: NVIDIA driver + `nvidia-container-toolkit` configured for Docker.
   - Intel iGPU: `/dev/dri/renderD*` with Mesa Vulkan support.
-- **Disk layout**: ModelSeek stores data in `$XDG_DATA_HOME/modelseek` (`~/.local/share/modelseek`) and requires it not to reside on `/` (override with `MODELSEEK_ALLOW_ROOT_FS=1` if you only have a single root partition). If your Docker `data-root` (`/var/lib/docker`) sits on a small `/` partition, see [`scripts/relocate-docker-to-home.sh`](scripts/relocate-docker-to-home.sh).
+- **Storage safety**: ModelSeek stores data in `~/.local/share/modelseek` and refuses to write to `/` by default (override with `MODELSEEK_ALLOW_ROOT_FS=1` on single-partition systems). If `/var/lib/docker` sits on a small root partition, see [`scripts/relocate-docker-to-home.sh`](scripts/relocate-docker-to-home.sh).
 
----
-
-## Build & Setup
-
-1. **Build the Rust workspace** (including the static `ms-bridge` helper used inside sandbox containers):
+### 1. Build Binaries & Sandbox Image
 
 ```bash
+git clone https://github.com/jgarzik/modelseek.git
+cd modelseek
+
+# Build msd (daemon), msc (CLI), and ms-bridge
 cargo build --release --workspace
-```
 
-2. **Build the sandbox container image** (bundles pinned OpenCode + Rust/C/asm/Python offline build tools + `ms-bridge`):
-
-```bash
+# Build the offline agent sandbox & evaluator image (pinned OpenCode + Rust/C/asm/Python)
 docker build -f docker/sandbox.Dockerfile -t modelseek/sandbox-dev:v1 .
 ```
 
-*(Optional)* If your Intel integrated GPU needs a newer Mesa Vulkan ICD than the upstream `llama.cpp:server-vulkan` image provides, build the fallback Vulkan image:
+*(Optional)* If an Intel integrated GPU needs a newer Mesa Vulkan ICD than upstream `llama.cpp:server-vulkan`, build [`docker/llama-vulkan.Dockerfile`](docker/llama-vulkan.Dockerfile):
 
 ```bash
 docker build -f docker/llama-vulkan.Dockerfile -t modelseek/llama-vulkan:v1 .
 ```
 
-3. **Validate the built-in L1 & L2 task suites** (verifies all 20 fixtures fail unpatched and pass their reference patches offline inside `--network none` containers):
+### 2. Verify Your Environment & Built-in Suites
 
 ```bash
+# Check detected CPUs, GPUs, VRAM/RAM, and storage headroom
+./target/release/msc hw
+
+# Positive-control check: proves all 20 built-in L1/L2 fixtures fail unpatched
+# and pass their reference patches 100% offline inside --network none containers
 ./target/release/msc suite validate
+```
+
+### 3. Qualify Your First Model
+
+```bash
+# Auto-pick the highest-resolution quant & max context that fits your hardware
+./target/release/msc add Qwen/Qwen3-Coder-30B-A3B-Instruct --quant best
+
+# Stream live progress (downloads, turns, TTFT/tok/s, pass/fail)
+./target/release/msc watch
+
+# Inspect the ranked leaderboard anytime (even mid-run or offline)
+./target/release/msc leaderboard
 ```
 
 ---
 
-## Quickstart
+## Everyday Usage
 
 ```bash
-# 1. Inspect detected hardware targets and storage headroom
-msc hw
-
-# 2. Enqueue one or more candidate models (auto-spawns msd)
-msc add Qwen/Qwen3-Coder-30B-A3B-Instruct --quant Q4_K_M
-
-# 3. Follow live progress (downloads, turns, TTFT/tok/s, pass/fail)
-msc watch
-
-# 4. Check instant non-blocking status or queue order anytime
+# Check non-blocking status or scheduled execution order
 msc status
 msc queue list
 
-# 5. View the ranked Pareto leaderboard (works mid-qual and offline)
-msc leaderboard
-msc leaderboard --sort productivity --format md
+# Add models with explicit quantizations, target devices, or exhaustive mode
+msc add org/model --quant Q4_K_M,Q6_K,Q8_0 --hw gpu:nvidia
+msc add file:///path/to/local-model.gguf --hw gpu:nvidia,cpu
+msc add org/model --quant best --brute-force
 
-# 6. Inspect an individual run or stream/read its unified logs
+# Compare quantization degradation (accuracy, tool validity, tok/s, tokens/success)
+msc report quant-cliff Qwen/Qwen3-Coder-30B-A3B-Instruct
+
+# Drill into any individual run or stream/read unified logs
 msc runs --limit 20
 msc inspect <run_id>
 msc logs <run_id> --stream proxy
 msc logs --active -f
 
-# 7. Compare quantization degradation for a model across quants
-msc report quant-cliff Qwen/Qwen3-Coder-30B-A3B-Instruct
+# Export leaderboard as Markdown, JSON, or CSV
+msc leaderboard --sort productivity --format md
 
-# 8. Reclaim unreferenced cached weights or old raw traces
+# Reclaim cached model weights or old raw traces
 msc gc --models
 ```
 
-### Common `msc add` Flags
+### Key `msc add` Flags
 
 | Flag | Description |
 | --- | --- |
-| `--quant Q4_K_M,Q6_K,Q8_0` | Quantizations to resolve from Hugging Face (or pass `repo:quant` / `file:///path.gguf`). |
-| `--hw gpu:nvidia,gpu:intel,cpu` | Restrict to specific hardware targets (defaults to all available targets). |
-| `--ctx <tokens>` | Force a fixed context size (omit to auto-fit the largest feasible context per device up to `default_ctx`). |
-| `--kv f16\|q8_0\|q4_0` | Override KV-cache quantization (defaults to `q8_0` on CUDA/CPU and `f16` with `--flash-attn off` on Vulkan iGPU). |
+| `--quant best \| Q4_K_M,Q6_K,...` | `best` auto-selects the highest-resolution quant fitting your device at max context; or pass explicit quants / `repo:quant` / `file:///path.gguf`. |
+| `--hw gpu:nvidia,gpu:intel,cpu` | Target specific accelerators (defaults to all available detected targets). |
+| `--ctx <tokens>` | Force a fixed context window (omit to auto-fit maximum native context up to 256K). |
+| `--kv f16\|q8_0\|q4_0` | Override KV-cache quantization (defaults to `q8_0` on CUDA/CPU, `f16` with `--flash-attn off` on Vulkan iGPU). |
 | `--priority low\|normal\|high\|<n>` | Adjust hopper scheduling priority. |
-| `--brute-force` | Disable Stage-1 early-abort and Stage-2 pruning to run every feasible task exhaustively. |
-| `--no-start` | Enqueue configurations in `paused` state. |
+| `--brute-force` | Disable Stage-1 fail-fast and Stage-2 pruning to run every task exhaustively. |
+| `--no-start` | Queue configurations in `paused` state. |
 
----
+### Bring Your Own Repositories (Custom L3 Suites)
 
-## Adding Custom L3 Suites
-
-Register any directory of offline task fixtures with `msc suite add <dir>` and verify them with `msc suite validate`. Each task subdirectory follows this structure:
+Register any directory of offline task fixtures via `msc suite add <dir>` and verify them with `msc suite validate`:
 
 ```text
 <task_id>/
 ├── task.toml            # id, level ("L3"), category, weight, timeout_secs, allowed_paths
-├── prompt.md            # Problem prompt delivered to the agent
+├── prompt.md            # Problem prompt delivered to the coding agent
 ├── repo/                # Clean starting repository (must build & test 100% offline)
 └── hidden/
     ├── evaluate.sh      # Runs inside isolated evaluator; prints MODELSEEK_EVAL_JSON=...
-    └── reference.patch  # Positive-control solution validated by `msc suite validate`
+    └── reference.patch  # Known-good patch validated by `msc suite validate`
 ```
+
+### Configuration & Environment Variables
+
+Optional configuration lives at `$XDG_CONFIG_HOME/modelseek/config.toml` (`~/.config/modelseek/config.toml`). Environment overrides:
+
+- `MODELSEEK_DATA_ROOT` — data directory (default `~/.local/share/modelseek`)
+- `MODELSEEK_RUNTIME_DIR` — runtime socket/lock directory (default `$XDG_RUNTIME_DIR/modelseek`)
+- `MODELSEEK_ALLOW_ROOT_FS=1` — permit storing data on the `/` filesystem
+- `HF_TOKEN` — optional Hugging Face token for gated repositories
 
 ---
 
-## Configuration
+## Architecture & Developing
 
-Optional user config lives at `$XDG_CONFIG_HOME/modelseek/config.toml` (`~/.config/modelseek/config.toml`). Environment overrides:
+```text
+msc (CLI) ── HTTP/JSON + SSE over Unix socket ──▶ msd (auto-spawned daemon)
+                                                    ├── Hardware Prober & Stage 0 Feasibility
+                                                    ├── Resumable HF GGUF Resolver & GC
+                                                    ├── Serial Hopper & Priority Scheduler
+                                                    ├── OpenAI Telemetry Proxy (UDS + Loop Guards)
+                                                    ├── 1 Hz System / NVML / RAPL Sampler
+                                                    └── Docker Orchestrator (bollard)
+                                                          ├── Inference Container  (llama-server)
+                                                          ├── Sandbox Container    (--network none, OpenCode)
+                                                          └── Evaluator Container  (--network none, /hidden)
+```
 
-- `MODELSEEK_DATA_ROOT`: override data directory (default `~/.local/share/modelseek`).
-- `MODELSEEK_RUNTIME_DIR`: override runtime socket/lock directory (default `$XDG_RUNTIME_DIR/modelseek`).
-- `MODELSEEK_ALLOW_ROOT_FS=1`: allow storing data on the `/` filesystem.
-- `HF_TOKEN`: optional Hugging Face token for gated repositories.
+Workspace layout (`4` Rust crates):
+- [`crates/ms-core`](crates/ms-core) — shared types, config, read-only SQLite queries, Pareto/quant-cliff scoring, log I/O
+- [`crates/msd`](crates/msd) — background qualification daemon and Docker/proxy/scheduler engine
+- [`crates/msc`](crates/msc) — CLI client with offline read-only fallback and SSE streaming
+- [`crates/ms-bridge`](crates/ms-bridge) — static TCP-to-UDS relay embedded in the sandbox container
+
+For the full system specification, database schema, and scoring formulas, see [design.md](design.md).
+
+### Running Checks Locally
+
+```bash
+# Strict lints (CI enforced)
+cargo clippy --workspace --all-targets -- -D warnings
+
+# Unit tests + Docker mock-LLM sandbox/evaluator E2E test
+cargo test --workspace
+
+# Offline validation of all 20 built-in L1 & L2 fixtures
+./target/release/msc suite validate
+```
+
+Contributions, new L2/L3 benchmark fixtures, and Phase 2 backend adapters (`BackendAdapter` trait in [`crates/msd/src/backend/mod.rs`](crates/msd/src/backend/mod.rs)) are welcome via pull request.
 
 ---
 
 ## Roadmap
 
-- **Phase 1 (Implemented)**: `msd` + `msc` + `ms-bridge`, `LlamaCppAdapter` (`cpu`, `gpu:nvidia` CUDA, `gpu:intel` Vulkan), live Hopper with Stage-1-First scheduling, built-in L1 (A01–A08) & L2 (B01–B12) suites, telemetry proxy & 1 Hz sampler, Pareto leaderboard & quant-cliff reports.
+- **Phase 1 (Implemented)**: `msd` / `msc` / `ms-bridge`, `LlamaCppAdapter` (`cpu`, `gpu:nvidia` CUDA + hybrid `--fit on`, `gpu:intel` Vulkan), `--quant best` auto-selection, resumable HF downloads & auto-GC, built-in L1 (`A01–A08`) and L2 (`B01–B12`) suites, telemetry proxy with loop guards, Pareto leaderboard & quant-cliff reports.
 - **Phase 2a**: `OpenVinoAdapter` for `npu:intel` (`/dev/accel/accel0`) and OpenVINO iGPU with persistent NPU compile caching.
 - **Phase 2b**: `VllmAdapter` (`FP8` / `NVFP4` / `AWQ` / `GPTQ` / safetensors) and `OllamaAdapter`.
-- **Phase 3**: Concurrent workstation load testing (e.g., background compilation alongside NPU/GPU inference) and multi-device `SlotScheduler` parallelism.
+- **Phase 3**: Concurrent workstation load testing (background compilation alongside NPU/GPU inference) and multi-device `SlotScheduler` parallelism.
+
+---
+
+## License
+
+Dual-licensed under **MIT OR Apache-2.0** (see [Cargo.toml](Cargo.toml)).
