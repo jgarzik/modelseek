@@ -15,7 +15,7 @@ use ms_core::types::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -222,17 +222,28 @@ pub async fn resolve_model_artifacts(
                 for cand_repo in &target_repos {
                     if let Ok(cands) = fetch_repo_gguf_candidates(&client, &token, cand_repo).await
                         && !cands.is_empty() {
-                            // Check if this repo covers at least one requested quant (or any quant in best mode)
-                            let has_match = best_mode
-                                || quants
+                            if best_mode {
+                                // Prefer a trusted repo offering a real quant menu (>= 3 quants)
+                                // over a single-file repo (e.g., Q8_0-only), keeping the richest
+                                // fallback seen so far.
+                                if cands.len() >= 3 {
+                                    info!(base = %repo, gguf_repo = %cand_repo, count = cands.len(), "resolved trusted GGUF repo");
+                                    found_candidates = cands;
+                                    break;
+                                } else if cands.len() > found_candidates.len() {
+                                    found_candidates = cands;
+                                }
+                            } else {
+                                let has_match = quants
                                     .iter()
                                     .any(|q| select_candidate_for_quant(&cands, q).is_some());
-                            if has_match {
-                                info!(base = %repo, gguf_repo = %cand_repo, count = cands.len(), "resolved trusted GGUF repo");
-                                found_candidates = cands;
-                                break;
-                            } else if found_candidates.is_empty() {
-                                found_candidates = cands;
+                                if has_match {
+                                    info!(base = %repo, gguf_repo = %cand_repo, count = cands.len(), "resolved trusted GGUF repo");
+                                    found_candidates = cands;
+                                    break;
+                                } else if found_candidates.is_empty() {
+                                    found_candidates = cands;
+                                }
                             }
                         }
                 }
@@ -398,7 +409,21 @@ fn group_gguf_entries(
     let mut groups: HashMap<String, Vec<HfTreeEntry>> = HashMap::new();
     for e in entries {
         let lower = e.path.to_ascii_lowercase();
-        if !lower.ends_with(".gguf") || lower.contains("mmproj") || lower.contains("imatrix") {
+        let fname = lower.rsplit('/').next().unwrap_or(&lower);
+        if !lower.ends_with(".gguf")
+            || lower.contains("mmproj")
+            || lower.contains("imatrix")
+            || lower.contains("dspark")
+            || lower.contains("dflash")
+            || lower.contains("eagle")
+            || lower.contains("medusa")
+            || lower.contains("speculat")
+            || lower.contains("draft")
+            || fname.starts_with("mtp-")
+            || fname.starts_with("mtp_")
+            || lower.contains("-mtp-")
+            || lower.contains("_mtp_")
+        {
             continue;
         }
         let stem = strip_shard_suffix(&e.path);
@@ -428,6 +453,14 @@ fn group_gguf_entries(
             total_size_bytes: total_size,
             primary_oid: primary.lfs.as_ref().map(|l| l.oid.clone()),
         });
+    }
+    // Drop auxiliary tiny outlier GGUFs (< 10% of the largest GGUF in the same repo, e.g.
+    // unnamed speculative-decoding draft heads or adapters) when multiple files exist.
+    if out.len() > 1 {
+        let max_size = out.iter().map(|c| c.total_size_bytes).max().unwrap_or(0);
+        if max_size > 0 {
+            out.retain(|c| c.total_size_bytes.saturating_mul(10) >= max_size);
+        }
     }
     out.sort_by(|a, b| a.primary_filename.cmp(&b.primary_filename));
     out
@@ -774,6 +807,20 @@ fn skip_gguf_value(c: &mut Cursor<&[u8]>, vtype: u32) -> Result<()> {
     }
 }
 
+fn sha256_file(path: &Path) -> Result<String> {
+    let mut f = File::open(path).with_context(|| format!("opening {} for sha256", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
 /// Ensure an artifact's weight file(s) exist locally under `<data_root>/cache/models/<id>/`.
 /// Enforces cache watermark & min free disk eviction before pulling, updates LiveSnapshot,
 /// verifies SHA-256, and uses atomic `.part` -> final rename.
@@ -819,87 +866,214 @@ pub async fn ensure_artifact_cached(
                 "https://huggingface.co/{}/resolve/{}/{}",
                 art.hf_repo, art.hf_commit_sha, rel_file
             );
-            info!(artifact_id = %art.id, file = %rel_file, "downloading model artifact");
-            let resp = apply_auth(client.get(&url), &token)
-                .send()
-                .await
-                .with_context(|| format!("requesting {url}"))?;
-            if !resp.status().is_success() {
-                bail!("HF download {} failed with {}", url, resp.status());
-            }
-
-            let mut file = File::create(&part_path)?;
-            let mut hasher = Sha256::new();
-            let mut stream = resp.bytes_stream();
+            const MAX_ATTEMPTS: u32 = 5;
+            let file_base_offset = cumulative_done;
             let started = Instant::now();
             let mut last_snap_update = Instant::now();
             let mut last_sse_emit = Instant::now();
             let mut last_sse_pct = -10.0_f64;
+            let mut session_downloaded: u64 = 0;
 
+            let mut attempt = 1u32;
             loop {
                 if st.shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
-                    drop(file);
                     let _ = fs::remove_file(&part_path);
                     bail!("download cancelled: daemon shutting down");
                 }
-                let next_item = tokio::select! {
+                let resume_from = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
+                if attempt == 1 {
+                    info!(
+                        artifact_id = %art.id,
+                        file = %rel_file,
+                        resume_from,
+                        "downloading model artifact"
+                    );
+                } else {
+                    warn!(
+                        artifact_id = %art.id,
+                        file = %rel_file,
+                        attempt,
+                        resume_from,
+                        "retrying model artifact download with HTTP Range resume"
+                    );
+                }
+
+                let mut req = apply_auth(client.get(&url), &token);
+                if resume_from > 0 {
+                    req = req.header("Range", format!("bytes={resume_from}-"));
+                }
+                let send_res = tokio::select! {
                     biased;
                     _ = st.shutdown_notify.notified() => {
-                        drop(file);
                         let _ = fs::remove_file(&part_path);
                         bail!("download cancelled: daemon shutting down");
                     }
                     _ = st.active_cancel.notified() => {
-                        drop(file);
                         let _ = fs::remove_file(&part_path);
                         bail!("download cancelled by user");
                     }
-                    item = stream.next() => item,
+                    r = req.send() => r,
                 };
-                let Some(chunk) = next_item else {
-                    break;
-                };
-                let bytes = chunk.with_context(|| format!("streaming {rel_file}"))?;
-                file.write_all(&bytes)?;
-                hasher.update(&bytes);
-                cumulative_done += bytes.len() as u64;
 
-                if last_snap_update.elapsed().as_millis() >= 500 {
-                    let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                    let total = art.size_bytes.max(cumulative_done);
-                    let pct = if total > 0 {
-                        (cumulative_done as f64 / total as f64) * 100.0
-                    } else {
-                        0.0
-                    };
-                    let phase = ActivePhase::Downloading {
-                        model_id: art.model_id.clone(),
-                        artifact_id: art.id.clone(),
-                        filename: basename.to_string(),
-                        bytes_done: cumulative_done,
-                        bytes_total: total,
-                        bytes_per_sec: cumulative_done as f64 / elapsed,
-                    };
-                    let emit_sse = (last_sse_emit.elapsed().as_secs() >= 5 && (pct - last_sse_pct) >= 1.0)
-                        || last_sse_emit.elapsed().as_secs() >= 15
-                        || last_sse_pct < 0.0;
-                    if emit_sse {
-                        st.set_phase(phase);
-                        last_sse_emit = Instant::now();
-                        last_sse_pct = pct;
-                    } else {
-                        st.update_live_phase(phase);
+                let resp = match send_res {
+                    Ok(r) => r,
+                    Err(e) if attempt < MAX_ATTEMPTS => {
+                        warn!(file = %rel_file, attempt, error = %e, "transient HF request error; backing off");
+                        let delay = std::time::Duration::from_secs(2u64 << (attempt - 1).min(4));
+                        tokio::select! {
+                            biased;
+                            _ = st.shutdown_notify.notified() => {
+                                let _ = fs::remove_file(&part_path);
+                                bail!("download cancelled: daemon shutting down");
+                            }
+                            _ = st.active_cancel.notified() => {
+                                let _ = fs::remove_file(&part_path);
+                                bail!("download cancelled by user");
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        attempt += 1;
+                        continue;
                     }
-                    last_snap_update = Instant::now();
-                }
-            }
-            file.flush()?;
-            file.sync_all()?;
-            drop(file);
+                    Err(e) => {
+                        let _ = fs::remove_file(&part_path);
+                        return Err(e).with_context(|| format!("requesting {url}"));
+                    }
+                };
 
-            let computed_sha = hex::encode(hasher.finalize());
-            // Verify against pinned LFS OID for primary single-file artifact
+                // 416 Range Not Satisfiable when resume_from > 0 means .part already reached EOF.
+                if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && resume_from > 0 {
+                    cumulative_done = file_base_offset + resume_from;
+                    break;
+                }
+                if !resp.status().is_success() {
+                    let status = resp.status();
+                    if attempt < MAX_ATTEMPTS && (status.is_server_error() || status.as_u16() == 429) {
+                        warn!(file = %rel_file, attempt, %status, "retryable HF status; backing off");
+                        let delay = std::time::Duration::from_secs(2u64 << (attempt - 1).min(4));
+                        tokio::time::sleep(delay).await;
+                        attempt += 1;
+                        continue;
+                    }
+                    let _ = fs::remove_file(&part_path);
+                    bail!("HF download {} failed with {}", url, status);
+                }
+
+                let (mut file, mut file_written) =
+                    if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT && resume_from > 0 {
+                        let f = OpenOptions::new().append(true).open(&part_path)?;
+                        (f, resume_from)
+                    } else {
+                        let f = File::create(&part_path)?;
+                        (f, 0u64)
+                    };
+                cumulative_done = file_base_offset + file_written;
+
+                let mut stream = resp.bytes_stream();
+                let mut stream_err: Option<anyhow::Error> = None;
+                loop {
+                    if st.shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
+                        drop(file);
+                        let _ = fs::remove_file(&part_path);
+                        bail!("download cancelled: daemon shutting down");
+                    }
+                    let next_item = tokio::select! {
+                        biased;
+                        _ = st.shutdown_notify.notified() => {
+                            drop(file);
+                            let _ = fs::remove_file(&part_path);
+                            bail!("download cancelled: daemon shutting down");
+                        }
+                        _ = st.active_cancel.notified() => {
+                            drop(file);
+                            let _ = fs::remove_file(&part_path);
+                            bail!("download cancelled by user");
+                        }
+                        item = stream.next() => item,
+                    };
+                    let Some(chunk) = next_item else {
+                        break;
+                    };
+                    let bytes = match chunk {
+                        Ok(b) => b,
+                        Err(e) => {
+                            stream_err = Some(anyhow::Error::new(e).context(format!("streaming {rel_file}")));
+                            break;
+                        }
+                    };
+                    file.write_all(&bytes)?;
+                    file_written += bytes.len() as u64;
+                    session_downloaded += bytes.len() as u64;
+                    cumulative_done = file_base_offset + file_written;
+
+                    if last_snap_update.elapsed().as_millis() >= 500 {
+                        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                        let total = art.size_bytes.max(cumulative_done);
+                        let pct = if total > 0 {
+                            (cumulative_done as f64 / total as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        let phase = ActivePhase::Downloading {
+                            model_id: art.model_id.clone(),
+                            artifact_id: art.id.clone(),
+                            filename: basename.to_string(),
+                            bytes_done: cumulative_done,
+                            bytes_total: total,
+                            bytes_per_sec: session_downloaded as f64 / elapsed,
+                        };
+                        let emit_sse = (last_sse_emit.elapsed().as_secs() >= 5 && (pct - last_sse_pct) >= 1.0)
+                            || last_sse_emit.elapsed().as_secs() >= 15
+                            || last_sse_pct < 0.0;
+                        if emit_sse {
+                            st.set_phase(phase);
+                            last_sse_emit = Instant::now();
+                            last_sse_pct = pct;
+                        } else {
+                            st.update_live_phase(phase);
+                        }
+                        last_snap_update = Instant::now();
+                    }
+                }
+                file.flush()?;
+                file.sync_all()?;
+                drop(file);
+
+                if let Some(err) = stream_err {
+                    if attempt < MAX_ATTEMPTS {
+                        warn!(
+                            file = %rel_file,
+                            attempt,
+                            bytes_saved = file_written,
+                            error = %err,
+                            "transient stream interruption; will resume from saved .part offset"
+                        );
+                        let delay = std::time::Duration::from_secs(2u64 << (attempt - 1).min(4));
+                        tokio::select! {
+                            biased;
+                            _ = st.shutdown_notify.notified() => {
+                                let _ = fs::remove_file(&part_path);
+                                bail!("download cancelled: daemon shutting down");
+                            }
+                            _ = st.active_cancel.notified() => {
+                                let _ = fs::remove_file(&part_path);
+                                bail!("download cancelled by user");
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        attempt += 1;
+                        continue;
+                    }
+                    let _ = fs::remove_file(&part_path);
+                    return Err(err);
+                }
+                break;
+            }
+
+            // Verify SHA-256 against pinned LFS OID for primary single-file artifact
             if rel_file == &art.filename {
+                let p_hash = part_path.clone();
+                let computed_sha = tokio::task::spawn_blocking(move || sha256_file(&p_hash)).await??;
                 if let Some(ref expected_oid) = art.sha256
                     && expected_oid.len() == 64 && !expected_oid.eq_ignore_ascii_case(&computed_sha) {
                         let _ = fs::remove_file(&part_path);
@@ -1247,6 +1421,33 @@ mod tests {
         let q4 = select_candidate_for_quant(&cands, "Q4_K_M").unwrap();
         assert_eq!(q4.total_size_bytes, 18_000);
         assert!(q4.shard_files.is_empty());
+
+        // Speculative draft GGUFs (named dflash/dspark or < 10% size outlier) must be excluded
+        let with_drafts = vec![
+            HfTreeEntry {
+                path: "dflash-gemma-4-26B-A4B-it-BF16.gguf".into(),
+                size: 800_000_000,
+                lfs: None,
+            },
+            HfTreeEntry {
+                path: "mtp-Qwen3.8-27B-BF16.gguf".into(),
+                size: 5_540_000_000,
+                lfs: None,
+            },
+            HfTreeEntry {
+                path: "aux-head-BF16.gguf".into(),
+                size: 500_000_000,
+                lfs: None,
+            },
+            HfTreeEntry {
+                path: "gemma-4-26B-A4B-it-Q6_K.gguf".into(),
+                size: 21_600_000_000,
+                lfs: None,
+            },
+        ];
+        let filtered = group_gguf_entries("org/gemma", "sha2", with_drafts);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].quantization, "Q6_K");
     }
 
     #[test]

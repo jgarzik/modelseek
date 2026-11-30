@@ -387,16 +387,15 @@ async fn resolve_and_expand_model(
 }
 
 /// Select the single highest-resolution artifact that fits `target` (for `--quant best`),
-/// prioritizing the model's maximum context window (up to `cfg.default_ctx`, default 256K)
-/// so evaluations reflect normal developer usage with full context enabled.
+/// prioritizing full-device GPU acceleration at maximum context window (up to `cfg.default_ctx`,
+/// default 256K) before falling back to hybrid GPU+CPU offload.
 ///
 /// Tiered selection:
-/// 1. Full native max context (`min(cfg.default_ctx, model_max_ctx)`):
-///    - Full-device fit with >= Q5 (`quant_rank >= 54`) first, then >= IQ4 (`quant_rank >= 40`).
-///    - Hybrid GPU+CPU auto-fit (`--fit on`) on `gpu:nvidia` with >= IQ4 (`quant_rank >= 40`).
-/// 2. >= 128K context (`>= IQ4` full-device, then hybrid on `gpu:nvidia`).
-/// 3. >= 64K context (`>= IQ4` full-device, then hybrid on `gpu:nvidia`).
-/// 4. Fallback down to `cfg.min_ctx` (full-device first, then hybrid on `gpu:nvidia`).
+/// 1. Full-device fit (highest precision >= Q5 then >= Q4 at full native max context up to 256K,
+///    then stepping down the context ladder: 192K -> 128K -> 96K -> 64K).
+/// 2. Hybrid GPU+CPU auto-fit (`--fit on`) on `gpu:nvidia` ONLY when no >= Q4 quant fits full
+///    VRAM at >= 64K (e.g. 70B-122B+ MoE models): full native max -> 128K -> 64K -> `min_ctx`.
+/// 3. Fallback down to `cfg.min_ctx` (full-device first, then hybrid on `gpu:nvidia`).
 pub fn select_best_artifact_for_device<'a>(
     artifacts: &'a [ArtifactRecord],
     hw_profile: &ms_core::types::HardwareProfile,
@@ -471,34 +470,33 @@ pub fn select_best_artifact_for_device<'a>(
         None
     };
 
-    // Tier 1: Full native max context (up to cfg.default_ctx = 256K)
+    // Tier 1: Exhaust full-device fits from native max context down to 64K before hybrid offload
     if let Some(hit) = try_full(MIN_Q5_RANK, &|a| target_cap_for(a)) {
         return Some(hit);
     }
     if let Some(hit) = try_full(MIN_Q4_RANK, &|a| target_cap_for(a)) {
         return Some(hit);
     }
+    for floor in [196_608, 131_072, 98_304, 65_536] {
+        if let Some(hit) = try_full(MIN_Q5_RANK, &|a| target_cap_for(a).min(floor)) {
+            return Some(hit);
+        }
+        if let Some(hit) = try_full(MIN_Q4_RANK, &|a| target_cap_for(a).min(floor)) {
+            return Some(hit);
+        }
+    }
+
+    // Tier 2: Hybrid GPU+CPU auto-fit (`--fit on`) for large models (> VRAM at >= Q4)
     if let Some(hit) = try_hybrid(MIN_Q4_RANK, &|a| target_cap_for(a)) {
         return Some(hit);
     }
-
-    // Tier 2: >= 128K context
-    if let Some(hit) = try_full(MIN_Q4_RANK, &|a| target_cap_for(a).min(131_072)) {
-        return Some(hit);
-    }
-    if let Some(hit) = try_hybrid(MIN_Q4_RANK, &|a| target_cap_for(a).min(131_072)) {
-        return Some(hit);
+    for floor in [131_072, 65_536] {
+        if let Some(hit) = try_hybrid(MIN_Q4_RANK, &|a| target_cap_for(a).min(floor)) {
+            return Some(hit);
+        }
     }
 
-    // Tier 3: >= 64K context
-    if let Some(hit) = try_full(MIN_Q4_RANK, &|a| target_cap_for(a).min(65_536)) {
-        return Some(hit);
-    }
-    if let Some(hit) = try_hybrid(MIN_Q4_RANK, &|a| target_cap_for(a).min(65_536)) {
-        return Some(hit);
-    }
-
-    // Tier 4: Fallback down to cfg.min_ctx (any recognized quant)
+    // Tier 3: Fallback down to cfg.min_ctx (any recognized quant, full-device first)
     if let Some(hit) = try_full(0, &|_| cfg.min_ctx) {
         return Some(hit);
     }
