@@ -1,0 +1,29 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 9d06f30..709ab2c 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,13 +1,19 @@
+ pub fn total_allocation_bytes(blocks: u64, block_size: u64, header_bytes: u64) -> Option<u64> {
+-    Some(blocks.wrapping_mul(block_size).wrapping_add(header_bytes))
++    blocks.checked_mul(block_size)?.checked_add(header_bytes)
+ }
+ 
+ pub fn remaining_budget(budget: u64, spent: &[u64]) -> Option<u64> {
+-    let total: u64 = spent.iter().fold(0u64, |a, b| a.wrapping_add(*b));
+-    if total > budget { None } else { Some(budget - total) }
++    let mut total: u64 = 0;
++    for &s in spent {
++        total = total.checked_add(s)?;
++    }
++    budget.checked_sub(total)
+ }
+ 
+ pub fn saturating_scale(value: u64, num: u64, den: u64) -> Option<u64> {
+-    if den == 0 { return None; }
+-    Some(value.wrapping_mul(num) / den)
++    if den == 0 {
++        return None;
++    }
++    let q = ((value as u128) * (num as u128)) / (den as u128);
++    Some(q.min(u64::MAX as u128) as u64)
+ }

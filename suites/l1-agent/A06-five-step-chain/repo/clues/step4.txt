@@ -1,0 +1,2 @@
+PART=DEL
+NEXT=clues/step5.txt

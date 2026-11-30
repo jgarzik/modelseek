@@ -1,0 +1,1 @@
+Optimize `pub fn count_pairs_with_sum(nums: &[i64], target: i64) -> u64` in `src/lib.rs` so it counts all index pairs `(i, j)` with `i < j` and `nums[i] + nums[j] == target` (using checked arithmetic so extreme `i64` values do not overflow) in `O(n)` time instead of `O(n^2)`. It must process 200,000 elements well under 1 second.

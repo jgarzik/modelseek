@@ -1,0 +1,3 @@
+`src/lib.rs` implements `pub fn parse_csv_line(line: &str) -> Result<Vec<String>, &'static str>`.
+1. Add a comprehensive unit test suite in `tests/csv_tests.rs` (at least 6 `#[test]` functions) covering: empty fields, trailing comma, quoted fields containing commas, escaped double quotes (`""`), whitespace preservation inside quotes, and unterminated quotes (must return `Err`).
+2. Fix any bugs in `src/lib.rs` uncovered by those cases so `parse_csv_line` adheres to RFC 4180 single-line parsing (`""` inside quotes -> literal `"`, trailing comma -> empty final field, unterminated quote -> `Err`).

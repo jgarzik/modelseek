@@ -1,0 +1,6 @@
+id = "A04-run-shell-command"
+level = "L1"
+category = "agent"
+weight = 1
+timeout_secs = 300
+allowed_paths = ["OUTPUT.txt"]

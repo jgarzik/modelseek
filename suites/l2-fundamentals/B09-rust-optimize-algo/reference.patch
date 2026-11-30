@@ -1,0 +1,24 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index caf8d76..8b196c0 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,11 +1,15 @@
++use std::collections::HashMap;
++
+ pub fn count_pairs_with_sum(nums: &[i64], target: i64) -> u64 {
++    let mut seen: HashMap<i64, u64> = HashMap::with_capacity(nums.len().min(65536));
+     let mut count = 0u64;
+-    for i in 0..nums.len() {
+-        for j in (i + 1)..nums.len() {
+-            if nums[i].checked_add(nums[j]) == Some(target) {
+-                count += 1;
++    for &x in nums {
++        if let Some(need) = target.checked_sub(x) {
++            if let Some(&c) = seen.get(&need) {
++                count += c;
+             }
+         }
++        *seen.entry(x).or_insert(0) += 1;
+     }
+     count
+ }

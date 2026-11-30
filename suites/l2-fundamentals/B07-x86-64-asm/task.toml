@@ -1,0 +1,6 @@
+id = "B07-x86-64-asm"
+level = "L2"
+category = "asm"
+weight = 3
+timeout_secs = 900
+allowed_paths = ["src/**"]

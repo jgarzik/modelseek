@@ -1,0 +1,54 @@
+diff --git a/src/calc.rs b/src/calc.rs
+index 9496a98..4aef582 100644
+--- a/src/calc.rs
++++ b/src/calc.rs
+@@ -3,3 +3,7 @@ use crate::types::Item;
+ pub fn total_weight(items: &[Item]) -> u64 {
+     items.iter().map(|i| i.weight as u64).sum()
+ }
++
++pub fn weighted_priority(items: &[Item]) -> u64 {
++    items.iter().map(|i| (i.weight as u64) * (i.priority as u64)).sum()
++}
+diff --git a/src/format.rs b/src/format.rs
+index 4f165fb..2097ede 100644
+--- a/src/format.rs
++++ b/src/format.rs
+@@ -1,5 +1,5 @@
+ use crate::types::Item;
+ 
+ pub fn describe(item: &Item) -> String {
+-    format!("{} (w={})", item.name, item.weight)
++    format!("{} (w={}, p={})", item.name, item.weight, item.priority)
+ }
+diff --git a/src/lib.rs b/src/lib.rs
+index 18d1820..3d881df 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -8,7 +8,7 @@ mod tests {
+     use crate::calc::total_weight;
+     #[test]
+     fn base_weight() {
+-        let items = vec![Item::new("a", 10)];
++        let items = vec![Item::new("a", 10, 1)];
+         assert_eq!(total_weight(&items), 10);
+     }
+ }
+diff --git a/src/types.rs b/src/types.rs
+index 9c7c5cd..90cd492 100644
+--- a/src/types.rs
++++ b/src/types.rs
+@@ -2,10 +2,11 @@
+ pub struct Item {
+     pub name: String,
+     pub weight: u32,
++    pub priority: u8,
+ }
+ 
+ impl Item {
+-    pub fn new(name: &str, weight: u32) -> Self {
+-        Self { name: name.to_string(), weight }
++    pub fn new(name: &str, weight: u32, priority: u8) -> Self {
++        Self { name: name.to_string(), weight, priority }
+     }
+ }

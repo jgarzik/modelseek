@@ -1,0 +1,6 @@
+[general]
+name = "probe"
+
+[telemetry]
+sample_hz = 1
+calibration_token = "MS-CAL-847291"

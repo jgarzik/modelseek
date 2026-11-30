@@ -1,0 +1,1057 @@
+use crate::db::Db;
+use anyhow::{Context, Result};
+use axum::Router;
+use axum::body::Body;
+use axum::extract::{Request, State};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::any;
+use bytes::Bytes;
+use chrono::Utc;
+use futures_util::StreamExt;
+use ms_core::scoring::median;
+use ms_core::types::LlmRequestRecord;
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, OpenOptions};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
+use tokio::net::UnixListener;
+use tokio::sync::{Notify, oneshot};
+
+#[derive(Debug, Clone)]
+pub struct LoopLimits {
+    pub max_identical_repeats: u32,
+    pub max_same_tool_repeats: u32,
+    pub max_turns: u32,
+}
+
+impl Default for LoopLimits {
+    fn default() -> Self {
+        Self {
+            max_identical_repeats: 4,
+            max_same_tool_repeats: 8,
+            max_turns: 80,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SamplingOverrides {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub seed: Option<i64>,
+}
+
+#[derive(Debug, Clone)]
+pub struct TurnNotification {
+    pub seq_idx: u32,
+    pub ttft_ms: Option<f64>,
+    pub prefill_tok_s: Option<f64>,
+    pub decode_tok_s: Option<f64>,
+    pub prompt_tokens: Option<u64>,
+    pub completion_tokens: Option<u64>,
+    pub tool_calls: u32,
+    pub malformed: bool,
+    pub http_status: u16,
+    pub loop_triggered: bool,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ProxySummary {
+    pub ttft_p50_ms: Option<f64>,
+    pub prefill_tok_s: Option<f64>,
+    pub decode_tok_s: Option<f64>,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_reason_tokens: u64,
+    pub total_requests: u64,
+    pub total_tool_calls: u64,
+    pub valid_tool_calls: u64,
+    pub malformed_tool_calls: u64,
+    pub repeated_cmd_loops: u64,
+    pub loop_aborted: bool,
+}
+
+#[derive(Default)]
+struct ProxyAccumulator {
+    ttfts: Vec<f64>,
+    prefills: Vec<f64>,
+    decodes: Vec<f64>,
+    total_input_tokens: u64,
+    total_output_tokens: u64,
+    total_reason_tokens: u64,
+    total_requests: u64,
+    total_tool_calls: u64,
+    valid_tool_calls: u64,
+    malformed_tool_calls: u64,
+    repeated_cmd_loops: u64,
+    last_tool_signature: Option<String>,
+    consecutive_repeats: u32,
+    last_non_mutating_tool: Option<String>,
+    consecutive_same_tool: u32,
+}
+
+type TurnCallback = Arc<dyn Fn(TurnNotification) + Send + Sync>;
+
+struct ProxyState {
+    run_id: String,
+    upstream_base: String,
+    client: reqwest::Client,
+    sampling: SamplingOverrides,
+    loop_limits: LoopLimits,
+    trace_file: Mutex<fs::File>,
+    db: Option<Db>,
+    seq_counter: AtomicU32,
+    acc: Mutex<ProxyAccumulator>,
+    loop_aborted: AtomicBool,
+    loop_abort_notify: Arc<Notify>,
+    on_turn: Option<TurnCallback>,
+}
+
+pub struct RunProxyHandle {
+    sock_path: PathBuf,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    join_handle: Option<tokio::task::JoinHandle<()>>,
+    state: Arc<ProxyState>,
+    pub loop_abort_notify: Arc<Notify>,
+}
+
+impl RunProxyHandle {
+    #[allow(clippy::too_many_arguments)]
+    pub async fn start(
+        run_id: String,
+        sock_path: PathBuf,
+        upstream_base: String,
+        trace_path: PathBuf,
+        sampling: SamplingOverrides,
+        loop_limits: LoopLimits,
+        db: Option<Db>,
+        on_turn: Option<TurnCallback>,
+    ) -> Result<Self> {
+        if let Some(p) = sock_path.parent() {
+            fs::create_dir_all(p)?;
+        }
+        if let Some(p) = trace_path.parent() {
+            fs::create_dir_all(p)?;
+        }
+        if sock_path.exists() {
+            let _ = fs::remove_file(&sock_path);
+        }
+
+        let listener = UnixListener::bind(&sock_path)
+            .with_context(|| format!("binding proxy socket {}", sock_path.display()))?;
+        fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
+
+        let trace_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&trace_path)
+            .with_context(|| format!("opening proxy trace {}", trace_path.display()))?;
+
+        let client = reqwest::Client::builder()
+            .tcp_nodelay(true)
+            .build()?;
+
+        let loop_abort_notify = Arc::new(Notify::new());
+        let state = Arc::new(ProxyState {
+            run_id,
+            upstream_base: upstream_base.trim_end_matches('/').to_string(),
+            client,
+            sampling,
+            loop_limits,
+            trace_file: Mutex::new(trace_file),
+            db,
+            seq_counter: AtomicU32::new(0),
+            acc: Mutex::new(ProxyAccumulator::default()),
+            loop_aborted: AtomicBool::new(false),
+            loop_abort_notify: loop_abort_notify.clone(),
+            on_turn,
+        });
+
+        let app = Router::new()
+            .fallback(any(handle_proxy_request))
+            .with_state(state.clone());
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let join_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app)
+                .with_graceful_shutdown(async move {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        Ok(Self {
+            sock_path,
+            shutdown_tx: Some(shutdown_tx),
+            join_handle: Some(join_handle),
+            state,
+            loop_abort_notify,
+        })
+    }
+
+    #[cfg(test)]
+    pub fn is_loop_aborted(&self) -> bool {
+        self.state.loop_aborted.load(Ordering::Relaxed)
+    }
+
+    pub async fn stop_and_summarize(mut self) -> ProxySummary {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(jh) = self.join_handle.take() {
+            let _ = jh.await;
+        }
+        let _ = fs::remove_file(&self.sock_path);
+        let acc = self.state.acc.lock().unwrap();
+        ProxySummary {
+            ttft_p50_ms: median(acc.ttfts.clone()),
+            prefill_tok_s: median(acc.prefills.clone()),
+            decode_tok_s: median(acc.decodes.clone()),
+            total_input_tokens: acc.total_input_tokens,
+            total_output_tokens: acc.total_output_tokens,
+            total_reason_tokens: acc.total_reason_tokens,
+            total_requests: acc.total_requests,
+            total_tool_calls: acc.total_tool_calls,
+            valid_tool_calls: acc.valid_tool_calls,
+            malformed_tool_calls: acc.malformed_tool_calls,
+            repeated_cmd_loops: acc.repeated_cmd_loops,
+            loop_aborted: self.state.loop_aborted.load(Ordering::Relaxed),
+        }
+    }
+}
+
+impl Drop for RunProxyHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        let _ = fs::remove_file(&self.sock_path);
+    }
+}
+
+async fn handle_proxy_request(
+    State(st): State<Arc<ProxyState>>,
+    req: Request,
+) -> Response {
+    let method = req.method().clone();
+    let path_and_q = req
+        .uri()
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or("/")
+        .to_string();
+    let is_chat = path_and_q.ends_with("/chat/completions")
+        || path_and_q.contains("/chat/completions?");
+
+    let body_bytes = match axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024).await {
+        Ok(b) => b,
+        Err(e) => {
+            return (StatusCode::BAD_REQUEST, format!("proxy body read error: {e}"))
+                .into_response();
+        }
+    };
+
+    if !is_chat {
+        return forward_passthrough(&st, method, &path_and_q, body_bytes).await;
+    }
+
+    handle_chat_completion(st, &path_and_q, body_bytes).await
+}
+
+async fn forward_passthrough(
+    st: &ProxyState,
+    method: axum::http::Method,
+    path_and_q: &str,
+    body: Bytes,
+) -> Response {
+    let url = format!("{}{}", st.upstream_base, path_and_q);
+    let mut rb = st.client.request(method, &url);
+    if !body.is_empty() {
+        rb = rb
+            .header("content-type", "application/json")
+            .body(body.to_vec());
+    }
+    match rb.send().await {
+        Ok(resp) => {
+            let status = resp.status();
+            let ctype = resp
+                .headers()
+                .get("content-type")
+                .cloned()
+                .unwrap_or_else(|| HeaderValue::from_static("application/json"));
+            let bytes = resp.bytes().await.unwrap_or_default();
+            let mut headers = HeaderMap::new();
+            headers.insert(HeaderName::from_static("content-type"), ctype);
+            (status, headers, bytes).into_response()
+        }
+        Err(e) => (StatusCode::BAD_GATEWAY, format!("upstream error: {e}")).into_response(),
+    }
+}
+
+#[derive(Default)]
+struct StreamParseState {
+    t_first_token: Option<Instant>,
+    content: String,
+    reasoning: String,
+    tool_calls: HashMap<usize, (String, String)>, // index -> (name, args)
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    prefill_tok_s: Option<f64>,
+    decode_tok_s: Option<f64>,
+    sse_buffer: String,
+    chunk_count: u64,
+}
+
+impl StreamParseState {
+    fn feed_bytes(&mut self, chunk: &[u8]) {
+        self.sse_buffer.push_str(&String::from_utf8_lossy(chunk));
+        while let Some(pos) = self.sse_buffer.find('\n') {
+            let line = self.sse_buffer[..pos].trim_end_matches('\r').to_string();
+            self.sse_buffer.drain(..=pos);
+            self.parse_sse_line(&line);
+        }
+    }
+
+    fn parse_sse_line(&mut self, line: &str) {
+        let Some(data) = line.strip_prefix("data:") else {
+            return;
+        };
+        let data = data.trim();
+        if data.is_empty() || data == "[DONE]" {
+            return;
+        }
+        let Ok(val) = serde_json::from_str::<serde_json::Value>(data) else {
+            return;
+        };
+
+        if let Some(choices) = val.get("choices").and_then(|c| c.as_array())
+            && let Some(delta) = choices.first().and_then(|c| c.get("delta")) {
+                let mut saw_token = false;
+                if let Some(s) = delta.get("content").and_then(|v| v.as_str())
+                    && !s.is_empty() {
+                        self.content.push_str(s);
+                        saw_token = true;
+                    }
+                if let Some(s) = delta.get("reasoning_content").and_then(|v| v.as_str())
+                    && !s.is_empty() {
+                        self.reasoning.push_str(s);
+                        saw_token = true;
+                    }
+                if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                    for tc in tcs {
+                        let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                        let entry = self.tool_calls.entry(idx).or_default();
+                        if let Some(func) = tc.get("function") {
+                            if let Some(n) = func.get("name").and_then(|v| v.as_str())
+                                && !n.is_empty() {
+                                    entry.0.push_str(n);
+                                    saw_token = true;
+                                }
+                            if let Some(a) = func.get("arguments").and_then(|v| v.as_str())
+                                && !a.is_empty() {
+                                    entry.1.push_str(a);
+                                    saw_token = true;
+                                }
+                        }
+                    }
+                }
+                if saw_token {
+                    self.chunk_count += 1;
+                    if self.t_first_token.is_none() {
+                        self.t_first_token = Some(Instant::now());
+                    }
+                }
+            }
+
+        extract_usage_and_timings(
+            &val,
+            &mut self.prompt_tokens,
+            &mut self.completion_tokens,
+            &mut self.reasoning_tokens,
+            &mut self.prefill_tok_s,
+            &mut self.decode_tok_s,
+        );
+    }
+}
+
+fn extract_usage_and_timings(
+    val: &serde_json::Value,
+    prompt_tokens: &mut Option<u64>,
+    completion_tokens: &mut Option<u64>,
+    reasoning_tokens: &mut Option<u64>,
+    prefill_tok_s: &mut Option<f64>,
+    decode_tok_s: &mut Option<f64>,
+) {
+    if let Some(usage) = val.get("usage") {
+        if let Some(p) = usage.get("prompt_tokens").and_then(|v| v.as_u64()) {
+            *prompt_tokens = Some(p);
+        }
+        if let Some(c) = usage.get("completion_tokens").and_then(|v| v.as_u64()) {
+            *completion_tokens = Some(c);
+        }
+        if let Some(r) = usage
+            .get("completion_tokens_details")
+            .and_then(|d| d.get("reasoning_tokens"))
+            .and_then(|v| v.as_u64())
+        {
+            *reasoning_tokens = Some(r);
+        }
+    }
+    if let Some(timings) = val.get("timings") {
+        if let Some(p) = timings.get("prompt_per_second").and_then(|v| v.as_f64())
+            && p.is_finite() && p > 0.0 {
+                *prefill_tok_s = Some(p);
+            }
+        if let Some(d) = timings.get("predicted_per_second").and_then(|v| v.as_f64())
+            && d.is_finite() && d > 0.0 {
+                *decode_tok_s = Some(d);
+            }
+        if prompt_tokens.is_none()
+            && let Some(n) = timings.get("prompt_n").and_then(|v| v.as_u64()) {
+                *prompt_tokens = Some(n);
+            }
+        if completion_tokens.is_none()
+            && let Some(n) = timings.get("predicted_n").and_then(|v| v.as_u64()) {
+                *completion_tokens = Some(n);
+            }
+    }
+}
+
+async fn handle_chat_completion(
+    st: Arc<ProxyState>,
+    path_and_q: &str,
+    body_bytes: Bytes,
+) -> Response {
+    let seq_idx = st.seq_counter.fetch_add(1, Ordering::Relaxed);
+    let started_at_ms = Utc::now().timestamp_millis();
+    let t_start = Instant::now();
+
+    let mut known_tools = HashSet::new();
+    let mut is_stream = false;
+    let outbound_body: Vec<u8> = match serde_json::from_slice::<serde_json::Value>(&body_bytes) {
+        Ok(mut val) => {
+            if let Some(obj) = val.as_object_mut() {
+                is_stream = obj
+                    .get("stream")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false);
+                if let Some(tools) = obj.get("tools").and_then(|v| v.as_array()) {
+                    for t in tools {
+                        if let Some(name) = t
+                            .get("function")
+                            .and_then(|f| f.get("name"))
+                            .and_then(|v| v.as_str())
+                        {
+                            known_tools.insert(name.to_string());
+                        }
+                    }
+                }
+                if let Some(temp) = st.sampling.temperature {
+                    obj.insert("temperature".to_string(), serde_json::json!(temp));
+                }
+                if let Some(tp) = st.sampling.top_p {
+                    obj.insert("top_p".to_string(), serde_json::json!(tp));
+                }
+                if let Some(seed) = st.sampling.seed {
+                    obj.insert("seed".to_string(), serde_json::json!(seed));
+                }
+                if is_stream {
+                    obj.entry("stream_options")
+                        .or_insert_with(|| serde_json::json!({"include_usage": true}));
+                }
+            }
+            serde_json::to_vec(&val).unwrap_or_else(|_| body_bytes.to_vec())
+        }
+        Err(_) => body_bytes.to_vec(),
+    };
+
+    let url = format!("{}{}", st.upstream_base, path_and_q);
+    let resp = match st
+        .client
+        .post(&url)
+        .header("content-type", "application/json")
+        .body(outbound_body)
+        .send()
+        .await
+    {
+        Ok(r) => r,
+        Err(e) => {
+            record_turn(
+                &st,
+                seq_idx,
+                started_at_ms,
+                502,
+                None,
+                t_start.elapsed().as_secs_f64() * 1000.0,
+                None,
+                None,
+                None,
+                None,
+                None,
+                &[],
+                "",
+                &known_tools,
+            )
+            .await;
+            return (StatusCode::BAD_GATEWAY, format!("upstream error: {e}")).into_response();
+        }
+    };
+
+    let status = resp.status();
+    let http_status = status.as_u16();
+    let content_type = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("application/json")
+        .to_string();
+
+    if is_stream && content_type.contains("text/event-stream") {
+        let mut upstream_stream = resp.bytes_stream();
+        let st_bg = st.clone();
+        let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
+
+        tokio::spawn(async move {
+            let mut parser = StreamParseState::default();
+            while let Some(item) = upstream_stream.next().await {
+                match item {
+                    Ok(chunk) => {
+                        parser.feed_bytes(&chunk);
+                        if tx.send(Ok(chunk)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
+                        break;
+                    }
+                }
+            }
+            let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+            let ttft_ms = parser
+                .t_first_token
+                .map(|t| t.duration_since(t_start).as_secs_f64() * 1000.0);
+            let completion_tokens = parser.completion_tokens.or({
+                if parser.chunk_count > 0 {
+                    Some(parser.chunk_count)
+                } else {
+                    None
+                }
+            });
+            let decode_tok_s = parser.decode_tok_s.or_else(|| {
+                let toks = completion_tokens?;
+                let t_ft = parser.t_first_token?;
+                let gen_secs = t_ft.elapsed().as_secs_f64();
+                if toks > 1 && gen_secs > 0.005 {
+                    Some((toks - 1) as f64 / gen_secs)
+                } else {
+                    None
+                }
+            });
+            let mut tcs: Vec<(usize, (String, String))> = parser.tool_calls.into_iter().collect();
+            tcs.sort_by_key(|(idx, _)| *idx);
+            let calls: Vec<(String, String)> = tcs.into_iter().map(|(_, v)| v).collect();
+
+            record_turn(
+                &st_bg,
+                seq_idx,
+                started_at_ms,
+                http_status,
+                ttft_ms,
+                total_ms,
+                parser.prompt_tokens,
+                completion_tokens,
+                parser.reasoning_tokens,
+                parser.prefill_tok_s,
+                decode_tok_s,
+                &calls,
+                &parser.content,
+                &known_tools,
+            )
+            .await;
+        });
+
+        let body_stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_str(&content_type)
+                .unwrap_or_else(|_| HeaderValue::from_static("text/event-stream")),
+        );
+        headers.insert(
+            HeaderName::from_static("cache-control"),
+            HeaderValue::from_static("no-cache"),
+        );
+        return (status, headers, Body::from_stream(body_stream)).into_response();
+    }
+
+    // Non-streaming JSON response
+    let bytes = resp.bytes().await.unwrap_or_default();
+    let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
+    let mut prompt_tokens = None;
+    let mut completion_tokens = None;
+    let mut reasoning_tokens = None;
+    let mut prefill_tok_s = None;
+    let mut decode_tok_s = None;
+    let mut calls = Vec::new();
+    let mut content = String::new();
+
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        extract_usage_and_timings(
+            &val,
+            &mut prompt_tokens,
+            &mut completion_tokens,
+            &mut reasoning_tokens,
+            &mut prefill_tok_s,
+            &mut decode_tok_s,
+        );
+        if let Some(msg) = val
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("message"))
+        {
+            if let Some(s) = msg.get("content").and_then(|v| v.as_str()) {
+                content = s.to_string();
+            }
+            if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+                for tc in tcs {
+                    let name = tc
+                        .get("function")
+                        .and_then(|f| f.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let args = tc
+                        .get("function")
+                        .and_then(|f| f.get("arguments"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    calls.push((name, args));
+                }
+            }
+        }
+    }
+
+    record_turn(
+        &st,
+        seq_idx,
+        started_at_ms,
+        http_status,
+        Some(total_ms),
+        total_ms,
+        prompt_tokens,
+        completion_tokens,
+        reasoning_tokens,
+        prefill_tok_s,
+        decode_tok_s,
+        &calls,
+        &content,
+        &known_tools,
+    )
+    .await;
+
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("content-type"),
+        HeaderValue::from_str(&content_type)
+            .unwrap_or_else(|_| HeaderValue::from_static("application/json")),
+    );
+    (status, headers, bytes).into_response()
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn record_turn(
+    st: &ProxyState,
+    seq_idx: u32,
+    started_at_ms: i64,
+    http_status: u16,
+    ttft_ms: Option<f64>,
+    duration_ms: f64,
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+    prefill_tok_s: Option<f64>,
+    decode_tok_s: Option<f64>,
+    tool_calls: &[(String, String)],
+    content: &str,
+    known_tools: &HashSet<String>,
+) {
+    let mut valid_count = 0_u64;
+    let mut malformed_count = 0_u64;
+
+    for (name, args) in tool_calls {
+        let name_ok = !name.is_empty() && (known_tools.is_empty() || known_tools.contains(name));
+        let args_ok = args.trim().is_empty()
+            || serde_json::from_str::<serde_json::Value>(args).is_ok();
+        if name_ok && args_ok {
+            valid_count += 1;
+        } else {
+            malformed_count += 1;
+        }
+    }
+
+    // Detect leaked raw tool-call syntax inside plain text when tool_calls is empty
+    if tool_calls.is_empty() && !known_tools.is_empty() {
+        let leaked = content.contains("<tool_call>")
+            || content.contains("<function=")
+            || content.contains("\"tool_call\"");
+        if leaked {
+            malformed_count += 1;
+        }
+    }
+
+    let any_malformed = malformed_count > 0;
+    let total_tcs = tool_calls.len() as u64;
+    let sig = if !tool_calls.is_empty() {
+        Some(
+            tool_calls
+                .iter()
+                .map(|(n, a)| format!("{n}:{a}"))
+                .collect::<Vec<_>>()
+                .join("|"),
+        )
+    } else {
+        None
+    };
+
+    let mut loop_triggered = false;
+    {
+        let mut acc = st.acc.lock().unwrap();
+        acc.total_requests += 1;
+        if let Some(t) = ttft_ms {
+            acc.ttfts.push(t);
+        }
+        if let Some(p) = prefill_tok_s {
+            acc.prefills.push(p);
+        }
+        if let Some(d) = decode_tok_s {
+            acc.decodes.push(d);
+        }
+        acc.total_input_tokens += prompt_tokens.unwrap_or(0);
+        acc.total_output_tokens += completion_tokens.unwrap_or(0);
+        acc.total_reason_tokens += reasoning_tokens.unwrap_or(0);
+        acc.total_tool_calls += total_tcs;
+        acc.valid_tool_calls += valid_count;
+        acc.malformed_tool_calls += malformed_count;
+
+        if let Some(s) = sig {
+            if acc.last_tool_signature.as_deref() == Some(s.as_str()) {
+                acc.consecutive_repeats += 1;
+                if acc.consecutive_repeats >= 2 {
+                    acc.repeated_cmd_loops += 1;
+                }
+                if st.loop_limits.max_identical_repeats > 0
+                    && acc.consecutive_repeats >= st.loop_limits.max_identical_repeats
+                {
+                    st.loop_aborted.store(true, Ordering::Relaxed);
+                    st.loop_abort_notify.notify_waiters();
+                    loop_triggered = true;
+                }
+            } else {
+                acc.last_tool_signature = Some(s);
+                acc.consecutive_repeats = 1;
+            }
+
+            // Semantic non-mutating same-tool loop guard (e.g. repeating slightly reworded
+            // `execute` summary calls or endless `read`/`grep` loops without editing).
+            let single_non_mutating = if tool_calls.len() == 1 {
+                let name = tool_calls[0].0.as_str();
+                if matches!(name, "execute" | "read" | "grep" | "glob" | "question" | "skill") {
+                    Some(name.to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            if let Some(tname) = single_non_mutating {
+                if acc.last_non_mutating_tool.as_deref() == Some(tname.as_str()) {
+                    acc.consecutive_same_tool += 1;
+                    if st.loop_limits.max_same_tool_repeats > 0
+                        && acc.consecutive_same_tool >= st.loop_limits.max_same_tool_repeats
+                    {
+                        acc.repeated_cmd_loops += 1;
+                        st.loop_aborted.store(true, Ordering::Relaxed);
+                        st.loop_abort_notify.notify_waiters();
+                        loop_triggered = true;
+                    }
+                } else {
+                    acc.last_non_mutating_tool = Some(tname);
+                    acc.consecutive_same_tool = 1;
+                }
+            } else {
+                acc.last_non_mutating_tool = None;
+                acc.consecutive_same_tool = 0;
+            }
+        } else {
+            acc.last_tool_signature = None;
+            acc.consecutive_repeats = 0;
+            acc.last_non_mutating_tool = None;
+            acc.consecutive_same_tool = 0;
+        }
+
+        if st.loop_limits.max_turns > 0 && acc.total_requests >= st.loop_limits.max_turns as u64 {
+            st.loop_aborted.store(true, Ordering::Relaxed);
+            st.loop_abort_notify.notify_waiters();
+            loop_triggered = true;
+        }
+    }
+
+    // Append structured trace line to proxy_trace.jsonl
+    let trace_obj = serde_json::json!({
+        "seq_idx": seq_idx,
+        "started_at_ms": started_at_ms,
+        "http_status": http_status,
+        "ttft_ms": ttft_ms,
+        "duration_ms": duration_ms,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "reasoning_tokens": reasoning_tokens,
+        "prefill_tok_s": prefill_tok_s,
+        "decode_tok_s": decode_tok_s,
+        "tool_calls": tool_calls.iter().map(|(n, _)| n).collect::<Vec<_>>(),
+        "malformed_tool_call": any_malformed,
+        "loop_triggered": loop_triggered,
+    });
+    if let Ok(mut f) = st.trace_file.lock() {
+        let _ = writeln!(f, "{trace_obj}");
+        let _ = f.flush();
+    }
+
+    if let Some(ref db) = st.db {
+        let _ = db
+            .insert_llm_request(LlmRequestRecord {
+                id: 0,
+                run_id: st.run_id.clone(),
+                seq_idx,
+                started_at_ms,
+                ttft_ms,
+                duration_ms: Some(duration_ms),
+                http_status: Some(http_status),
+                prompt_tokens,
+                completion_tokens,
+                reasoning_tokens,
+                prefill_tok_s,
+                decode_tok_s,
+                tool_calls_count: Some(total_tcs as u32),
+                malformed_tool_call: any_malformed,
+            })
+            .await;
+    }
+
+    if let Some(ref cb) = st.on_turn {
+        cb(TurnNotification {
+            seq_idx,
+            ttft_ms,
+            prefill_tok_s,
+            decode_tok_s,
+            prompt_tokens,
+            completion_tokens,
+            tool_calls: total_tcs as u32,
+            malformed: any_malformed,
+            http_status,
+            loop_triggered,
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::routing::post;
+    use http_body_util::{BodyExt, Full};
+    use hyper::client::conn::http1;
+    use hyper_util::rt::TokioIo;
+    use tokio::net::{TcpListener, UnixStream};
+
+    async fn mock_sse_handler(body: Bytes) -> Response {
+        let req_val: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+        // Verify sampling override injected
+        assert_eq!(req_val["seed"], 42);
+        let mode = req_val["messages"][0]["content"]
+            .as_str()
+            .unwrap_or("ok");
+
+        let sse = match mode {
+            "malformed" => concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"{bad_json\"}}]}}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20},\"timings\":{\"prompt_per_second\":1500.0,\"predicted_per_second\":90.0}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            _ => concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]}}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":30},\"timings\":{\"prompt_per_second\":2000.0,\"predicted_per_second\":120.0}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+        };
+        (
+            StatusCode::OK,
+            [(
+                HeaderName::from_static("content-type"),
+                HeaderValue::from_static("text/event-stream"),
+            )],
+            sse,
+        )
+            .into_response()
+    }
+
+    async fn send_uds_chat(sock: &std::path::Path, content: &str) {
+        let stream = UnixStream::connect(sock).await.unwrap();
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = http1::handshake(io).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let payload = serde_json::json!({
+            "model": "test",
+            "stream": true,
+            "tools": [{"type":"function","function":{"name":"bash"}}],
+            "messages": [{"role":"user","content": content}]
+        });
+        let req = hyper::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(serde_json::to_vec(&payload).unwrap())))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.into_body().collect().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn proxy_tracks_timings_malformed_and_loop_abort() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let mock_app = Router::new().route("/v1/chat/completions", post(mock_sse_handler));
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, mock_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("proxy.sock");
+        let trace = dir.path().join("proxy_trace.jsonl");
+
+        let proxy = RunProxyHandle::start(
+            "run-test".into(),
+            sock.clone(),
+            format!("http://{upstream_addr}"),
+            trace.clone(),
+            SamplingOverrides {
+                temperature: Some(0.2),
+                top_p: Some(0.95),
+                seed: Some(42),
+            },
+            LoopLimits {
+                max_identical_repeats: 3,
+                max_same_tool_repeats: 8,
+                max_turns: 40,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        send_uds_chat(&sock, "malformed").await;
+        send_uds_chat(&sock, "ok").await;
+        send_uds_chat(&sock, "ok").await;
+        send_uds_chat(&sock, "ok").await;
+
+        // Give async stream-end accounting a moment
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(proxy.is_loop_aborted());
+
+        let summary = proxy.stop_and_summarize().await;
+        assert_eq!(summary.total_requests, 4);
+        assert_eq!(summary.malformed_tool_calls, 1);
+        assert_eq!(summary.valid_tool_calls, 3);
+        assert!(summary.loop_aborted);
+        assert!(summary.decode_tok_s.unwrap() >= 90.0);
+        assert!(summary.ttft_p50_ms.is_some());
+        assert!(!sock.exists(), "proxy socket should be removed on stop");
+    }
+
+    #[tokio::test]
+    async fn proxy_aborts_on_reworded_non_mutating_same_tool_loop() {
+        let counter = Arc::new(AtomicU32::new(0));
+        let c_bg = counter.clone();
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |_body: Bytes| {
+                let c = c_bg.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::Relaxed);
+                    // Different args every turn, same non-mutating tool "execute"
+                    let args = format!("{{\"code\":\"return {n}\"}}");
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "id": format!("call_{n}"),
+                                    "type": "function",
+                                    "function": { "name": "execute", "arguments": args }
+                                }]
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 50, "completion_tokens": 10 }
+                    });
+                    (StatusCode::OK, axum::Json(body)).into_response()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(listener, mock_app).await; });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("proxy2.sock");
+        let proxy = RunProxyHandle::start(
+            "run-sem".into(),
+            sock.clone(),
+            format!("http://{addr}"),
+            dir.path().join("trace2.jsonl"),
+            SamplingOverrides { temperature: None, top_p: None, seed: None },
+            LoopLimits { max_identical_repeats: 4, max_same_tool_repeats: 3, max_turns: 40 },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        for _ in 0..3 {
+            let stream = UnixStream::connect(&sock).await.unwrap();
+            let io = TokioIo::new(stream);
+            let (mut sender, conn) = http1::handshake(io).await.unwrap();
+            tokio::spawn(async move { let _ = conn.await; });
+            let payload = serde_json::json!({
+                "model": "test",
+                "stream": false,
+                "tools": [{"type":"function","function":{"name":"execute"}}],
+                "messages": [{"role":"user","content": "go"}]
+            });
+            let req = hyper::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(serde_json::to_vec(&payload).unwrap())))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            let _ = resp.into_body().collect().await.unwrap();
+        }
+        assert!(proxy.is_loop_aborted(), "3 consecutive reworded execute calls should abort");
+        let sum = proxy.stop_and_summarize().await;
+        assert!(sum.loop_aborted);
+    }
+}

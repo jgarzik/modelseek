@@ -1,0 +1,6 @@
+id = "A02-extract-value"
+level = "L1"
+category = "agent"
+weight = 1
+timeout_secs = 300
+allowed_paths = ["ANSWER.txt"]

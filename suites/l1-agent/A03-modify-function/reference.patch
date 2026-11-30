@@ -1,0 +1,11 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 0c5d2a9..e4a36b7 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,5 +1,5 @@
+ pub fn clamp_score(v: i32) -> i32 {
+-    v
++    v.clamp(0, 100)
+ }
+ 
+ pub fn double_score(v: i32) -> i32 {

@@ -1,0 +1,1 @@
+This Rust crate fails to compile. Fix the compilation errors in `src/lib.rs` without changing the public function signature `pub fn word_counts(input: &str) -> HashMap<String, usize>` (returning lowercase word frequencies), and verify with `cargo test`.

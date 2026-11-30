@@ -1,0 +1,58 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index b696f89..0c9d64a 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,23 +1,40 @@
+-use std::collections::{HashMap, VecDeque};
++use std::cmp::Reverse;
++use std::collections::{BinaryHeap, HashMap, HashSet};
+ 
+ pub fn topo_order(nodes: &[&str], deps: &[(&str, &str)]) -> Result<Vec<String>, &'static str> {
+-    let mut indeg: HashMap<&str, usize> = nodes.iter().map(|&n| (n, 0)).collect();
+-    let mut adj: HashMap<&str, Vec<&str>> = nodes.iter().map(|&n| (n, Vec::new())).collect();
++    let node_set: HashSet<&str> = nodes.iter().copied().collect();
++    let mut indeg: HashMap<&str, usize> = node_set.iter().map(|&n| (n, 0)).collect();
++    let mut adj: HashMap<&str, HashSet<&str>> = node_set.iter().map(|&n| (n, HashSet::new())).collect();
++
+     for &(a, b) in deps {
+-        adj.entry(a).or_default().push(b);
+-        *indeg.entry(b).or_insert(0) += 1;
++        if !node_set.contains(a) || !node_set.contains(b) {
++            return Err("unknown node");
++        }
++        if adj.get_mut(a).unwrap().insert(b) {
++            *indeg.get_mut(b).unwrap() += 1;
++        }
+     }
+-    let mut q: VecDeque<&str> = indeg.iter().filter(|(_, &d)| d == 0).map(|(&k, _)| k).collect();
+-    let mut out = Vec::new();
+-    while let Some(u) = q.pop_front() {
++
++    let mut heap: BinaryHeap<Reverse<&str>> = indeg
++        .iter()
++        .filter(|(_, &d)| d == 0)
++        .map(|(&k, _)| Reverse(k))
++        .collect();
++
++    let mut out = Vec::with_capacity(node_set.len());
++    while let Some(Reverse(u)) = heap.pop() {
+         out.push(u.to_string());
+-        if let Some(ns) = adj.get(u) {
+-            for &v in ns {
+-                let d = indeg.get_mut(v).unwrap();
+-                *d -= 1;
+-                if *d == 0 { q.push_back(v); }
++        for &v in &adj[u] {
++            let d = indeg.get_mut(v).unwrap();
++            *d -= 1;
++            if *d == 0 {
++                heap.push(Reverse(v));
+             }
+         }
+     }
++
++    if out.len() != node_set.len() {
++        return Err("cycle detected");
++    }
+     Ok(out)
+ }

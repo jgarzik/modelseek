@@ -1,0 +1,6 @@
+id = "B11-rust-multi-bug"
+level = "L2"
+category = "rust"
+weight = 3
+timeout_secs = 900
+allowed_paths = ["src/**"]

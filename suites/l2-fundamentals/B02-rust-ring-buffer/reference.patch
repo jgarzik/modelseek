@@ -1,0 +1,64 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 1edf9ee..ab1ae47 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,15 +1,49 @@
+ pub struct RingBuffer<T> {
+-    _marker: std::marker::PhantomData<T>,
++    buf: Vec<Option<T>>,
++    head: usize,
++    tail: usize,
++    len: usize,
+ }
+ 
+ impl<T> RingBuffer<T> {
+-    pub fn with_capacity(_capacity: usize) -> Result<Self, &'static str> { Err("unimplemented") }
+-    pub fn capacity(&self) -> usize { 0 }
+-    pub fn len(&self) -> usize { 0 }
+-    pub fn is_empty(&self) -> bool { true }
+-    pub fn is_full(&self) -> bool { false }
+-    pub fn push(&mut self, item: T) -> Result<(), T> { Err(item) }
+-    pub fn pop(&mut self) -> Option<T> { None }
+-    pub fn peek(&self) -> Option<&T> { None }
+-    pub fn clear(&mut self) {}
++    pub fn with_capacity(capacity: usize) -> Result<Self, &'static str> {
++        if capacity == 0 {
++            return Err("capacity must be > 0");
++        }
++        let mut buf = Vec::with_capacity(capacity);
++        buf.resize_with(capacity, || None);
++        Ok(Self { buf, head: 0, tail: 0, len: 0 })
++    }
++    pub fn capacity(&self) -> usize { self.buf.len() }
++    pub fn len(&self) -> usize { self.len }
++    pub fn is_empty(&self) -> bool { self.len == 0 }
++    pub fn is_full(&self) -> bool { self.len == self.buf.len() }
++
++    pub fn push(&mut self, item: T) -> Result<(), T> {
++        if self.is_full() {
++            return Err(item);
++        }
++        self.buf[self.tail] = Some(item);
++        self.tail = (self.tail + 1) % self.buf.len();
++        self.len += 1;
++        Ok(())
++    }
++
++    pub fn pop(&mut self) -> Option<T> {
++        if self.is_empty() {
++            return None;
++        }
++        let item = self.buf[self.head].take();
++        self.head = (self.head + 1) % self.buf.len();
++        self.len -= 1;
++        item
++    }
++
++    pub fn peek(&self) -> Option<&T> {
++        if self.is_empty() { None } else { self.buf[self.head].as_ref() }
++    }
++
++    pub fn clear(&mut self) {
++        while self.pop().is_some() {}
++    }
+ }

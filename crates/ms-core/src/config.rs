@@ -1,0 +1,255 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const DEFAULT_OPENCODE_IMAGE: &str = "ghcr.io/anomalyco/opencode:2.4.3@sha256:e16d98088cf804b7a8f363458b668e9a2c9b9f2a5916750e92fe597b5fda8c01";
+pub const DEFAULT_OPENCODE_VERSION: &str = "2.4.3";
+pub const DEFAULT_SANDBOX_IMAGE: &str = "modelseek/sandbox-dev:v1";
+pub const DEFAULT_LLAMA_CPU_IMAGE: &str = "ghcr.io/ggml-org/llama.cpp:server";
+pub const DEFAULT_LLAMA_CUDA_IMAGE: &str = "ghcr.io/ggml-org/llama.cpp:server-cuda";
+pub const DEFAULT_LLAMA_VULKAN_IMAGE: &str = "ghcr.io/ggml-org/llama.cpp:server-vulkan";
+
+/// Context-size candidates (descending) when auto-fitting maximum context to device memory.
+pub const CTX_LADDER: &[u32] = &[262_144, 196_608, 131_072, 98_304, 65_536, 49_152, 32_768, 16_384];
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct MsConfig {
+    pub data_root: PathBuf,
+    pub runtime_dir: PathBuf,
+    pub idle_timeout_secs: u64,
+    pub allow_root_fs: bool,
+
+    // Storage caps & automatic disk hygiene
+    pub max_model_cache_gb: u64,
+    pub min_free_disk_gb: u64,
+    pub max_runs_storage_gb: u64,
+    pub min_docker_free_gb: u64,
+    pub max_log_bytes: u64,
+    pub delete_models_on_complete: bool,
+    pub keep_top_n_models: usize,
+
+    // Qualification defaults
+    pub default_quants: Vec<String>,
+    /// Target upper bound for context window; with `ctx_auto_fit = true`, msd picks
+    /// the largest context <= min(default_ctx, model_max_ctx) that fits in VRAM/RAM.
+    pub default_ctx: u32,
+    pub min_ctx: u32,
+    pub ctx_auto_fit: bool,
+    pub default_kv_cache_type: String,
+    pub default_flash_attn: bool,
+    pub default_temperature: f32,
+    pub default_top_p: f32,
+    pub default_seed: i64,
+
+    // Staged progressive elimination knobs
+    pub l1_fail_fast_failures: u32,
+    pub l1_min_pass_rate: f64,
+    pub stage2_top_k: usize,
+    pub stage2_leader_margin: f64,
+    pub stage3_repeats: u32,
+    pub max_loop_repeats: u32,
+    pub max_same_tool_repeats: u32,
+    pub max_turns_l1: u32,
+    pub max_turns_l2: u32,
+    pub max_turns_l3: u32,
+
+    // Artifact discovery & auth
+    pub trusted_quantizers: Vec<String>,
+    pub hf_token: Option<String>,
+    pub hf_token_path: Option<PathBuf>,
+
+    // Pinned images & suites
+    pub sandbox_image: String,
+    pub opencode_version: String,
+    pub llama_cpu_image: String,
+    pub llama_cuda_image: String,
+    pub llama_vulkan_image: String,
+    pub extra_suite_dirs: Vec<PathBuf>,
+}
+
+impl Default for MsConfig {
+    fn default() -> Self {
+        Self {
+            data_root: default_data_root(),
+            runtime_dir: default_runtime_dir(),
+            idle_timeout_secs: 4 * 3600,
+            allow_root_fs: false,
+
+            max_model_cache_gb: 100,
+            min_free_disk_gb: 40,
+            max_runs_storage_gb: 10,
+            min_docker_free_gb: 3,
+            max_log_bytes: 64 * 1024 * 1024,
+            delete_models_on_complete: true,
+            keep_top_n_models: 1,
+
+            default_quants: vec!["Q4_K_M".to_string(), "Q8_0".to_string()],
+            // Maximize coding context window: target 128K (auto-clamped to model max
+            // and largest VRAM/RAM fit >= min_ctx) with q8_0 KV cache.
+            default_ctx: 131_072,
+            min_ctx: 16_384,
+            ctx_auto_fit: true,
+            default_kv_cache_type: "q8_0".to_string(),
+            default_flash_attn: true,
+            default_temperature: 0.2,
+            default_top_p: 0.95,
+            default_seed: 42,
+
+            l1_fail_fast_failures: 2,
+            l1_min_pass_rate: 0.95,
+            stage2_top_k: 3,
+            stage2_leader_margin: 0.15,
+            stage3_repeats: 3,
+            max_loop_repeats: 4,
+            max_same_tool_repeats: 8,
+            max_turns_l1: 40,
+            max_turns_l2: 80,
+            max_turns_l3: 150,
+
+            trusted_quantizers: vec![
+                "ggml-org".to_string(),
+                "unsloth".to_string(),
+                "bartowski".to_string(),
+                "lmstudio-community".to_string(),
+                "Qwen".to_string(),
+                "mistralai".to_string(),
+            ],
+            hf_token: None,
+            hf_token_path: None,
+
+            sandbox_image: DEFAULT_SANDBOX_IMAGE.to_string(),
+            opencode_version: DEFAULT_OPENCODE_VERSION.to_string(),
+            llama_cpu_image: DEFAULT_LLAMA_CPU_IMAGE.to_string(),
+            llama_cuda_image: DEFAULT_LLAMA_CUDA_IMAGE.to_string(),
+            llama_vulkan_image: DEFAULT_LLAMA_VULKAN_IMAGE.to_string(),
+            extra_suite_dirs: Vec::new(),
+        }
+    }
+}
+
+impl MsConfig {
+    pub fn load() -> Result<Self> {
+        let cfg_path = default_config_path();
+        Self::load_from(&cfg_path)
+    }
+
+    pub fn load_from(path: &Path) -> Result<Self> {
+        let mut cfg = if path.exists() {
+            let raw = std::fs::read_to_string(path)
+                .with_context(|| format!("reading config {}", path.display()))?;
+            toml::from_str::<MsConfig>(&raw)
+                .with_context(|| format!("parsing config {}", path.display()))?
+        } else {
+            MsConfig::default()
+        };
+
+        if let Ok(env_root) = std::env::var("MODELSEEK_DATA_ROOT")
+            && !env_root.is_empty() {
+                cfg.data_root = PathBuf::from(env_root);
+            }
+        if let Ok(env_rt) = std::env::var("MODELSEEK_RUNTIME_DIR")
+            && !env_rt.is_empty() {
+                cfg.runtime_dir = PathBuf::from(env_rt);
+            }
+        if let Ok(env_allow) = std::env::var("MODELSEEK_ALLOW_ROOT_FS")
+            && (env_allow == "1" || env_allow.eq_ignore_ascii_case("true")) {
+                cfg.allow_root_fs = true;
+            }
+        Ok(cfg)
+    }
+
+    pub fn db_path(&self) -> PathBuf {
+        self.data_root.join("modelseek.db")
+    }
+
+    pub fn models_cache_dir(&self) -> PathBuf {
+        self.data_root.join("cache").join("models")
+    }
+
+    pub fn toolchains_cache_dir(&self) -> PathBuf {
+        self.data_root.join("cache").join("toolchains")
+    }
+
+    pub fn configs_dir(&self) -> PathBuf {
+        self.data_root.join("configs")
+    }
+
+    pub fn runs_dir(&self) -> PathBuf {
+        self.data_root.join("runs")
+    }
+
+    pub fn work_dir(&self) -> PathBuf {
+        self.data_root.join("work")
+    }
+
+    pub fn logs_dir(&self) -> PathBuf {
+        self.data_root.join("logs")
+    }
+
+    pub fn external_suites_dir(&self) -> PathBuf {
+        self.data_root.join("suites")
+    }
+
+    pub fn socket_path(&self) -> PathBuf {
+        self.runtime_dir.join("msd.sock")
+    }
+
+    pub fn lock_path(&self) -> PathBuf {
+        self.runtime_dir.join("msd.lock")
+    }
+
+    pub fn pid_path(&self) -> PathBuf {
+        self.runtime_dir.join("msd.pid")
+    }
+
+    pub fn resolve_hf_token(&self) -> Option<String> {
+        if let Some(ref t) = self.hf_token {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        if let Ok(t) = std::env::var("HF_TOKEN") {
+            let trimmed = t.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+        let path = self.hf_token_path.clone().unwrap_or_else(|| {
+            home_dir().join(".cache").join("huggingface").join("token")
+        });
+        std::fs::read_to_string(path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+}
+
+pub fn home_dir() -> PathBuf {
+    std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+}
+
+pub fn default_config_path() -> PathBuf {
+    std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".config"))
+        .join("modelseek")
+        .join("config.toml")
+}
+
+pub fn default_data_root() -> PathBuf {
+    std::env::var_os("XDG_DATA_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| home_dir().join(".local").join("share"))
+        .join("modelseek")
+}
+
+pub fn default_runtime_dir() -> PathBuf {
+    std::env::var_os("XDG_RUNTIME_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join("modelseek")
+}

@@ -1,0 +1,6 @@
+id = "A06-five-step-chain"
+level = "L1"
+category = "agent"
+weight = 1
+timeout_secs = 300
+allowed_paths = ["src/**"]

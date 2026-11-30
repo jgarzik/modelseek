@@ -1,0 +1,1 @@
+In `src/lib.rs`, fix `clamp_score(v: i32) -> i32` so that values below 0 return 0, values above 100 return 100, and values in `0..=100` are returned unchanged. Keep `double_score` working. Run `cargo test` to verify.

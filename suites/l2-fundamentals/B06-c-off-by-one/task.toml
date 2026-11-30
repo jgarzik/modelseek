@@ -1,0 +1,6 @@
+id = "B06-c-off-by-one"
+level = "L2"
+category = "c"
+weight = 3
+timeout_secs = 900
+allowed_paths = ["src/**"]

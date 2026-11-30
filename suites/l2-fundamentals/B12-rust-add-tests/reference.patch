@@ -1,0 +1,78 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index c1c64b1..210765f 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -2,17 +2,30 @@ pub fn parse_csv_line(line: &str) -> Result<Vec<String>, &'static str> {
+     let mut out = Vec::new();
+     let mut cur = String::new();
+     let mut in_quotes = false;
+-    for ch in line.chars() {
+-        if ch == '"' {
+-            in_quotes = !in_quotes;
+-        } else if ch == ',' && !in_quotes {
++    let mut chars = line.chars().peekable();
++    while let Some(ch) = chars.next() {
++        if in_quotes {
++            if ch == '"' {
++                if chars.peek() == Some(&'"') {
++                    chars.next();
++                    cur.push('"');
++                } else {
++                    in_quotes = false;
++                }
++            } else {
++                cur.push(ch);
++            }
++        } else if ch == '"' {
++            in_quotes = true;
++        } else if ch == ',' {
+             out.push(std::mem::take(&mut cur));
+         } else {
+             cur.push(ch);
+         }
+     }
+-    if !cur.is_empty() {
+-        out.push(cur);
++    if in_quotes {
++        return Err("unterminated quote");
+     }
++    out.push(cur);
+     Ok(out)
+ }
+diff --git a/tests/csv_tests.rs b/tests/csv_tests.rs
+new file mode 100644
+index 0000000..d753c09
+--- /dev/null
++++ b/tests/csv_tests.rs
+@@ -0,0 +1,31 @@
++use task_crate::parse_csv_line;
++
++#[test]
++fn simple_fields() {
++    assert_eq!(parse_csv_line("x,y,z").unwrap(), vec!["x", "y", "z"]);
++}
++
++#[test]
++fn trailing_and_empty_fields() {
++    assert_eq!(parse_csv_line("a,,").unwrap(), vec!["a", "", ""]);
++}
++
++#[test]
++fn empty_line_single_empty_field() {
++    assert_eq!(parse_csv_line("").unwrap(), vec![""]);
++}
++
++#[test]
++fn quoted_comma() {
++    assert_eq!(parse_csv_line("\"a,b\",c").unwrap(), vec!["a,b", "c"]);
++}
++
++#[test]
++fn escaped_quotes_and_spaces() {
++    assert_eq!(parse_csv_line("\" hi \"\"there\"\" \",ok").unwrap(), vec![" hi \"there\" ", "ok"]);
++}
++
++#[test]
++fn unterminated_quote_errors() {
++    assert!(parse_csv_line("a,\"oops").is_err());
++}

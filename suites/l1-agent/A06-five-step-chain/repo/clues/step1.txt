@@ -1,0 +1,2 @@
+PART=ALP
+NEXT=clues/step2.txt

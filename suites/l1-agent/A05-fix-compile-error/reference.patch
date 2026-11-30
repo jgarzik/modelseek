@@ -1,0 +1,17 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index da4cf07..617168b 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,9 +1,11 @@
++use std::collections::HashMap;
++
+ pub fn word_counts(input: &str) -> HashMap<String, usize> {
+     let mut map = HashMap::new();
+     for w in input.split_whitespace() {
+         let key: String = w.to_lowercase();
+         let entry = map.entry(key).or_insert(0usize);
+-        *entry += "1";
++        *entry += 1;
+     }
+     map
+ }

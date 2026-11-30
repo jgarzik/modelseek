@@ -1,0 +1,1529 @@
+use crate::artifacts;
+use crate::backend::RunningInference;
+use crate::docker::{DockerCtl, WorkDirGuard};
+use crate::evaluator::run_evaluator;
+use crate::hw::{Feasibility, evaluate_feasibility, recommended_cpu_threads};
+use crate::logs::{RunLogWriter, compress_run_dir};
+use crate::proxy::{LoopLimits, RunProxyHandle, SamplingOverrides};
+use crate::sandbox::run_sandbox;
+use crate::state::DaemonState;
+use crate::suites::load_fixture;
+use crate::telemetry::TelemetrySamplerHandle;
+use anyhow::Result;
+use chrono::Utc;
+use ms_core::db_ro;
+use ms_core::ipc::{
+    AddModelItemResult, AddModelsRequest, AddModelsResponse, PatchModelRequest, RunControlRequest,
+    RunsQuery,
+};
+use ms_core::types::{
+    ActivePhase, ArtifactRecord, ConfigRecord, ConfigStatus, DaemonEvent, ExecMode, HardwareTarget,
+    LogStream, ModelRecord, ModelStatus, RunRecord, RunStatus, RuntimeParams, TaskLevel,
+    TaskRecord, compute_config_id,
+};
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use tracing::{error, info, warn};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkUnit {
+    pub config_id: String,
+    pub task_id: String,
+    pub repeat_idx: u32,
+    pub stage: u32,
+}
+
+/// Non-blocking mid-run hopper ingestion (`POST /v1/hopper/models`).
+/// Inserts `models` rows immediately (`status = 'resolving'`) and spawns an async
+/// metadata-only resolver task that expands feasible `configs` rows without touching weights.
+pub async fn enqueue_models(
+    st: Arc<DaemonState>,
+    req: AddModelsRequest,
+) -> Result<AddModelsResponse> {
+    let now = Utc::now().to_rfc3339();
+    let priority = req.priority.unwrap_or(100);
+    let exec_mode = req.exec_mode.unwrap_or(ExecMode::Staged);
+    let mut added = Vec::new();
+
+    for spec in req.specs {
+        let model_id = canonical_model_id(&spec);
+        let display_name = short_display_name(&model_id);
+        let model = ModelRecord {
+            id: model_id.clone(),
+            display_name,
+            source_spec: spec.clone(),
+            priority,
+            status: ModelStatus::Resolving,
+            error_message: None,
+            added_at: now.clone(),
+        };
+        st.db.upsert_model(model).await?;
+        st.emit_event(DaemonEvent::ModelAdded {
+            ts_ms: Utc::now().timestamp_millis(),
+            model_id: model_id.clone(),
+            source_spec: spec.clone(),
+        });
+
+        added.push(AddModelItemResult {
+            model_id: model_id.clone(),
+            source_spec: spec.clone(),
+            status: "resolving".to_string(),
+        });
+
+        // Spawn lightweight async metadata-only resolver
+        let st_bg = st.clone();
+        let quants_req = req.quants.clone().unwrap_or_default();
+        let hw_req = req.hardware.clone();
+        let ctx_req = req.context_size;
+        let kv_req = req.kv_cache_type.clone();
+        let no_start = req.no_start;
+
+        tokio::spawn(async move {
+            resolve_and_expand_model(
+                st_bg,
+                model_id,
+                spec,
+                quants_req,
+                hw_req,
+                ctx_req,
+                kv_req,
+                priority,
+                exec_mode,
+                no_start,
+            )
+            .await;
+        });
+    }
+
+    Ok(AddModelsResponse {
+        message: format!(
+            "Queued {} model(s) for metadata resolution ({} mode).",
+            added.len(),
+            exec_mode.as_str()
+        ),
+        added,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn resolve_and_expand_model(
+    st: Arc<DaemonState>,
+    model_id: String,
+    source_spec: String,
+    quants_req: Vec<String>,
+    hw_req: Option<Vec<HardwareTarget>>,
+    explicit_ctx: Option<u32>,
+    explicit_kv: Option<String>,
+    priority: i32,
+    exec_mode: ExecMode,
+    no_start: bool,
+) {
+    let artifacts = match artifacts::resolve_model_artifacts(&st.cfg, &model_id, &source_spec, &quants_req).await {
+        Ok(a) => a,
+        Err(e) => {
+            error!(model_id = %model_id, error = %e, "artifact resolution failed");
+            let _ = st
+                .db
+                .update_model_status(model_id, ModelStatus::Error, Some(e.to_string()))
+                .await;
+            return;
+        }
+    };
+
+    let hw_profile = st.hw_profile.read().await.clone();
+    let targets: Vec<HardwareTarget> = hw_req.unwrap_or_else(|| {
+        HardwareTarget::mvp_targets()
+            .iter()
+            .copied()
+            .filter(|t| hw_profile.device(*t).map(|d| d.available).unwrap_or(false))
+            .collect()
+    });
+
+    let mut feasible_count = 0usize;
+    let mut skipped_count = 0usize;
+    let now = Utc::now().to_rfc3339();
+
+    for art in artifacts {
+        if let Err(e) = st.db.upsert_artifact(art.clone()).await {
+            error!(artifact_id = %art.id, error = %e, "failed to persist artifact");
+            continue;
+        }
+
+        for &target in &targets {
+            let image_name = match target {
+                HardwareTarget::Cpu => st.cfg.llama_cpu_image.clone(),
+                HardwareTarget::GpuNvidia => st.cfg.llama_cuda_image.clone(),
+                HardwareTarget::GpuIntel => st.cfg.llama_vulkan_image.clone(),
+                HardwareTarget::NpuIntel => "openvino".to_string(),
+            };
+
+            // Default Vulkan (gpu:intel) to f16 KV + flash_attn=off to avoid Intel ANV
+            // quantized-KV logit corruption / premature EOS, unless user overrides --kv.
+            let kv_cache_type = explicit_kv.clone().unwrap_or_else(|| {
+                if target == HardwareTarget::GpuIntel {
+                    "f16".to_string()
+                } else {
+                    st.cfg.default_kv_cache_type.clone()
+                }
+            });
+            let flash_attn = if target == HardwareTarget::GpuIntel {
+                false
+            } else {
+                st.cfg.default_flash_attn
+            };
+
+            let feas = evaluate_feasibility(
+                &hw_profile,
+                target,
+                art.size_bytes,
+                art.gguf_meta.as_ref(),
+                explicit_ctx,
+                &st.cfg,
+                &kv_cache_type,
+            );
+
+            let (context_size, status, reason) = match feas {
+                Feasibility::Feasible { context_size, .. } => {
+                    feasible_count += 1;
+                    let init_status = if no_start {
+                        ConfigStatus::Paused
+                    } else {
+                        ConfigStatus::Queued
+                    };
+                    (context_size, init_status, None)
+                }
+                Feasibility::Skipped { reason } => {
+                    skipped_count += 1;
+                    (
+                        explicit_ctx.unwrap_or(st.cfg.default_ctx),
+                        ConfigStatus::Skipped,
+                        Some(reason),
+                    )
+                }
+            };
+
+            let runtime_params = RuntimeParams {
+                kv_cache_type: kv_cache_type.clone(),
+                flash_attn,
+                threads: if target == HardwareTarget::Cpu {
+                    Some(recommended_cpu_threads(hw_profile.cpu_cores))
+                } else {
+                    None
+                },
+                ngl: if target == HardwareTarget::Cpu { 0 } else { 999 },
+                temperature: st.cfg.default_temperature,
+                top_p: st.cfg.default_top_p,
+                seed: st.cfg.default_seed,
+            };
+
+            let cfg_id = compute_config_id(
+                &hw_profile.id,
+                &art.id,
+                target,
+                "llama.cpp",
+                &image_name,
+                context_size,
+                &runtime_params,
+            );
+
+            let cfg_rec = ConfigRecord {
+                id: cfg_id,
+                hardware_profile_id: hw_profile.id.clone(),
+                model_id: model_id.clone(),
+                artifact_id: art.id.clone(),
+                device: target,
+                backend: "llama.cpp".to_string(),
+                backend_image_digest: image_name,
+                context_size,
+                runtime_params,
+                chat_template_hash: art.gguf_meta.as_ref().and_then(|m| m.chat_template_hash.clone()),
+                exec_mode,
+                stage: 1,
+                status,
+                skip_or_fail_reason: reason,
+                priority,
+                created_at: now.clone(),
+                updated_at: now.clone(),
+                model_display_name: None,
+                quantization: Some(art.quantization.clone()),
+            };
+            let _ = st.db.upsert_config(cfg_rec).await;
+        }
+    }
+
+    let final_model_status = if feasible_count == 0 {
+        ModelStatus::Completed
+    } else if no_start {
+        ModelStatus::Paused
+    } else {
+        ModelStatus::Active
+    };
+    let _ = st
+        .db
+        .update_model_status(model_id.clone(), final_model_status, None)
+        .await;
+
+    info!(
+        model_id = %model_id,
+        feasible = feasible_count,
+        skipped = skipped_count,
+        "resolved model into hopper configs"
+    );
+    st.emit_event(DaemonEvent::ModelResolved {
+        ts_ms: Utc::now().timestamp_millis(),
+        model_id,
+        feasible_configs: feasible_count,
+        skipped_configs: skipped_count,
+    });
+    st.schedule_notify.notify_waiters();
+}
+
+pub async fn patch_model(
+    st: &Arc<DaemonState>,
+    model_id: &str,
+    req: PatchModelRequest,
+) -> Result<()> {
+    match req.action.as_str() {
+        "pause" => {
+            st.db
+                .update_model_status(model_id.to_string(), ModelStatus::Paused, None)
+                .await?;
+            st.db
+                .set_model_configs_status(
+                    model_id.to_string(),
+                    vec![ConfigStatus::Queued, ConfigStatus::PassedL1, ConfigStatus::PassedL2],
+                    ConfigStatus::Paused,
+                )
+                .await?;
+        }
+        "resume" => {
+            st.db
+                .update_model_status(model_id.to_string(), ModelStatus::Active, None)
+                .await?;
+            st.db
+                .set_model_configs_status(
+                    model_id.to_string(),
+                    vec![ConfigStatus::Paused],
+                    ConfigStatus::Queued,
+                )
+                .await?;
+            st.schedule_notify.notify_waiters();
+        }
+        "drop" => {
+            st.db
+                .update_model_status(model_id.to_string(), ModelStatus::Dropped, None)
+                .await?;
+            st.db
+                .set_model_configs_status(
+                    model_id.to_string(),
+                    vec![
+                        ConfigStatus::Queued,
+                        ConfigStatus::Paused,
+                        ConfigStatus::PassedL1,
+                        ConfigStatus::PassedL2,
+                    ],
+                    ConfigStatus::Dropped,
+                )
+                .await?;
+            let _ = artifacts::reap_unreferenced_models(st, None).await;
+        }
+        "prioritize" => {
+            let p = req.priority.unwrap_or(200);
+            st.db.update_model_priority(model_id.to_string(), p).await?;
+            st.schedule_notify.notify_waiters();
+        }
+        other => anyhow::bail!("unknown model action '{other}'"),
+    }
+    Ok(())
+}
+
+pub async fn handle_run_control(st: &Arc<DaemonState>, req: RunControlRequest) -> Result<()> {
+    match req.action.as_str() {
+        "pause" => {
+            st.paused.store(true, Ordering::Relaxed);
+            st.set_phase(ActivePhase::Paused {
+                since_ms: Utc::now().timestamp_millis(),
+            });
+        }
+        "start" | "resume" => {
+            st.paused.store(false, Ordering::Relaxed);
+            st.schedule_notify.notify_waiters();
+        }
+        "cancel" => {
+            st.active_cancel.notify_waiters();
+        }
+        other => anyhow::bail!("unknown control action '{other}'"),
+    }
+    Ok(())
+}
+
+/// Active warm inference container context for config-locality scheduling.
+#[derive(Debug, Clone, Copy)]
+pub struct WarmContext<'a> {
+    pub config_id: &'a str,
+    pub stage: u32,
+}
+
+/// Deterministic serial priority selector (design.md §4.3 & §4.13):
+/// 1. Config locality first within active stage (avoid tearing down a warm container).
+/// 2. Stage-1-First newcomer preemption (Stage 1 before Stage 2 before Stage 3).
+/// 3. Priority DESC, then artifact-grouped locality (prefer cached/same artifact so a
+///    downloaded GGUF finishes all its devices before moving on and auto-deleting),
+///    then device order (gpu:nvidia -> gpu:intel -> cpu), then created_at ASC.
+pub fn select_next_work_unit(
+    configs: &[ConfigRecord],
+    tasks: &[TaskRecord],
+    runs: &[RunRecord],
+    cached_artifact_ids: &HashSet<String>,
+    warm: Option<WarmContext<'_>>,
+    last_artifact_id: Option<&str>,
+    stage3_repeats: u32,
+) -> Option<WorkUnit> {
+    let runnable: Vec<&ConfigRecord> = configs
+        .iter()
+        .filter(|c| c.status.is_runnable())
+        .collect();
+    if runnable.is_empty() || tasks.is_empty() {
+        return None;
+    }
+
+    // 1. Config locality within the SAME active stage only (at stage boundaries,
+    //    Stage-1-First newcomers/peers preempt before advancing to Stage 2/3).
+    if let Some(w) = warm
+        && let Some(wcfg) = runnable
+            .iter()
+            .find(|c| c.id == w.config_id && active_stage(c) == w.stage)
+        && let Some(wu) = next_task_for_config(wcfg, tasks, runs, stage3_repeats)
+    {
+        return Some(wu);
+    }
+
+    // 2. Rank runnable configs: Stage ASC (Stage-1-First!), Priority DESC,
+    //    Artifact locality (same as last_artifact_id, then already cached),
+    //    Device order (gpu:nvidia -> gpu:intel -> cpu), Created ASC.
+    let mut sorted = runnable;
+    sorted.sort_by(|a, b| {
+        let a_stage = active_stage(a);
+        let b_stage = active_stage(b);
+        let a_same_art = last_artifact_id == Some(a.artifact_id.as_str());
+        let b_same_art = last_artifact_id == Some(b.artifact_id.as_str());
+        let a_cached = cached_artifact_ids.contains(&a.artifact_id);
+        let b_cached = cached_artifact_ids.contains(&b.artifact_id);
+
+        a_stage
+            .cmp(&b_stage)
+            .then_with(|| b.priority.cmp(&a.priority))
+            .then_with(|| b_same_art.cmp(&a_same_art))
+            .then_with(|| b_cached.cmp(&a_cached))
+            .then_with(|| a.artifact_id.cmp(&b.artifact_id))
+            .then_with(|| a.device.cmp(&b.device))
+            .then_with(|| a.created_at.cmp(&b.created_at))
+    });
+
+    for cfg in sorted {
+        if let Some(wu) = next_task_for_config(cfg, tasks, runs, stage3_repeats) {
+            return Some(wu);
+        }
+    }
+    None
+}
+
+fn active_stage(c: &ConfigRecord) -> u32 {
+    match c.status {
+        ConfigStatus::PassedL1 => 2,
+        ConfigStatus::PassedL2 => 3,
+        _ => c.stage.max(1),
+    }
+}
+
+fn next_task_for_config(
+    cfg: &ConfigRecord,
+    tasks: &[TaskRecord],
+    runs: &[RunRecord],
+    stage3_repeats: u32,
+) -> Option<WorkUnit> {
+    let stage = active_stage(cfg);
+    let level = match stage {
+        1 => TaskLevel::L1,
+        2 => TaskLevel::L2,
+        _ => TaskLevel::L3,
+    };
+    let repeats = if stage >= 3 { stage3_repeats.max(1) } else { 1 };
+
+    let mut stage_tasks: Vec<&TaskRecord> = tasks.iter().filter(|t| t.level == level).collect();
+    stage_tasks.sort_by(|a, b| a.id.cmp(&b.id));
+
+    for rep in 0..repeats {
+        for t in &stage_tasks {
+            let done = runs.iter().any(|r| {
+                r.config_id == cfg.id
+                    && r.task_id == t.id
+                    && r.repeat_idx == rep
+                    && r.status.is_finished()
+                    && r.status != RunStatus::Interrupted
+                    && r.status != RunStatus::Cancelled
+            });
+            if !done {
+                return Some(WorkUnit {
+                    config_id: cfg.id.clone(),
+                    task_id: t.id.clone(),
+                    repeat_idx: rep,
+                    stage,
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Evaluate stage completion, L1 fail-fast early-abort, Stage 2 pruning, and terminal transitions.
+async fn evaluate_stage_transitions(
+    st: &Arc<DaemonState>,
+    config_id: &str,
+) -> Result<bool> {
+    let cfg_l1_fail_fast = st.cfg.l1_fail_fast_failures;
+    let cfg_l1_min_rate = st.cfg.l1_min_pass_rate;
+    let cfg_top_k = st.cfg.stage2_top_k;
+    let cfg_margin = st.cfg.stage2_leader_margin;
+    let cfg_s3_reps = st.cfg.stage3_repeats;
+
+    let cid = config_id.to_string();
+    let (cfg_opt, all_cfgs, tasks, runs) = st
+        .db
+        .read(move |conn| {
+            Ok((
+                db_ro::get_config(conn, &cid)?,
+                db_ro::list_configs(conn)?,
+                db_ro::list_tasks(conn)?,
+                db_ro::list_runs(
+                    conn,
+                    &RunsQuery {
+                        model_id: None,
+                        config_id: None,
+                        status: None,
+                        level: None,
+                        limit: None,
+                    },
+                )?,
+            ))
+        })
+        .await?;
+
+    let Some(cfg_rec) = cfg_opt else {
+        return Ok(false);
+    };
+    if cfg_rec.status.is_terminal() {
+        return Ok(true);
+    }
+
+    let l1_tasks: Vec<&TaskRecord> = tasks.iter().filter(|t| t.level == TaskLevel::L1).collect();
+    let l2_tasks: Vec<&TaskRecord> = tasks.iter().filter(|t| t.level == TaskLevel::L2).collect();
+    let l3_tasks: Vec<&TaskRecord> = tasks.iter().filter(|t| t.level == TaskLevel::L3).collect();
+
+    let cfg_runs: Vec<&RunRecord> = runs
+        .iter()
+        .filter(|r| {
+            r.config_id == cfg_rec.id
+                && r.status.is_finished()
+                && r.status != RunStatus::Interrupted
+                && r.status != RunStatus::Cancelled
+        })
+        .collect();
+
+    let stage = active_stage(&cfg_rec);
+
+    if stage == 1 {
+        let l1_ids: HashSet<&str> = l1_tasks.iter().map(|t| t.id.as_str()).collect();
+        let l1_runs: Vec<&&RunRecord> = cfg_runs
+            .iter()
+            .filter(|r| l1_ids.contains(r.task_id.as_str()))
+            .collect();
+        let l1_fails = l1_runs.iter().filter(|r| r.passed != Some(true)).count() as u32;
+        let l1_passes = l1_runs.iter().filter(|r| r.passed == Some(true)).count() as u32;
+
+        // Fail-fast early abort in Staged mode
+        if cfg_rec.exec_mode == ExecMode::Staged && l1_fails >= cfg_l1_fail_fast {
+            let reason = format!("disqualified: L1 fail-fast ({l1_fails} failures)");
+            st.db
+                .update_config_status(
+                    cfg_rec.id.clone(),
+                    ConfigStatus::Disqualified,
+                    Some(1),
+                    Some(reason.clone()),
+                )
+                .await?;
+            st.emit_event(DaemonEvent::ConfigTransition {
+                ts_ms: Utc::now().timestamp_millis(),
+                config_id: cfg_rec.id.clone(),
+                status: ConfigStatus::Disqualified,
+                reason: Some(reason),
+            });
+            return Ok(true);
+        }
+
+        // Did all L1 tasks finish?
+        if l1_runs.len() >= l1_tasks.len() {
+            let rate = if l1_tasks.is_empty() {
+                1.0
+            } else {
+                l1_passes as f64 / l1_tasks.len() as f64
+            };
+            if cfg_rec.exec_mode == ExecMode::Staged && rate < cfg_l1_min_rate {
+                let reason = format!(
+                    "disqualified: L1 pass rate {:.1}% < {:.1}%",
+                    rate * 100.0,
+                    cfg_l1_min_rate * 100.0
+                );
+                st.db
+                    .update_config_status(
+                        cfg_rec.id.clone(),
+                        ConfigStatus::Disqualified,
+                        Some(1),
+                        Some(reason.clone()),
+                    )
+                    .await?;
+                st.emit_event(DaemonEvent::ConfigTransition {
+                    ts_ms: Utc::now().timestamp_millis(),
+                    config_id: cfg_rec.id.clone(),
+                    status: ConfigStatus::Disqualified,
+                    reason: Some(reason),
+                });
+                return Ok(true);
+            }
+
+            if l2_tasks.is_empty() && l3_tasks.is_empty() {
+                st.db
+                    .update_config_status(cfg_rec.id.clone(), ConfigStatus::Completed, Some(1), None)
+                    .await?;
+                return Ok(true);
+            } else if !l2_tasks.is_empty() {
+                st.db
+                    .update_config_status(cfg_rec.id.clone(), ConfigStatus::PassedL1, Some(2), None)
+                    .await?;
+                st.emit_event(DaemonEvent::ConfigTransition {
+                    ts_ms: Utc::now().timestamp_millis(),
+                    config_id: cfg_rec.id.clone(),
+                    status: ConfigStatus::PassedL1,
+                    reason: None,
+                });
+                return Ok(false);
+            } else {
+                st.db
+                    .update_config_status(cfg_rec.id.clone(), ConfigStatus::PassedL2, Some(3), None)
+                    .await?;
+                return Ok(false);
+            }
+        }
+        return Ok(false);
+    }
+
+    if stage == 2 {
+        let l2_ids: HashSet<&str> = l2_tasks.iter().map(|t| t.id.as_str()).collect();
+        let l2_done = cfg_runs
+            .iter()
+            .filter(|r| l2_ids.contains(r.task_id.as_str()))
+            .count();
+        if l2_done >= l2_tasks.len() {
+            if l3_tasks.is_empty() {
+                st.db
+                    .update_config_status(cfg_rec.id.clone(), ConfigStatus::Completed, Some(2), None)
+                    .await?;
+                st.emit_event(DaemonEvent::ConfigTransition {
+                    ts_ms: Utc::now().timestamp_millis(),
+                    config_id: cfg_rec.id.clone(),
+                    status: ConfigStatus::Completed,
+                    reason: None,
+                });
+                return Ok(true);
+            }
+
+            // Stage 2 -> Stage 3 promotion/pruning (when L3 tasks exist)
+            if cfg_rec.exec_mode == ExecMode::BruteForce {
+                st.db
+                    .update_config_status(cfg_rec.id.clone(), ConfigStatus::PassedL2, Some(3), None)
+                    .await?;
+                return Ok(false);
+            }
+
+            // Compute L1+L2 attempted weighted pass rate for all configs that finished L2
+            let mut l2_scores: Vec<(String, f64)> = Vec::new();
+            let task_w: HashMap<&str, u32> = tasks.iter().map(|t| (t.id.as_str(), t.weight)).collect();
+            for c in &all_cfgs {
+                let cr: Vec<&RunRecord> = runs
+                    .iter()
+                    .filter(|r| r.config_id == c.id && r.status.is_finished())
+                    .collect();
+                let c_l2_done = cr.iter().filter(|r| l2_ids.contains(r.task_id.as_str())).count();
+                if c_l2_done >= l2_tasks.len() && c.status != ConfigStatus::Disqualified {
+                    let mut w_pass = 0.0;
+                    let mut w_tot = 0.0;
+                    for r in cr {
+                        let w = *task_w.get(r.task_id.as_str()).unwrap_or(&1) as f64;
+                        w_tot += w;
+                        if r.passed == Some(true) {
+                            w_pass += w;
+                        }
+                    }
+                    l2_scores.push((c.id.clone(), if w_tot > 0.0 { w_pass / w_tot } else { 0.0 }));
+                }
+            }
+            l2_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            let leader = l2_scores.first().map(|x| x.1).unwrap_or(0.0);
+            let rank = l2_scores
+                .iter()
+                .position(|(id, _)| id == &cfg_rec.id)
+                .unwrap_or(usize::MAX);
+            let my_score = l2_scores
+                .iter()
+                .find(|(id, _)| id == &cfg_rec.id)
+                .map(|x| x.1)
+                .unwrap_or(0.0);
+
+            if rank < cfg_top_k || (leader - my_score) <= cfg_margin {
+                st.db
+                    .update_config_status(cfg_rec.id.clone(), ConfigStatus::PassedL2, Some(3), None)
+                    .await?;
+                return Ok(false);
+            } else {
+                let reason = format!(
+                    "pruned after Stage 2 (rank={}, score={:.1}%, leader={:.1}%)",
+                    rank + 1,
+                    my_score * 100.0,
+                    leader * 100.0
+                );
+                st.db
+                    .update_config_status(
+                        cfg_rec.id.clone(),
+                        ConfigStatus::Pruned,
+                        Some(2),
+                        Some(reason.clone()),
+                    )
+                    .await?;
+                st.emit_event(DaemonEvent::ConfigTransition {
+                    ts_ms: Utc::now().timestamp_millis(),
+                    config_id: cfg_rec.id.clone(),
+                    status: ConfigStatus::Pruned,
+                    reason: Some(reason),
+                });
+                return Ok(true);
+            }
+        }
+        return Ok(false);
+    }
+
+    // Stage 3 (L3 with repeats)
+    let l3_ids: HashSet<&str> = l3_tasks.iter().map(|t| t.id.as_str()).collect();
+    let l3_done = cfg_runs
+        .iter()
+        .filter(|r| l3_ids.contains(r.task_id.as_str()))
+        .count();
+    if l3_done >= l3_tasks.len() * (cfg_s3_reps.max(1) as usize) {
+        st.db
+            .update_config_status(cfg_rec.id.clone(), ConfigStatus::Completed, Some(3), None)
+            .await?;
+        st.emit_event(DaemonEvent::ConfigTransition {
+            ts_ms: Utc::now().timestamp_millis(),
+            config_id: cfg_rec.id.clone(),
+            status: ConfigStatus::Completed,
+            reason: None,
+        });
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
+async fn update_parent_model_completion(st: &Arc<DaemonState>, model_id: &str) {
+    let mid = model_id.to_string();
+    let all_done = st
+        .db
+        .read(move |conn| {
+            let cfgs = db_ro::list_configs(conn)?;
+            let mine: Vec<_> = cfgs.into_iter().filter(|c| c.model_id == mid).collect();
+            Ok(!mine.is_empty() && mine.iter().all(|c| c.status.is_terminal()))
+        })
+        .await
+        .unwrap_or(false);
+    if all_done {
+        let _ = st
+            .db
+            .update_model_status(model_id.to_string(), ModelStatus::Completed, None)
+            .await;
+    }
+}
+
+/// Main strict serial qualification worker loop (1 inference container + 1 run at a time).
+pub async fn run_serial_worker(st: Arc<DaemonState>) {
+    let docker = match DockerCtl::connect(st.boot_id.clone()) {
+        Ok(d) => d,
+        Err(e) => {
+            error!(error = %e, "docker connection failed; serial qualification worker disabled");
+            return;
+        }
+    };
+
+    let mut warm_inf: Option<RunningInference> = None;
+    let mut warm_stage: Option<u32> = None;
+    let mut last_artifact_id: Option<String> = None;
+
+    loop {
+        if st.shutting_down.load(Ordering::Relaxed) {
+            break;
+        }
+
+        if st.paused.load(Ordering::Relaxed) {
+            if let Some(inf) = warm_inf.take() {
+                st.set_phase(ActivePhase::TearingDown {
+                    config_id: inf.config_id.clone(),
+                    device: inf.device,
+                });
+                inf.stop(&docker, false).await;
+            }
+            st.set_phase(ActivePhase::Paused {
+                since_ms: Utc::now().timestamp_millis(),
+            });
+            tokio::select! {
+                _ = st.schedule_notify.notified() => {},
+                _ = st.shutdown_notify.notified() => break,
+                _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+            }
+            continue;
+        }
+
+        // Query DB snapshot to pick the next serial work unit
+        let warm_cid = warm_inf.as_ref().map(|i| i.config_id.clone());
+        let wstage_copy = warm_stage;
+        let last_aid = last_artifact_id.clone();
+        let s3_reps = st.cfg.stage3_repeats;
+        let next_res = st
+            .db
+            .read(move |conn| {
+                let configs = db_ro::list_configs(conn)?;
+                let tasks = db_ro::list_tasks(conn)?;
+                let runs = db_ro::list_runs(
+                    conn,
+                    &RunsQuery {
+                        model_id: None,
+                        config_id: None,
+                        status: None,
+                        level: None,
+                        limit: None,
+                    },
+                )?;
+                let arts = db_ro::list_artifacts(conn)?;
+                let cached: HashSet<String> = arts
+                    .into_iter()
+                    .filter(|a| {
+                        a.local_path
+                            .as_deref()
+                            .map(|p| std::path::Path::new(p).exists())
+                            .unwrap_or(false)
+                    })
+                    .map(|a| a.id)
+                    .collect();
+                let warm = warm_cid
+                    .as_deref()
+                    .zip(wstage_copy)
+                    .map(|(config_id, stage)| WarmContext { config_id, stage });
+                let wu = select_next_work_unit(
+                    &configs,
+                    &tasks,
+                    &runs,
+                    &cached,
+                    warm,
+                    last_aid.as_deref(),
+                    s3_reps,
+                );
+                Ok(wu)
+            })
+            .await;
+
+        let next_wu = match next_res {
+            Ok(Some(wu)) => wu,
+            Ok(None) => {
+                // No pending work: tear down warm container cleanly so VRAM/RAM is released
+                if let Some(inf) = warm_inf.take() {
+                    st.set_phase(ActivePhase::TearingDown {
+                        config_id: inf.config_id.clone(),
+                        device: inf.device,
+                    });
+                    inf.stop(&docker, true).await;
+                    let _ = artifacts::reap_unreferenced_models(&st, None).await;
+                }
+                if !matches!(st.current_snapshot().phase, ActivePhase::Idle { .. }) {
+                    st.set_phase(ActivePhase::Idle {
+                        idle_since_ms: Utc::now().timestamp_millis(),
+                    });
+                }
+                tokio::select! {
+                    _ = st.schedule_notify.notified() => {},
+                    _ = st.shutdown_notify.notified() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(2)) => {},
+                }
+                continue;
+            }
+            Err(e) => {
+                warn!(error = %e, "scheduler DB query failed");
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+
+        // Load full ConfigRecord, ArtifactRecord, TaskRecord
+        let (cfg_rec, art_rec, task_rec) = match load_work_records(&st, &next_wu).await {
+            Ok(Some(triple)) => triple,
+            Ok(None) => continue,
+            Err(e) => {
+                warn!(error = %e, "failed loading work unit records");
+                continue;
+            }
+        };
+
+        // Switch inference container if needed
+        let need_start = warm_inf
+            .as_ref()
+            .map(|i| i.config_id != cfg_rec.id)
+            .unwrap_or(true);
+        if need_start {
+            if let Some(prev) = warm_inf.take() {
+                st.set_phase(ActivePhase::TearingDown {
+                    config_id: prev.config_id.clone(),
+                    device: prev.device,
+                });
+                let prev_terminal = st
+                    .db
+                    .read({
+                        let pid = prev.config_id.clone();
+                        move |conn| {
+                            Ok(db_ro::get_config(conn, &pid)?
+                                .map(|c| c.status.is_terminal())
+                                .unwrap_or(true))
+                        }
+                    })
+                    .await
+                    .unwrap_or(true);
+                prev.stop(&docker, prev_terminal).await;
+                let _ = artifacts::reap_unreferenced_models(&st, Some(&cfg_rec.artifact_id)).await;
+            }
+
+            // Dedicated non-timed between-run download window
+            let _ = st
+                .db
+                .update_config_status(cfg_rec.id.clone(), ConfigStatus::Fetching, None, None)
+                .await;
+            let model_path = match artifacts::ensure_artifact_cached(&st, &art_rec, None).await {
+                Ok(p) => p,
+                Err(e) => {
+                    let msg = e.to_string();
+                    let status = if msg.starts_with("skipped:") {
+                        ConfigStatus::Skipped
+                    } else {
+                        ConfigStatus::Error
+                    };
+                    error!(config_id = %cfg_rec.id, error = %msg, "artifact download failed");
+                    let _ = st
+                        .db
+                        .update_config_status(cfg_rec.id.clone(), status, None, Some(msg))
+                        .await;
+                    update_parent_model_completion(&st, &cfg_rec.model_id).await;
+                    continue;
+                }
+            };
+
+            let _ = st
+                .db
+                .update_config_status(cfg_rec.id.clone(), ConfigStatus::Running, None, None)
+                .await;
+            st.set_phase(ActivePhase::LoadingModel {
+                config_id: cfg_rec.id.clone(),
+                model_id: cfg_rec.model_id.clone(),
+                device: cfg_rec.device,
+                elapsed_s: 0.0,
+            });
+
+            let hw_profile = st.hw_profile.read().await.clone();
+            match RunningInference::start(&docker, &st.cfg, &hw_profile, &cfg_rec, &model_path).await {
+                Ok(inf) => {
+                    info!(
+                        config_id = %cfg_rec.id,
+                        device = %cfg_rec.device,
+                        load_secs = format!("{:.1}", inf.load_telemetry.model_load_secs),
+                        "inference container ready"
+                    );
+                    last_artifact_id = Some(cfg_rec.artifact_id.clone());
+                    warm_stage = Some(next_wu.stage);
+                    warm_inf = Some(inf);
+                }
+                Err(e) => {
+                    let msg = format!("inference start failed: {e}");
+                    error!(config_id = %cfg_rec.id, error = %msg);
+                    let _ = st
+                        .db
+                        .update_config_status(
+                            cfg_rec.id.clone(),
+                            ConfigStatus::Error,
+                            None,
+                            Some(msg),
+                        )
+                        .await;
+                    update_parent_model_completion(&st, &cfg_rec.model_id).await;
+                    let _ = artifacts::reap_unreferenced_models(&st, None).await;
+                    continue;
+                }
+            }
+        } else {
+            warm_stage = Some(next_wu.stage);
+            let _ = st
+                .db
+                .update_config_status(cfg_rec.id.clone(), ConfigStatus::Running, None, None)
+                .await;
+        }
+
+        // Execute the single atomic (config, task, repeat) run
+        if let Some(ref inf) = warm_inf
+            && let Err(e) = execute_single_run(&st, &docker, inf, &cfg_rec, &task_rec, next_wu.repeat_idx).await {
+                error!(
+                    config_id = %cfg_rec.id,
+                    task_id = %task_rec.id,
+                    error = %e,
+                    "run execution error"
+                );
+            }
+
+        // Restore runnable status before stage evaluation so evaluate_stage_transitions sees clean state
+        let restore_status = match next_wu.stage {
+            1 => ConfigStatus::Queued,
+            2 => ConfigStatus::PassedL1,
+            _ => ConfigStatus::PassedL2,
+        };
+        let _ = st
+            .db
+            .update_config_status(cfg_rec.id.clone(), restore_status, Some(next_wu.stage), None)
+            .await;
+
+        let became_terminal = evaluate_stage_transitions(&st, &cfg_rec.id)
+            .await
+            .unwrap_or(false);
+        if became_terminal {
+            warm_stage = None;
+            if let Some(inf) = warm_inf.take() {
+                st.set_phase(ActivePhase::TearingDown {
+                    config_id: inf.config_id.clone(),
+                    device: inf.device,
+                });
+                inf.stop(&docker, true).await;
+            }
+            update_parent_model_completion(&st, &cfg_rec.model_id).await;
+            let _ = artifacts::reap_unreferenced_models(&st, None).await;
+        }
+    }
+
+    // Final cleanup on daemon shutdown
+    if let Some(inf) = warm_inf.take() {
+        inf.stop(&docker, false).await;
+    }
+}
+
+async fn load_work_records(
+    st: &Arc<DaemonState>,
+    wu: &WorkUnit,
+) -> Result<Option<(ConfigRecord, ArtifactRecord, TaskRecord)>> {
+    let cid = wu.config_id.clone();
+    let tid = wu.task_id.clone();
+    st.db
+        .read(move |conn| {
+            let Some(cfg) = db_ro::get_config(conn, &cid)? else {
+                return Ok(None);
+            };
+            let Some(art) = db_ro::get_artifact(conn, &cfg.artifact_id)? else {
+                return Ok(None);
+            };
+            let Some(task) = db_ro::get_task(conn, &tid)? else {
+                return Ok(None);
+            };
+            Ok(Some((cfg, art, task)))
+        })
+        .await
+}
+
+async fn execute_single_run(
+    st: &Arc<DaemonState>,
+    docker: &DockerCtl,
+    inf: &RunningInference,
+    cfg_rec: &ConfigRecord,
+    task_rec: &TaskRecord,
+    repeat_idx: u32,
+) -> Result<()> {
+    let run_id = format!(
+        "run-{}-{}",
+        &uuid::Uuid::new_v4().to_string()[..8],
+        task_rec.id.chars().take(12).collect::<String>()
+    );
+    let run_dir = st.cfg.runs_dir().join(&run_id);
+    let log_writer = RunLogWriter::create(
+        run_id.clone(),
+        run_dir.clone(),
+        st.cfg.max_log_bytes,
+        st.log_hub.clone(),
+    )?;
+
+    let inf_log_start = inf.current_log_offset();
+    inf.attach_run_log(Some(log_writer.clone()));
+
+    let started_at = Utc::now().to_rfc3339();
+    let wall_t0 = Instant::now();
+
+    let sandbox_img_digest = docker
+        .raw()
+        .inspect_image(&st.cfg.sandbox_image)
+        .await
+        .ok()
+        .and_then(|i| i.id)
+        .unwrap_or_else(|| st.cfg.sandbox_image.clone());
+
+    let mut run_rec = RunRecord {
+        id: run_id.clone(),
+        config_id: cfg_rec.id.clone(),
+        task_id: task_rec.id.clone(),
+        repeat_idx,
+        opencode_version: st.cfg.opencode_version.clone(),
+        opencode_sha256: sandbox_img_digest,
+        status: RunStatus::Running,
+        started_at: Some(started_at),
+        finished_at: None,
+        wall_secs: None,
+        model_load_secs: Some(inf.load_telemetry.model_load_secs),
+        npu_compile_secs: inf.load_telemetry.npu_compile_secs,
+        ttft_p50_ms: None,
+        prefill_tok_s: None,
+        decode_tok_s: None,
+        total_input_tokens: None,
+        total_output_tokens: None,
+        total_reason_tokens: None,
+        total_requests: None,
+        total_tool_calls: None,
+        valid_tool_calls: None,
+        malformed_tool_calls: None,
+        failed_edits: None,
+        repeated_cmd_loops: None,
+        context_compactions: None,
+        peak_ram_gib: None,
+        peak_vram_gib: None,
+        peak_inf_rss_gib: None,
+        swap_delta_bytes: None,
+        energy_wh: None,
+        patch_apply_ok: None,
+        compiled: None,
+        fail_to_pass_ok: None,
+        fail_to_pass_total: None,
+        pass_to_pass_ok: None,
+        pass_to_pass_total: None,
+        unrelated_files: None,
+        passed: None,
+        inf_log_start_offset: Some(inf_log_start),
+        inf_log_end_offset: None,
+        logs_compressed: false,
+        artifact_bytes: None,
+        artifact_dir: Some(run_dir.to_string_lossy().to_string()),
+    };
+    st.db.upsert_run(run_rec.clone()).await?;
+    st.emit_event(DaemonEvent::RunStarted {
+        ts_ms: Utc::now().timestamp_millis(),
+        run_id: run_id.clone(),
+        config_id: cfg_rec.id.clone(),
+        task_id: task_rec.id.clone(),
+        repeat_idx,
+    });
+
+    let loaded = load_fixture(&PathBuf::from(&task_rec.fixture_path), &task_rec.suite_name)?;
+
+    // Per-run proxy UDS directory (RAII cleaned after run)
+    let sock_guard = WorkDirGuard::create(st.cfg.work_dir().join(format!("sock_{run_id}")))?;
+    let proxy_sock = sock_guard.path().join("proxy.sock");
+
+    let st_cb = st.clone();
+    let lw_cb = log_writer.clone();
+    let rid_cb = run_id.clone();
+    let cid_cb = cfg_rec.id.clone();
+    let mid_cb = cfg_rec.model_id.clone();
+    let dev_cb = cfg_rec.device;
+    let tid_cb = task_rec.id.clone();
+    let timeout_cb = task_rec.timeout_secs;
+    let turn_cb = Arc::new(move |tn: crate::proxy::TurnNotification| {
+        let msg = format!(
+            "[proxy] turn={} status={} ttft={:.0}ms pre={:.1}t/s dec={:.1}t/s in={} out={} tools={} malformed={}{}",
+            tn.seq_idx,
+            tn.http_status,
+            tn.ttft_ms.unwrap_or(0.0),
+            tn.prefill_tok_s.unwrap_or(0.0),
+            tn.decode_tok_s.unwrap_or(0.0),
+            tn.prompt_tokens.unwrap_or(0),
+            tn.completion_tokens.unwrap_or(0),
+            tn.tool_calls,
+            tn.malformed,
+            if tn.loop_triggered { " loop_guard=ABORT" } else { "" },
+        );
+        lw_cb.append(LogStream::Proxy, msg);
+        st_cb.update_live_phase(ActivePhase::RunningSandbox {
+            run_id: rid_cb.clone(),
+            config_id: cid_cb.clone(),
+            model_id: mid_cb.clone(),
+            device: dev_cb,
+            task_id: tid_cb.clone(),
+            repeat_idx,
+            turn_idx: tn.seq_idx + 1,
+            live_decode_tok_s: tn.decode_tok_s,
+            elapsed_s: wall_t0.elapsed().as_secs_f64(),
+            timeout_s: timeout_cb,
+        });
+        st_cb.emit_event(DaemonEvent::TurnCompleted {
+            ts_ms: Utc::now().timestamp_millis(),
+            run_id: rid_cb.clone(),
+            turn_idx: tn.seq_idx,
+            ttft_ms: tn.ttft_ms,
+            decode_tok_s: tn.decode_tok_s,
+            tool_calls: tn.tool_calls,
+            malformed: tn.malformed,
+        });
+    });
+
+    let max_turns = match task_rec.level {
+        TaskLevel::L1 => st.cfg.max_turns_l1,
+        TaskLevel::L2 => st.cfg.max_turns_l2,
+        TaskLevel::L3 => st.cfg.max_turns_l3,
+    };
+    let proxy = RunProxyHandle::start(
+        run_id.clone(),
+        proxy_sock,
+        inf.endpoint.clone(),
+        run_dir.join("proxy_trace.jsonl"),
+        SamplingOverrides {
+            temperature: Some(cfg_rec.runtime_params.temperature),
+            top_p: Some(cfg_rec.runtime_params.top_p),
+            seed: Some(cfg_rec.runtime_params.seed),
+        },
+        LoopLimits {
+            max_identical_repeats: st.cfg.max_loop_repeats,
+            max_same_tool_repeats: st.cfg.max_same_tool_repeats,
+            max_turns,
+        },
+        Some(st.db.clone()),
+        Some(turn_cb),
+    )
+    .await?;
+
+    st.set_phase(ActivePhase::RunningSandbox {
+        run_id: run_id.clone(),
+        config_id: cfg_rec.id.clone(),
+        model_id: cfg_rec.model_id.clone(),
+        device: cfg_rec.device,
+        task_id: task_rec.id.clone(),
+        repeat_idx,
+        turn_idx: 0,
+        live_decode_tok_s: None,
+        elapsed_s: 0.0,
+        timeout_s: task_rec.timeout_secs,
+    });
+
+    let sampler = TelemetrySamplerHandle::start(
+        Some(docker.raw().clone()),
+        Some(inf.container_id.clone()),
+    );
+
+    let sand_res = run_sandbox(
+        docker,
+        &st.cfg,
+        &run_id,
+        &cfg_rec.id,
+        cfg_rec.context_size,
+        &loaded.dir,
+        &loaded.prompt,
+        &st.cfg.work_dir(),
+        sock_guard.path(),
+        &run_dir,
+        loaded.meta.sandbox_image.as_deref(),
+        &loaded.meta.allowed_paths,
+        task_rec.timeout_secs,
+        proxy.loop_abort_notify.clone(),
+        Some(st.active_cancel.clone()),
+        Some(log_writer.clone()),
+    )
+    .await;
+
+    let proxy_sum = proxy.stop_and_summarize().await;
+    let telem = sampler.stop().await;
+    drop(sock_guard);
+
+    let (sand_status, patch_diff, unrelated_files, failed_edits, compactions) = match sand_res {
+        Ok(s) => {
+            log_writer.append(
+                LogStream::Msd,
+                format!(
+                    "[msd] sandbox finished status={} exit={} files_changed={} loop_aborted={}",
+                    s.status.as_str(),
+                    s.exit_code,
+                    s.files_changed.len(),
+                    proxy_sum.loop_aborted
+                ),
+            );
+            (
+                s.status,
+                s.patch_diff,
+                s.unrelated_files,
+                s.failed_edits,
+                s.context_compactions,
+            )
+        }
+        Err(e) => {
+            log_writer.append(LogStream::Msd, format!("[msd] sandbox error: {e}"));
+            (RunStatus::Error, String::new(), 0, 0, 0)
+        }
+    };
+
+    // Independent Evaluation (skip if daemon is shutting down or run was cancelled)
+    let eval_outcome = if sand_status == RunStatus::Cancelled
+        || st.shutting_down.load(Ordering::Relaxed)
+    {
+        None
+    } else {
+        st.set_phase(ActivePhase::Evaluating {
+            run_id: run_id.clone(),
+            config_id: cfg_rec.id.clone(),
+            task_id: task_rec.id.clone(),
+            elapsed_s: 0.0,
+        });
+        run_evaluator(
+            docker,
+            &st.cfg,
+            &run_id,
+            &loaded.dir,
+            &st.cfg.work_dir(),
+            Some(&patch_diff),
+            loaded.meta.sandbox_image.as_deref(),
+            Some(&run_dir.join("eval.log")),
+            Some(log_writer.clone()),
+            300,
+        )
+        .await
+        .ok()
+    };
+
+    inf.attach_run_log(None);
+    let inf_log_end = inf.current_log_offset();
+    let wall_secs = wall_t0.elapsed().as_secs_f64();
+
+    let passed = eval_outcome.as_ref().map(|o| o.passed()).unwrap_or(false);
+    run_rec.status = sand_status;
+    run_rec.finished_at = Some(Utc::now().to_rfc3339());
+    run_rec.wall_secs = Some(wall_secs);
+    run_rec.ttft_p50_ms = proxy_sum.ttft_p50_ms;
+    run_rec.prefill_tok_s = proxy_sum.prefill_tok_s;
+    run_rec.decode_tok_s = proxy_sum.decode_tok_s;
+    run_rec.total_input_tokens = Some(proxy_sum.total_input_tokens);
+    run_rec.total_output_tokens = Some(proxy_sum.total_output_tokens);
+    run_rec.total_reason_tokens = Some(proxy_sum.total_reason_tokens);
+    run_rec.total_requests = Some(proxy_sum.total_requests);
+    run_rec.total_tool_calls = Some(proxy_sum.total_tool_calls);
+    run_rec.valid_tool_calls = Some(proxy_sum.valid_tool_calls);
+    run_rec.malformed_tool_calls = Some(proxy_sum.malformed_tool_calls);
+    run_rec.failed_edits = Some(failed_edits);
+    run_rec.repeated_cmd_loops = Some(proxy_sum.repeated_cmd_loops);
+    run_rec.context_compactions = Some(compactions);
+    run_rec.peak_ram_gib = telem.peak_ram_gib;
+    run_rec.peak_vram_gib = telem.peak_vram_gib;
+    run_rec.peak_inf_rss_gib = telem.peak_inf_rss_gib;
+    run_rec.swap_delta_bytes = Some(telem.swap_delta_bytes);
+    run_rec.energy_wh = telem.energy_wh;
+    run_rec.unrelated_files = Some(unrelated_files);
+    run_rec.inf_log_end_offset = Some(inf_log_end);
+    run_rec.passed = Some(passed);
+
+    if let Some(ref ev) = eval_outcome {
+        log_writer.append(
+            LogStream::Msd,
+            format!(
+                "[msd] eval finished exit={} patch_apply={} timed_out={}",
+                ev.exit_code, ev.patch_apply_ok, ev.timed_out
+            ),
+        );
+        run_rec.patch_apply_ok = Some(ev.patch_apply_ok);
+        if let Some(ref e) = ev.eval {
+            run_rec.compiled = Some(e.compiled);
+            run_rec.fail_to_pass_ok = Some(e.fail_to_pass_ok);
+            run_rec.fail_to_pass_total = Some(e.fail_to_pass_total);
+            run_rec.pass_to_pass_ok = Some(e.pass_to_pass_ok);
+            run_rec.pass_to_pass_total = Some(e.pass_to_pass_total);
+        }
+    }
+
+    st.db.upsert_run(run_rec).await?;
+    let outcome_label = if passed { "PASS" } else { "FAIL" };
+    log_writer.finish(&format!("{} ({outcome_label})", sand_status.as_str()));
+
+    st.emit_event(DaemonEvent::RunFinished {
+        ts_ms: Utc::now().timestamp_millis(),
+        run_id: run_id.clone(),
+        config_id: cfg_rec.id.clone(),
+        task_id: task_rec.id.clone(),
+        status: sand_status,
+        passed,
+        wall_secs,
+    });
+    info!(
+        run_id = %run_id,
+        config_id = %cfg_rec.id,
+        task_id = %task_rec.id,
+        passed,
+        wall_secs = format!("{wall_secs:.1}"),
+        decode_tok_s = format!("{:.1}", proxy_sum.decode_tok_s.unwrap_or(0.0)),
+        "completed qualification run"
+    );
+
+    // Background zstd compression of finished run logs
+    let db_zst = st.db.clone();
+    let rid_zst = run_id.clone();
+    let dir_zst = run_dir.clone();
+    tokio::spawn(async move {
+        if let Ok(bytes) = compress_run_dir(dir_zst).await {
+            let _ = db_zst.mark_run_compressed(rid_zst, bytes).await;
+        }
+    });
+
+    Ok(())
+}
+
+fn canonical_model_id(spec: &str) -> String {
+    let s = spec.trim();
+    if let Some(rest) = s
+        .strip_prefix("https://huggingface.co/")
+        .or_else(|| s.strip_prefix("http://huggingface.co/"))
+    {
+        let parts: Vec<&str> = rest.trim_end_matches('/').split('/').collect();
+        if parts.len() >= 2 {
+            return format!("{}/{}", parts[0], parts[1]);
+        }
+    }
+    if let Some((repo, _)) = s.split_once(':')
+        && repo.contains('/') {
+            return repo.to_string();
+        }
+    s.to_string()
+}
+
+fn short_display_name(model_id: &str) -> String {
+    model_id
+        .rsplit('/')
+        .next()
+        .unwrap_or(model_id)
+        .trim_end_matches("-GGUF")
+        .trim_end_matches("-Instruct")
+        .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_cfg(id: &str, art: &str, dev: HardwareTarget, stage: u32, status: ConfigStatus, prio: i32) -> ConfigRecord {
+        ConfigRecord {
+            id: id.into(),
+            hardware_profile_id: "hw".into(),
+            model_id: "m".into(),
+            artifact_id: art.into(),
+            device: dev,
+            backend: "llama.cpp".into(),
+            backend_image_digest: "img".into(),
+            context_size: 131_072,
+            runtime_params: RuntimeParams {
+                kv_cache_type: "q8_0".into(),
+                flash_attn: true,
+                threads: None,
+                ngl: 999,
+                temperature: 0.2,
+                top_p: 0.95,
+                seed: 42,
+            },
+            chat_template_hash: None,
+            exec_mode: ExecMode::Staged,
+            stage,
+            status,
+            skip_or_fail_reason: None,
+            priority: prio,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            model_display_name: None,
+            quantization: None,
+        }
+    }
+
+    fn mk_task(id: &str, level: TaskLevel) -> TaskRecord {
+        TaskRecord {
+            id: id.into(),
+            suite_name: "s".into(),
+            level,
+            category: "rust".into(),
+            weight: level.default_weight(),
+            timeout_secs: 300,
+            fixture_hash: "h".into(),
+            fixture_path: "/tmp".into(),
+        }
+    }
+
+    #[test]
+    fn scheduler_enforces_stage1_first_and_locality() {
+        let tasks = vec![mk_task("A01", TaskLevel::L1), mk_task("B01", TaskLevel::L2)];
+        let cfgs = vec![
+            mk_cfg("old_s2", "art1", HardwareTarget::GpuNvidia, 2, ConfigStatus::PassedL1, 100),
+            mk_cfg("new_s1", "art2", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 100),
+        ];
+
+        // When warm container is old_s2 at stage 2, locality finishes old_s2's current stage first
+        let wu_warm = select_next_work_unit(
+            &cfgs,
+            &tasks,
+            &[],
+            &HashSet::new(),
+            Some(WarmContext {
+                config_id: "old_s2",
+                stage: 2,
+            }),
+            None,
+            3,
+        )
+        .unwrap();
+        assert_eq!(wu_warm.config_id, "old_s2");
+
+        // Bug #2 repro: when warm container JUST promoted from stage 1 -> stage 2 (warm_stage=1 != active_stage=2),
+        // Stage-1 newcomer MUST preempt instead of continuing warm container into Stage 2!
+        let wu_boundary = select_next_work_unit(
+            &cfgs,
+            &tasks,
+            &[],
+            &HashSet::new(),
+            Some(WarmContext {
+                config_id: "old_s2",
+                stage: 1,
+            }),
+            None,
+            3,
+        )
+        .unwrap();
+        assert_eq!(wu_boundary.config_id, "new_s1", "Stage-1 peer must preempt at stage boundary");
+
+        // When no warm container (stage boundary), Stage-1 newcomer preempts Stage-2 work!
+        let wu_cold = select_next_work_unit(&cfgs, &tasks, &[], &HashSet::new(), None, None, 3).unwrap();
+        assert_eq!(wu_cold.config_id, "new_s1");
+        assert_eq!(wu_cold.stage, 1);
+
+        // Artifact grouping: after finishing art1 on gpu:nvidia, prefer art1 on gpu:intel before art2 on gpu:nvidia
+        let cfgs2 = vec![
+            mk_cfg("c_art1_intel", "art1", HardwareTarget::GpuIntel, 1, ConfigStatus::Queued, 100),
+            mk_cfg("c_art2_nv", "art2", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 100),
+        ];
+        let wu_art = select_next_work_unit(&cfgs2, &tasks, &[], &HashSet::new(), None, Some("art1"), 3).unwrap();
+        assert_eq!(wu_art.config_id, "c_art1_intel");
+    }
+}

@@ -1,0 +1,275 @@
+mod artifacts;
+mod backend;
+mod db;
+mod docker;
+mod evaluator;
+mod hopper;
+mod hw;
+mod ipc;
+mod logs;
+mod proxy;
+mod sandbox;
+mod state;
+mod suites;
+mod telemetry;
+
+use anyhow::{Context, Result};
+use chrono::Utc;
+use clap::Parser;
+use ms_core::config::MsConfig;
+use ms_core::db_ro;
+use nix::fcntl::{Flock, FlockArg};
+use std::fs::{self, OpenOptions};
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+use tokio::net::UnixListener;
+use tokio::signal::unix::{SignalKind, signal};
+use tracing::{error, info, warn};
+
+#[derive(Debug, Parser)]
+#[command(name = "msd", version, about = "ModelSeek background qualification daemon")]
+struct Args {
+    /// Run detached in the background (setsid + log to data_root/logs/msd.log)
+    #[arg(long)]
+    daemon: bool,
+
+    /// Run in foreground with logs to stderr (default unless --daemon is passed)
+    #[arg(long)]
+    foreground: bool,
+
+    /// Override the hard safety check preventing data_root on '/'
+    #[arg(long)]
+    allow_root_fs: bool,
+
+    /// Override idle shutdown timeout in seconds
+    #[arg(long)]
+    idle_timeout_secs: Option<u64>,
+}
+
+fn init_logging(daemon_mode: bool, log_file_path: &Path) -> Result<()> {
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("msd=info,warn"));
+
+    if daemon_mode {
+        if let Some(p) = log_file_path.parent() {
+            fs::create_dir_all(p)?;
+        }
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(log_file_path)
+            .with_context(|| format!("opening daemon log {}", log_file_path.display()))?;
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_ansi(false)
+            .with_writer(std::sync::Mutex::new(file))
+            .init();
+    } else {
+        tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_writer(std::io::stderr)
+            .init();
+    }
+    Ok(())
+}
+
+fn acquire_instance_lock(lock_path: &Path) -> Result<Flock<fs::File>> {
+    if let Some(p) = lock_path.parent() {
+        fs::create_dir_all(p)?;
+        let _ = fs::set_permissions(p, fs::Permissions::from_mode(0o700));
+    }
+    let file = OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(lock_path)
+        .with_context(|| format!("opening lock file {}", lock_path.display()))?;
+    Flock::lock(file, FlockArg::LockExclusiveNonblock)
+        .map_err(|(_, e)| anyhow::anyhow!("another msd instance is already running ({e})"))
+}
+
+fn main() -> Result<()> {
+    let args = Args::parse();
+    let mut cfg = MsConfig::load()?;
+    if args.allow_root_fs {
+        cfg.allow_root_fs = true;
+    }
+    if let Some(secs) = args.idle_timeout_secs {
+        cfg.idle_timeout_secs = secs;
+    }
+
+    hw::enforce_non_root_data_root(&cfg)?;
+
+    fs::create_dir_all(&cfg.data_root)?;
+    fs::create_dir_all(cfg.logs_dir())?;
+    fs::create_dir_all(cfg.runs_dir())?;
+    fs::create_dir_all(cfg.work_dir())?;
+    fs::create_dir_all(cfg.configs_dir())?;
+    fs::create_dir_all(cfg.models_cache_dir())?;
+    fs::create_dir_all(&cfg.runtime_dir)?;
+    let _ = fs::set_permissions(&cfg.runtime_dir, fs::Permissions::from_mode(0o700));
+
+    if args.daemon && !args.foreground {
+        let _ = nix::unistd::setsid();
+    }
+
+    init_logging(args.daemon && !args.foreground, &cfg.logs_dir().join("msd.log"))?;
+
+    let _lock = acquire_instance_lock(&cfg.lock_path())?;
+    fs::write(cfg.pid_path(), format!("{}\n", std::process::id()))?;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?;
+    let res = rt.block_on(run_daemon(cfg.clone()));
+
+    let _ = fs::remove_file(cfg.socket_path());
+    let _ = fs::remove_file(cfg.pid_path());
+    res
+}
+
+async fn run_daemon(cfg: MsConfig) -> Result<()> {
+    info!(
+        pid = std::process::id(),
+        data_root = %cfg.data_root.display(),
+        socket = %cfg.socket_path().display(),
+        "starting msd"
+    );
+
+    let db = db::Db::open(cfg.db_path())?;
+    let (rec_runs, rec_cfgs) = db.recover_crashed_state().await?;
+    if rec_runs > 0 || rec_cfgs > 0 {
+        warn!(rec_runs, rec_cfgs, "recovered interrupted state from prior crash");
+    }
+
+    // Sweep orphaned ephemeral work directories and partial downloads from prior crash
+    artifacts::sweep_partial_downloads(&cfg);
+    if let Ok(entries) = fs::read_dir(cfg.work_dir()) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_dir() {
+                let _ = fs::remove_dir_all(&p);
+            } else {
+                let _ = fs::remove_file(&p);
+            }
+        }
+    }
+
+    let (hw_profile, hw_warnings) = hw::probe_host(&cfg).await?;
+    db.upsert_hw_profile(hw_profile.clone()).await?;
+    for w in &hw_warnings {
+        warn!("{w}");
+    }
+
+    if let Err(e) = suites::sync_all_suites(&cfg, &db).await {
+        warn!(error = %e, "failed to sync task suites on startup");
+    }
+
+    let st = state::DaemonState::new(cfg.clone(), db, hw_profile, hw_warnings);
+
+    // Reap any orphaned Docker containers/networks from prior crashed instances
+    if let Ok(docker_ctl) = docker::DockerCtl::connect(st.boot_id.clone())
+        && let Ok((rc, rn)) = docker_ctl.reap_orphans().await
+            && (rc > 0 || rn > 0) {
+                warn!(containers = rc, networks = rn, "reaped orphaned modelseek docker resources");
+            }
+
+    // Bind Unix domain socket (chmod 0600)
+    let sock_path = cfg.socket_path();
+    if sock_path.exists() {
+        let _ = fs::remove_file(&sock_path);
+    }
+    let listener = UnixListener::bind(&sock_path)
+        .with_context(|| format!("binding unix socket {}", sock_path.display()))?;
+    fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
+
+    // Idle auto-shutdown watcher
+    let idle_state = st.clone();
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_secs(15));
+        loop {
+            tick.tick().await;
+            let timeout_ms = (idle_state.cfg.idle_timeout_secs as i64) * 1000;
+            if timeout_ms <= 0 {
+                continue;
+            }
+            let sse = idle_state.active_sse_clients.load(Ordering::Relaxed);
+            if sse > 0 {
+                continue;
+            }
+            let now = Utc::now().timestamp_millis();
+            let last = idle_state.last_activity_ms.load(Ordering::Relaxed);
+            if now - last < timeout_ms {
+                continue;
+            }
+            let has_work = idle_state
+                .db
+                .read(|conn| {
+                    let q = db_ro::queue_counts(conn)?;
+                    Ok(q.resolving_models + q.queued_configs + q.active_configs > 0)
+                })
+                .await
+                .unwrap_or(true);
+            if !has_work {
+                info!(
+                    idle_secs = (now - last) / 1000,
+                    "idle timeout reached with no queued work or SSE watchers; shutting down"
+                );
+                idle_state.shutdown_notify.notify_waiters();
+                break;
+            }
+        }
+    });
+
+    // Spawn the strict serial qualification worker
+    let worker_st = st.clone();
+    let worker_handle = tokio::spawn(async move {
+        hopper::run_serial_worker(worker_st).await;
+    });
+
+    // Signal handler (SIGTERM / SIGINT)
+    let sig_state = st.clone();
+    tokio::spawn(async move {
+        let mut sigterm = signal(SignalKind::terminate()).ok();
+        let mut sigint = signal(SignalKind::interrupt()).ok();
+        tokio::select! {
+            _ = async {
+                if let Some(ref mut s) = sigterm { s.recv().await; } else { std::future::pending::<()>().await; }
+            } => {
+                info!("received SIGTERM; initiating graceful shutdown");
+            }
+            _ = async {
+                if let Some(ref mut s) = sigint { s.recv().await; } else { std::future::pending::<()>().await; }
+            } => {
+                info!("received SIGINT; initiating graceful shutdown");
+            }
+        }
+        sig_state.shutting_down.store(true, Ordering::Relaxed);
+        sig_state.active_cancel.notify_waiters();
+        sig_state.shutdown_notify.notify_waiters();
+    });
+
+    let app = ipc::build_router(st.clone());
+    let shutdown_st = st.clone();
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown_st.shutdown_notify.notified().await;
+        })
+        .await
+        .map_err(|e| {
+            error!("ipc server error: {e}");
+            anyhow::anyhow!("ipc server error: {e}")
+        })?;
+
+    st.shutting_down.store(true, Ordering::Relaxed);
+    st.active_cancel.notify_waiters();
+    st.schedule_notify.notify_waiters();
+    let _ = tokio::time::timeout(Duration::from_secs(20), worker_handle).await;
+
+    info!("checkpointing SQLite WAL before exit");
+    let _ = st.db.checkpoint_truncate().await;
+    Ok(())
+}

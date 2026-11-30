@@ -1,0 +1,87 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 96501f9..4ea3bdc 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -1,16 +1,75 @@
++use std::collections::{HashMap, VecDeque};
+ use std::hash::Hash;
++use std::sync::Mutex;
++
++struct Inner<K, V> {
++    map: HashMap<K, V>,
++    order: VecDeque<K>, // front = LRU, back = MRU
++}
+ 
+ pub struct LruCache<K, V> {
+     cap: usize,
+-    _m: std::marker::PhantomData<(K, V)>,
++    inner: Mutex<Inner<K, V>>,
+ }
+ 
+ impl<K: Eq + Hash + Clone, V: Clone> LruCache<K, V> {
+-    pub fn new(capacity: usize) -> Self { Self { cap: capacity, _m: std::marker::PhantomData } }
++    pub fn new(capacity: usize) -> Self {
++        Self {
++            cap: capacity,
++            inner: Mutex::new(Inner {
++                map: HashMap::with_capacity(capacity),
++                order: VecDeque::with_capacity(capacity),
++            }),
++        }
++    }
++
+     pub fn capacity(&self) -> usize { self.cap }
+-    pub fn len(&self) -> usize { 0 }
+-    pub fn is_empty(&self) -> bool { true }
+-    pub fn get(&self, _key: &K) -> Option<V> { None }
+-    pub fn put(&self, _key: K, _value: V) -> Option<V> { None }
+-    pub fn remove(&self, _key: &K) -> Option<V> { None }
++
++    pub fn len(&self) -> usize {
++        self.inner.lock().unwrap().map.len()
++    }
++
++    pub fn is_empty(&self) -> bool {
++        self.len() == 0
++    }
++
++    fn touch(order: &mut VecDeque<K>, key: &K) {
++        if let Some(pos) = order.iter().position(|k| k == key) {
++            order.remove(pos);
++        }
++        order.push_back(key.clone());
++    }
++
++    pub fn get(&self, key: &K) -> Option<V> {
++        let mut g = self.inner.lock().unwrap();
++        let val = g.map.get(key)?.clone();
++        Self::touch(&mut g.order, key);
++        Some(val)
++    }
++
++    pub fn put(&self, key: K, value: V) -> Option<V> {
++        if self.cap == 0 {
++            return None;
++        }
++        let mut g = self.inner.lock().unwrap();
++        let prev = g.map.insert(key.clone(), value);
++        Self::touch(&mut g.order, &key);
++        while g.map.len() > self.cap {
++            if let Some(evicted) = g.order.pop_front() {
++                g.map.remove(&evicted);
++            }
++        }
++        prev
++    }
++
++    pub fn remove(&self, key: &K) -> Option<V> {
++        let mut g = self.inner.lock().unwrap();
++        let prev = g.map.remove(key);
++        if prev.is_some() {
++            if let Some(pos) = g.order.iter().position(|k| k == key) {
++                g.order.remove(pos);
++            }
++        }
++        prev
++    }
+ }

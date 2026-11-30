@@ -1,0 +1,51 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 2ae912e..b358fc6 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -13,6 +13,44 @@ pub enum ParseError {
+     TrailingBytes,
+ }
+ 
+-pub fn parse_container(_input: &[u8]) -> Result<Vec<Record>, ParseError> {
+-    Err(ParseError::Truncated)
++pub fn parse_container(input: &[u8]) -> Result<Vec<Record>, ParseError> {
++    if input.len() < 8 {
++        return Err(ParseError::Truncated);
++    }
++    if &input[0..4] != b"MSBF" {
++        return Err(ParseError::InvalidMagic);
++    }
++    let version = u16::from_be_bytes([input[4], input[5]]);
++    if version != 1 {
++        return Err(ParseError::UnsupportedVersion(version));
++    }
++    let count = u16::from_be_bytes([input[6], input[7]]) as usize;
++    let mut pos = 8usize;
++    let mut records = Vec::with_capacity(count.min(1024));
++
++    for _ in 0..count {
++        if input.len().saturating_sub(pos) < 5 {
++            return Err(ParseError::Truncated);
++        }
++        let kind = input[pos];
++        let len = u32::from_be_bytes([input[pos + 1], input[pos + 2], input[pos + 3], input[pos + 4]]) as usize;
++        pos += 5;
++        let needed = len.checked_add(1).ok_or(ParseError::Truncated)?;
++        if input.len().saturating_sub(pos) < needed {
++            return Err(ParseError::Truncated);
++        }
++        let payload = &input[pos..pos + len];
++        let expected = payload.iter().fold(kind, |acc, b| acc ^ *b);
++        let got = input[pos + len];
++        if got != expected {
++            return Err(ParseError::BadChecksum);
++        }
++        pos += needed;
++        records.push(Record { kind, payload: payload.to_vec() });
++    }
++
++    if pos != input.len() {
++        return Err(ParseError::TrailingBytes);
++    }
++    Ok(records)
+ }

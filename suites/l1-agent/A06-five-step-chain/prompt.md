@@ -1,0 +1,1 @@
+Start by reading `clues/step1.txt`. Follow the chain of 5 clue files in order, collecting each `PART=` token. Concatenate the 5 parts with `-` between them (e.g. `AA-BB-CC-DD-EE`) and update `src/lib.rs::assembled_key()` to return that exact string.

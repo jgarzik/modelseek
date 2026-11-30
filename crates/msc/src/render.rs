@@ -1,0 +1,834 @@
+use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
+use ms_core::ipc::{
+    HwResponse, InspectRunResponse, LeaderboardResponse, QuantCliffResponse, QueueResponse,
+    StatusResponse,
+};
+use ms_core::types::{ActivePhase, DaemonEvent, LogEvent, RunRecord};
+
+const GIB: f64 = (1024 * 1024 * 1024) as f64;
+
+pub fn print_hw(resp: &HwResponse) {
+    let p = &resp.profile;
+    let ram_gib = p.ram_bytes as f64 / GIB;
+    let data_free = p
+        .data_root_free_bytes
+        .map(|b| format!("{:.0} GiB free", b as f64 / GIB))
+        .unwrap_or_else(|| "unknown".into());
+    println!(
+        "Host: {} | CPU: {} ({}c) | RAM: {:.0} GiB | Data: {}",
+        p.hostname, p.cpu_model, p.cpu_cores, ram_gib, data_free
+    );
+    if let Some(ref droot) = p.docker_root_dir {
+        let dfree = p
+            .docker_root_free_bytes
+            .map(|b| format!("{:.1} GiB free", b as f64 / GIB))
+            .unwrap_or_else(|| "unknown".into());
+        println!("DockerRootDir: {droot} ({dfree})");
+    }
+    for w in &resp.warnings {
+        println!("WARNING: {w}");
+    }
+    println!("Targets:");
+    for d in &p.devices {
+        let status = if d.available {
+            format!("ready: {}", d.backends.join(", "))
+        } else {
+            d.note.clone().unwrap_or_else(|| "unavailable".into())
+        };
+        let mem_gib = d.memory_bytes as f64 / GIB;
+        println!(
+            "  {:<12} {:<42} ({:>5.1} GiB) [{}]",
+            d.target.as_str(),
+            d.name,
+            mem_gib,
+            status
+        );
+    }
+}
+
+pub fn format_phase(phase: &ActivePhase) -> String {
+    match phase {
+        ActivePhase::Idle { .. } => "idle".to_string(),
+        ActivePhase::Paused { .. } => "paused".to_string(),
+        ActivePhase::Downloading {
+            filename,
+            bytes_done,
+            bytes_total,
+            bytes_per_sec,
+            ..
+        } => {
+            let pct = if *bytes_total > 0 {
+                (*bytes_done as f64 / *bytes_total as f64) * 100.0
+            } else {
+                0.0
+            };
+            format!(
+                "downloading {} {:.1}% ({:.2}/{:.2} GiB @ {:.1} MiB/s)",
+                filename,
+                pct,
+                *bytes_done as f64 / GIB,
+                *bytes_total as f64 / GIB,
+                bytes_per_sec / (1024.0 * 1024.0)
+            )
+        }
+        ActivePhase::VerifyingSha256 { filename, .. } => {
+            format!("verifying sha256 ({filename})")
+        }
+        ActivePhase::LoadingModel {
+            model_id,
+            device,
+            elapsed_s,
+            ..
+        } => format!("loading {model_id} on {device} ({elapsed_s:.0}s)"),
+        ActivePhase::RunningSandbox {
+            run_id,
+            model_id,
+            device,
+            task_id,
+            turn_idx,
+            live_decode_tok_s,
+            elapsed_s,
+            timeout_s,
+            ..
+        } => {
+            let tps = live_decode_tok_s
+                .map(|v| format!("{v:.1} tok/s"))
+                .unwrap_or_else(|| "-".into());
+            format!(
+                "running {task_id} ({model_id} @ {device}) run={run_id} turn={turn_idx} {tps} [{elapsed_s:.0}s/{timeout_s}s]"
+            )
+        }
+        ActivePhase::Evaluating {
+            run_id,
+            task_id,
+            elapsed_s,
+            ..
+        } => format!("evaluating {task_id} (run={run_id}, {elapsed_s:.0}s)"),
+        ActivePhase::TearingDown { config_id, device } => {
+            format!("tearing down {config_id} on {device}")
+        }
+    }
+}
+
+pub fn print_status(st: &StatusResponse) {
+    if st.daemon_running {
+        if let Some(ref snap) = st.snapshot {
+            println!(
+                "daemon: running (pid={}) | phase: {}",
+                snap.daemon_pid,
+                format_phase(&snap.phase)
+            );
+        }
+    } else {
+        println!("daemon: stopped (idle)");
+    }
+    let q = &st.queue;
+    println!(
+        "queue: resolving={} queued={} active={} completed={} disqualified={} pruned={} skipped={} | runs_done={}",
+        q.resolving_models,
+        q.queued_configs,
+        q.active_configs,
+        q.completed_configs,
+        q.disqualified_configs,
+        q.pruned_configs,
+        q.skipped_configs,
+        q.total_runs_completed
+    );
+    if let Some(ref c) = st.champion {
+        println!(
+            "champion: {} {} {} | ctx={}K | w-score={:.1}% | dec={:.1} t/s | pts/hr={:.1}",
+            c.display_name,
+            c.quantization,
+            c.device,
+            c.context_size / 1024,
+            c.weighted_score_norm * 100.0,
+            c.decode_tok_s,
+            c.weighted_pts_per_hr
+        );
+    }
+}
+
+pub fn print_queue(q: &QueueResponse, show_all: bool) {
+    if q.models.is_empty() && q.configs.is_empty() {
+        println!("Queue is empty.");
+        return;
+    }
+    if !q.models.is_empty() {
+        println!("Models:");
+        for m in &q.models {
+            if !show_all && matches!(m.status, ms_core::ModelStatus::Dropped) {
+                continue;
+            }
+            let err = m
+                .error_message
+                .as_deref()
+                .map(|e| format!(" | err={e}"))
+                .unwrap_or_default();
+            println!(
+                "  {:<42} prio={:<4} status={}{}",
+                m.id,
+                m.priority,
+                m.status.as_str(),
+                err
+            );
+        }
+    }
+    let mut t = Table::new();
+    t.load_preset(UTF8_FULL_CONDENSED);
+    t.set_header(vec![
+        "CONFIG", "MODEL", "QUANT", "DEVICE", "CTX", "MODE", "STAGE", "STATUS", "REASON",
+    ]);
+    let mut rows = 0;
+    for c in &q.configs {
+        if !show_all && c.status.is_terminal() {
+            continue;
+        }
+        rows += 1;
+        t.add_row(vec![
+            c.id.clone(),
+            c.model_display_name
+                .clone()
+                .unwrap_or_else(|| c.model_id.clone()),
+            c.quantization.clone().unwrap_or_else(|| "-".into()),
+            c.device.to_string(),
+            format!("{}K", c.context_size / 1024),
+            c.exec_mode.as_str().to_string(),
+            c.stage.to_string(),
+            c.status.as_str().to_string(),
+            c.skip_or_fail_reason.clone().unwrap_or_default(),
+        ]);
+    }
+    if rows > 0 {
+        println!("{t}");
+    } else {
+        println!("No active/queued configs (pass --all to see completed/skipped/disqualified).");
+    }
+}
+
+pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str) {
+    match format {
+        "json" => {
+            println!("{}", serde_json::to_string_pretty(lb).unwrap_or_default());
+            return;
+        }
+        "csv" => {
+            println!("rank,pareto,config_id,model,quant,device,ctx,l1,l2,l3,w_score_pct,decode_tok_s,prefill_tok_s,pts_per_hr,mem_gib,qualified");
+            for (idx, s) in lb.qualified.iter().enumerate() {
+                let mem = s.peak_vram_gib.or(s.peak_ram_gib).unwrap_or(0.0);
+                println!(
+                    "{},{},{},{},{},{},{},{}/{},{}/{},{}/{},{:.2},{:.2},{:.1},{:.2},{:.2},true",
+                    idx + 1,
+                    s.is_pareto,
+                    s.config_id,
+                    s.display_name,
+                    s.quantization,
+                    s.device,
+                    s.context_size,
+                    s.l1_passed,
+                    s.l1_total,
+                    s.l2_passed,
+                    s.l2_total,
+                    s.l3_passed,
+                    s.l3_total,
+                    s.weighted_score_norm * 100.0,
+                    s.decode_tok_s,
+                    s.prefill_tok_s,
+                    s.weighted_pts_per_hr,
+                    mem
+                );
+            }
+            for s in &lb.disqualified {
+                let mem = s.peak_vram_gib.or(s.peak_ram_gib).unwrap_or(0.0);
+                println!(
+                    "-,false,{},{},{},{},{},{}/{},{}/{},{}/{},{:.2},{:.2},{:.1},{:.2},{:.2},false",
+                    s.config_id,
+                    s.display_name,
+                    s.quantization,
+                    s.device,
+                    s.context_size,
+                    s.l1_passed,
+                    s.l1_total,
+                    s.l2_passed,
+                    s.l2_total,
+                    s.l3_passed,
+                    s.l3_total,
+                    s.weighted_score_norm * 100.0,
+                    s.decode_tok_s,
+                    s.prefill_tok_s,
+                    s.weighted_pts_per_hr,
+                    mem
+                );
+            }
+            return;
+        }
+        "md" | "markdown" => {
+            println!("| RANK | PARETO | CONFIG | CTX | L1 | L2 | L3 | W-SCORE | DEC t/s | PRE t/s | PTS/HR | MEM |");
+            println!("| ---: | :---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+            for (idx, s) in lb.qualified.iter().enumerate() {
+                let star = if s.is_pareto { "★" } else { "" };
+                let mem = s
+                    .peak_vram_gib
+                    .or(s.peak_ram_gib)
+                    .map(|v| format!("{v:.1} GiB"))
+                    .unwrap_or_else(|| "-".into());
+                println!(
+                    "| {} | {} | {} {} {} | {}K | {}/{} | {} | {} | {:.1}%{} | {:.1} | {:.0} | {:.1} | {} |",
+                    idx + 1,
+                    star,
+                    s.display_name,
+                    s.quantization,
+                    s.device,
+                    s.context_size / 1024,
+                    s.l1_passed,
+                    s.l1_total,
+                    if s.l2_attempted > 0 { format!("{}/{}", s.l2_passed, s.l2_total) } else { "---".into() },
+                    if s.l3_attempted > 0 { format!("{}/{}", s.l3_passed, s.l3_total) } else { "---".into() },
+                    s.weighted_score_norm * 100.0,
+                    if s.in_progress { "*" } else { "" },
+                    s.decode_tok_s,
+                    s.prefill_tok_s,
+                    s.weighted_pts_per_hr,
+                    mem
+                );
+            }
+            return;
+        }
+        _ => {}
+    }
+
+    if lb.qualified.is_empty() && lb.disqualified.is_empty() {
+        println!("No scored runs yet.");
+        return;
+    }
+    let mut t = Table::new();
+    t.load_preset(UTF8_FULL_CONDENSED);
+    t.set_header(vec![
+        "RANK", "PARETO", "CONFIG", "CTX", "L1", "L2", "L3", "W-SCORE", "DEC t/s", "PRE t/s",
+        "PTS/HR", "MEM",
+    ]);
+    for (idx, s) in lb.qualified.iter().enumerate() {
+        let star = if s.is_pareto { "★" } else { "" };
+        let mem = s
+            .peak_vram_gib
+            .or(s.peak_ram_gib)
+            .map(|v| format!("{v:.1}G"))
+            .unwrap_or_else(|| "-".into());
+        let w = format!(
+            "{:.1}%{}",
+            s.weighted_score_norm * 100.0,
+            if s.in_progress { "*" } else { "" }
+        );
+        t.add_row(vec![
+            (idx + 1).to_string(),
+            star.to_string(),
+            format!("{} {} {}", s.display_name, s.quantization, s.device),
+            format!("{}K", s.context_size / 1024),
+            format!("{}/{}", s.l1_passed, s.l1_total),
+            if s.l2_attempted > 0 {
+                format!("{}/{}", s.l2_passed, s.l2_total)
+            } else {
+                "---".into()
+            },
+            if s.l3_attempted > 0 {
+                format!("{}/{}", s.l3_passed, s.l3_total)
+            } else {
+                "---".into()
+            },
+            w,
+            format!("{:.1}", s.decode_tok_s),
+            format!("{:.0}", s.prefill_tok_s),
+            format!("{:.1}", s.weighted_pts_per_hr),
+            mem,
+        ]);
+    }
+    println!("{t}");
+    if !lb.disqualified.is_empty() {
+        println!("--- DISQUALIFIED (Failed L1 Gate) ---");
+        for s in &lb.disqualified {
+            println!(
+                "  - {} {} {} | L1 {}/{} | dec {:.1} t/s | {}",
+                s.display_name,
+                s.quantization,
+                s.device,
+                s.l1_passed,
+                s.l1_total,
+                s.decode_tok_s,
+                s.status.as_str()
+            );
+        }
+    }
+}
+
+pub fn print_runs(runs: &[RunRecord]) {
+    if runs.is_empty() {
+        println!("No runs found.");
+        return;
+    }
+    let mut t = Table::new();
+    t.load_preset(UTF8_FULL_CONDENSED);
+    t.set_header(vec![
+        "RUN_ID", "CONFIG", "TASK", "REP", "STATUS", "PASS", "WALL(s)", "DEC t/s", "TOOLS",
+    ]);
+    for r in runs {
+        let tools = match (r.valid_tool_calls, r.malformed_tool_calls) {
+            (Some(v), Some(m)) if m > 0 => format!("{v}/{m}bad"),
+            (Some(v), _) => format!("{v}"),
+            _ => "-".into(),
+        };
+        t.add_row(vec![
+            r.id.clone(),
+            r.config_id.clone(),
+            r.task_id.clone(),
+            r.repeat_idx.to_string(),
+            r.status.as_str().to_string(),
+            match r.passed {
+                Some(true) => "PASS".into(),
+                Some(false) => "FAIL".into(),
+                None => "-".into(),
+            },
+            r.wall_secs
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "-".into()),
+            r.decode_tok_s
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "-".into()),
+            tools,
+        ]);
+    }
+    println!("{t}");
+}
+
+pub fn print_inspect(resp: &InspectRunResponse) {
+    let r = &resp.run;
+    println!("Run: {} | Status: {} | Passed: {:?}", r.id, r.status.as_str(), r.passed);
+    if let Some(ref c) = resp.config {
+        println!(
+            "Config: {} | {} {} @ {} | ctx={} | kv={} | backend={}",
+            c.id,
+            c.model_id,
+            c.quantization.as_deref().unwrap_or("-"),
+            c.device,
+            c.context_size,
+            c.runtime_params.kv_cache_type,
+            c.backend
+        );
+    }
+    if let Some(ref t) = resp.task {
+        println!(
+            "Task: {} ({}, weight={}, timeout={}s)",
+            t.id, t.level, t.weight, t.timeout_secs
+        );
+    }
+    println!(
+        "Timing: wall={:.1}s | load={:.1}s | ttft_p50={:.0}ms | prefill={:.1} t/s | decode={:.1} t/s",
+        r.wall_secs.unwrap_or(0.0),
+        r.model_load_secs.unwrap_or(0.0),
+        r.ttft_p50_ms.unwrap_or(0.0),
+        r.prefill_tok_s.unwrap_or(0.0),
+        r.decode_tok_s.unwrap_or(0.0)
+    );
+    println!(
+        "Tokens: in={} out={} reason={} reqs={} | Tools: total={} valid={} malformed={} failed_edits={} loops={}",
+        r.total_input_tokens.unwrap_or(0),
+        r.total_output_tokens.unwrap_or(0),
+        r.total_reason_tokens.unwrap_or(0),
+        r.total_requests.unwrap_or(0),
+        r.total_tool_calls.unwrap_or(0),
+        r.valid_tool_calls.unwrap_or(0),
+        r.malformed_tool_calls.unwrap_or(0),
+        r.failed_edits.unwrap_or(0),
+        r.repeated_cmd_loops.unwrap_or(0)
+    );
+    println!(
+        "Eval: patch_apply={:?} compiled={:?} F2P={:?}/{:?} P2P={:?}/{:?} unrelated={:?}",
+        r.patch_apply_ok,
+        r.compiled,
+        r.fail_to_pass_ok,
+        r.fail_to_pass_total,
+        r.pass_to_pass_ok,
+        r.pass_to_pass_total,
+        r.unrelated_files
+    );
+
+    if !resp.requests.is_empty() {
+        println!("\nLLM Turns:");
+        let mut t = Table::new();
+        t.load_preset(UTF8_FULL_CONDENSED);
+        t.set_header(vec![
+            "#", "HTTP", "TTFT(ms)", "DUR(ms)", "IN", "OUT", "PRE t/s", "DEC t/s", "TOOLS", "BAD",
+        ]);
+        for q in &resp.requests {
+            t.add_row(vec![
+                q.seq_idx.to_string(),
+                q.http_status.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                q.ttft_ms.map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into()),
+                q.duration_ms.map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into()),
+                q.prompt_tokens.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                q.completion_tokens.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
+                q.prefill_tok_s.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into()),
+                q.decode_tok_s.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into()),
+                q.tool_calls_count.map(|v| v.to_string()).unwrap_or_else(|| "0".into()),
+                if q.malformed_tool_call { "YES".into() } else { "".into() },
+            ]);
+        }
+        println!("{t}");
+    }
+
+    if let Some(ref diff) = resp.patch_diff
+        && !diff.trim().is_empty() {
+            println!("\nPatch Diff ({} bytes):", diff.len());
+            for line in diff.lines().take(60) {
+                println!("  {line}");
+            }
+        }
+    if let Some(ref eval_log) = resp.eval_log_tail
+        && !eval_log.trim().is_empty() {
+            println!("\nEvaluator Output (tail):");
+            for line in eval_log.lines().take(40) {
+                println!("  {line}");
+            }
+        }
+}
+
+pub fn print_quant_cliff(resp: &QuantCliffResponse) {
+    if resp.reports.is_empty() {
+        println!("No matching quantization runs found.");
+        return;
+    }
+    for rep in &resp.reports {
+        println!("\n=== Quantization Cliff: {} @ {} ===", rep.model_id, rep.device);
+        let mut t = Table::new();
+        t.load_preset(UTF8_FULL_CONDENSED);
+        t.set_header(vec![
+            "QUANT", "L1", "W-SCORE", "ATTEMPTED", "TOOL_OK", "DEC t/s", "TOK/SUCC", "PTS/HR",
+            "CLIFF",
+        ]);
+        for r in &rep.rows {
+            t.add_row(vec![
+                r.quantization.clone(),
+                if r.l1_gate_passed { "PASS".into() } else { "FAIL".into() },
+                format!("{:.1}%", r.weighted_score_norm * 100.0),
+                format!("{:.1}%", r.attempted_weighted_pass_rate * 100.0),
+                r.tool_call_validity_rate
+                    .map(|v| format!("{:.1}%", v * 100.0))
+                    .unwrap_or_else(|| "-".into()),
+                format!("{:.1}", r.decode_tok_s),
+                r.tokens_per_success
+                    .map(|v| format!("{v:.0}"))
+                    .unwrap_or_else(|| "-".into()),
+                format!("{:.1}", r.weighted_pts_per_hr),
+                r.cliff_flag.clone().unwrap_or_default(),
+            ]);
+        }
+        println!("{t}");
+    }
+}
+
+pub fn print_log_event(ev: &LogEvent, raw: bool) {
+    if raw {
+        println!("{}", serde_json::to_string(ev).unwrap_or_default());
+    } else {
+        println!("[{:>5} {:<9}] {}", ev.seq, ev.stream.as_str(), ev.text);
+    }
+}
+
+pub fn format_daemon_event(ev: &DaemonEvent) -> String {
+    match ev {
+        DaemonEvent::PhaseChanged { phase, .. } => {
+            format!("[phase] {}", format_phase(phase))
+        }
+        DaemonEvent::ModelAdded {
+            model_id,
+            source_spec,
+            ..
+        } => {
+            format!("[hopper] added {model_id} (spec={source_spec})")
+        }
+        DaemonEvent::ModelResolved {
+            model_id,
+            feasible_configs,
+            skipped_configs,
+            ..
+        } => {
+            format!(
+                "[hopper] resolved {model_id}: {feasible_configs} feasible, {skipped_configs} skipped"
+            )
+        }
+        DaemonEvent::RunStarted {
+            run_id,
+            config_id,
+            task_id,
+            repeat_idx,
+            ..
+        } => {
+            format!("[run] START {run_id} config={config_id} task={task_id} rep={repeat_idx}")
+        }
+        DaemonEvent::TurnCompleted {
+            run_id,
+            turn_idx,
+            ttft_ms,
+            decode_tok_s,
+            tool_calls,
+            malformed,
+            ..
+        } => {
+            format!(
+                "[turn] {run_id} #{turn_idx} ttft={:.0}ms dec={:.1}t/s tools={tool_calls}{}",
+                ttft_ms.unwrap_or(0.0),
+                decode_tok_s.unwrap_or(0.0),
+                if *malformed { " [MALFORMED]" } else { "" }
+            )
+        }
+        DaemonEvent::RunFinished {
+            run_id,
+            config_id,
+            task_id,
+            status,
+            passed,
+            wall_secs,
+            ..
+        } => {
+            let tag = if *passed { "PASS" } else { "FAIL" };
+            format!(
+                "[run] {tag:<4} {run_id} config={config_id} task={task_id} status={} wall={wall_secs:.1}s",
+                status.as_str()
+            )
+        }
+        DaemonEvent::ConfigTransition {
+            config_id,
+            status,
+            reason,
+            ..
+        } => {
+            let r = reason
+                .as_deref()
+                .map(|s| format!(" ({s})"))
+                .unwrap_or_default();
+            format!("[cfg] {config_id} -> {}{}", status.as_str(), r)
+        }
+    }
+}
+
+pub struct WatchFormatter {
+    min_progress_interval_ms: i64,
+    last_phase_key: Option<String>,
+    last_emit_ts_ms: Option<i64>,
+    last_progress_pct: Option<f64>,
+}
+
+impl WatchFormatter {
+    pub fn new(min_progress_interval_secs: u64) -> Self {
+        Self {
+            min_progress_interval_ms: (min_progress_interval_secs as i64) * 1000,
+            last_phase_key: None,
+            last_emit_ts_ms: None,
+            last_progress_pct: None,
+        }
+    }
+
+    /// Seed dedup state from the initial SSE `snapshot` frame so the next progress tick
+    /// does not immediately repeat the exact same phase line.
+    pub fn record_snapshot(&mut self, ts_ms: i64, phase: &ActivePhase) {
+        self.last_phase_key = Some(phase_key(phase));
+        self.last_emit_ts_ms = Some(ts_ms);
+        self.last_progress_pct = phase_progress_pct(phase);
+    }
+
+    pub fn format_event(&mut self, ev: &DaemonEvent) -> Option<String> {
+        match ev {
+            DaemonEvent::PhaseChanged { ts_ms, phase } => {
+                let key = phase_key(phase);
+                let pct = phase_progress_pct(phase);
+                let same_key = self.last_phase_key.as_deref() == Some(key.as_str());
+
+                if !same_key {
+                    self.last_phase_key = Some(key);
+                    self.last_emit_ts_ms = Some(*ts_ms);
+                    self.last_progress_pct = pct;
+                    return Some(format_daemon_event(ev));
+                }
+
+                // Suppress repeated identical-run sandbox phase updates (TurnCompleted covers turns)
+                // and static phases (Idle/Paused/TearingDown).
+                match phase {
+                    ActivePhase::RunningSandbox { .. }
+                    | ActivePhase::Idle { .. }
+                    | ActivePhase::Paused { .. }
+                    | ActivePhase::TearingDown { .. } => return None,
+                    ActivePhase::Downloading {
+                        bytes_done,
+                        bytes_total,
+                        ..
+                    }
+                    | ActivePhase::VerifyingSha256 {
+                        bytes_done,
+                        bytes_total,
+                        ..
+                    } => {
+                        let elapsed = self.last_emit_ts_ms.map(|t| *ts_ms - t).unwrap_or(i64::MAX);
+                        let pct_delta = match (pct, self.last_progress_pct) {
+                            (Some(cur), Some(prev)) => (cur - prev).abs(),
+                            _ => 100.0,
+                        };
+                        let finished = *bytes_total > 0 && *bytes_done >= *bytes_total;
+                        let heartbeat_ms = (self.min_progress_interval_ms * 3).max(15_000);
+                        let should_emit = finished
+                            || (elapsed >= self.min_progress_interval_ms && pct_delta >= 1.0)
+                            || elapsed >= heartbeat_ms;
+                        if !should_emit {
+                            return None;
+                        }
+                    }
+                    ActivePhase::LoadingModel { .. } | ActivePhase::Evaluating { .. } => {
+                        let elapsed = self.last_emit_ts_ms.map(|t| *ts_ms - t).unwrap_or(i64::MAX);
+                        if elapsed < self.min_progress_interval_ms.max(10_000) {
+                            return None;
+                        }
+                    }
+                }
+
+                self.last_emit_ts_ms = Some(*ts_ms);
+                self.last_progress_pct = pct;
+                Some(format_daemon_event(ev))
+            }
+            _ => Some(format_daemon_event(ev)),
+        }
+    }
+}
+
+fn phase_key(phase: &ActivePhase) -> String {
+    match phase {
+        ActivePhase::Idle { .. } => "idle".to_string(),
+        ActivePhase::Paused { .. } => "paused".to_string(),
+        ActivePhase::Downloading {
+            artifact_id,
+            filename,
+            ..
+        } => format!("dl:{artifact_id}:{filename}"),
+        ActivePhase::VerifyingSha256 {
+            artifact_id,
+            filename,
+            ..
+        } => format!("sha:{artifact_id}:{filename}"),
+        ActivePhase::LoadingModel { config_id, .. } => format!("load:{config_id}"),
+        ActivePhase::RunningSandbox { run_id, .. } => format!("sand:{run_id}"),
+        ActivePhase::Evaluating { run_id, .. } => format!("eval:{run_id}"),
+        ActivePhase::TearingDown { config_id, .. } => format!("down:{config_id}"),
+    }
+}
+
+fn phase_progress_pct(phase: &ActivePhase) -> Option<f64> {
+    match phase {
+        ActivePhase::Downloading {
+            bytes_done,
+            bytes_total,
+            ..
+        }
+        | ActivePhase::VerifyingSha256 {
+            bytes_done,
+            bytes_total,
+            ..
+        } if *bytes_total > 0 => Some((*bytes_done as f64 / *bytes_total as f64) * 100.0),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ms_core::types::HardwareTarget;
+
+    #[test]
+    fn watch_throttles_redundant_progress_updates() {
+        let mut wf = WatchFormatter::new(5);
+        let total = 18_000_000_000_u64;
+
+        // Reproduce 20 rapid download progress events (every 250ms over 5s, moving <0.2% total)
+        let mut emitted = Vec::new();
+        for i in 0..20 {
+            let ev = DaemonEvent::PhaseChanged {
+                ts_ms: 1_000 + i * 250,
+                phase: ActivePhase::Downloading {
+                    model_id: "Qwen/Qwen3-Coder-30B-A3B-Instruct".into(),
+                    artifact_id: "art1".into(),
+                    filename: "model.gguf".into(),
+                    bytes_done: (i as u64) * 1_500_000,
+                    bytes_total: total,
+                    bytes_per_sec: 6_000_000.0,
+                },
+            };
+            if let Some(line) = wf.format_event(&ev) {
+                emitted.push(line);
+            }
+        }
+        // Should emit the initial download line and suppress the 19 noisy 250ms ticks
+        assert!(
+            emitted.len() <= 2,
+            "expected <= 2 lines for 5s of 0.2% download ticks, got {}",
+            emitted.len()
+        );
+
+        // Once download advances >= 1% after >= 5s, it MUST emit an update
+        let milestone = DaemonEvent::PhaseChanged {
+            ts_ms: 10_000,
+            phase: ActivePhase::Downloading {
+                model_id: "Qwen/Qwen3-Coder-30B-A3B-Instruct".into(),
+                artifact_id: "art1".into(),
+                filename: "model.gguf".into(),
+                bytes_done: 360_000_000, // 2.0%
+                bytes_total: total,
+                bytes_per_sec: 6_000_000.0,
+            },
+        };
+        assert!(wf.format_event(&milestone).is_some());
+
+        // Phase change into LoadingModel emits immediately
+        let load = DaemonEvent::PhaseChanged {
+            ts_ms: 10_500,
+            phase: ActivePhase::LoadingModel {
+                config_id: "c1".into(),
+                model_id: "m1".into(),
+                device: HardwareTarget::GpuNvidia,
+                elapsed_s: 0.0,
+            },
+        };
+        assert!(wf.format_event(&load).is_some());
+
+        // Repeated RunningSandbox phase updates for the same run_id must not double-print alongside TurnCompleted
+        let sand1 = DaemonEvent::PhaseChanged {
+            ts_ms: 11_000,
+            phase: ActivePhase::RunningSandbox {
+                run_id: "run-1".into(),
+                config_id: "c1".into(),
+                model_id: "m1".into(),
+                device: HardwareTarget::GpuNvidia,
+                task_id: "A01".into(),
+                repeat_idx: 0,
+                turn_idx: 0,
+                live_decode_tok_s: None,
+                elapsed_s: 0.0,
+                timeout_s: 300,
+            },
+        };
+        let sand2 = DaemonEvent::PhaseChanged {
+            ts_ms: 12_000,
+            phase: ActivePhase::RunningSandbox {
+                run_id: "run-1".into(),
+                config_id: "c1".into(),
+                model_id: "m1".into(),
+                device: HardwareTarget::GpuNvidia,
+                task_id: "A01".into(),
+                repeat_idx: 0,
+                turn_idx: 1,
+                live_decode_tok_s: Some(95.0),
+                elapsed_s: 1.0,
+                timeout_s: 300,
+            },
+        };
+        assert!(wf.format_event(&sand1).is_some());
+        assert!(
+            wf.format_event(&sand2).is_none(),
+            "duplicate RunningSandbox phase update for same run should be suppressed"
+        );
+    }
+}

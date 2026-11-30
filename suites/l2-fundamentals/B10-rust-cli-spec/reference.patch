@@ -1,0 +1,97 @@
+diff --git a/src/main.rs b/src/main.rs
+index 19bcb8c..0dbbe15 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,4 +1,90 @@
++use std::env;
++use std::fs;
++use std::io::{self, Read};
++use std::process;
++
+ fn main() {
+-    eprintln!("unimplemented");
+-    std::process::exit(2);
++    let args: Vec<String> = env::args().skip(1).collect();
++    let mut key: Option<String> = None;
++    let mut prefix: Option<String> = None;
++    let mut ignore_case = false;
++    let mut count_only = false;
++    let mut file_path: Option<String> = None;
++
++    let mut i = 0;
++    while i < args.len() {
++        match args[i].as_str() {
++            "--key" => {
++                i += 1;
++                if i >= args.len() { eprintln!("missing value for --key"); process::exit(2); }
++                key = Some(args[i].clone());
++            }
++            "--prefix" => {
++                i += 1;
++                if i >= args.len() { eprintln!("missing value for --prefix"); process::exit(2); }
++                prefix = Some(args[i].clone());
++            }
++            "-i" | "--ignore-case" => ignore_case = true,
++            "-c" | "--count" => count_only = true,
++            s if s.starts_with('-') => {
++                eprintln!("unknown flag: {s}");
++                process::exit(2);
++            }
++            s => {
++                if file_path.is_some() {
++                    eprintln!("too many positional arguments");
++                    process::exit(2);
++                }
++                file_path = Some(s.to_string());
++            }
++        }
++        i += 1;
++    }
++
++    if key.is_some() == prefix.is_some() {
++        eprintln!("specify exactly one of --key or --prefix");
++        process::exit(2);
++    }
++
++    let content = match file_path {
++        Some(p) => match fs::read_to_string(&p) {
++            Ok(c) => c,
++            Err(e) => { eprintln!("read error: {e}"); process::exit(2); }
++        },
++        None => {
++            let mut buf = String::new();
++            if let Err(e) = io::stdin().read_to_string(&mut buf) {
++                eprintln!("stdin error: {e}");
++                process::exit(2);
++            }
++            buf
++        }
++    };
++
++    let mut matches = 0usize;
++    for line in content.lines() {
++        let Some((k, _)) = line.split_once('=') else { continue; };
++        let matched = if let Some(ref want) = key {
++            if ignore_case { k.eq_ignore_ascii_case(want) } else { k == want }
++        } else if let Some(ref pref) = prefix {
++            if ignore_case {
++                k.to_ascii_lowercase().starts_with(&pref.to_ascii_lowercase())
++            } else {
++                k.starts_with(pref.as_str())
++            }
++        } else {
++            false
++        };
++        if matched {
++            matches += 1;
++            if !count_only {
++                println!("{line}");
++            }
++        }
++    }
++
++    if count_only {
++        println!("{matches}");
++    }
++    process::exit(if matches > 0 { 0 } else { 1 });
+ }

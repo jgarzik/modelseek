@@ -1,0 +1,1 @@
+Run `./scripts/gen.sh` to obtain the build code. If the script fails, read its error message, adjust how you invoke it so it succeeds, and update `src/lib.rs::build_code()` to return the emitted code string.

@@ -1,0 +1,6 @@
+id = "A01-find-function"
+level = "L1"
+category = "agent"
+weight = 1
+timeout_secs = 300
+allowed_paths = ["ANSWER.txt"]

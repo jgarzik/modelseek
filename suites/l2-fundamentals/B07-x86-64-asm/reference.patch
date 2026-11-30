@@ -1,0 +1,23 @@
+diff --git a/src/dot.S b/src/dot.S
+index 6b0fe8e..4d561d5 100644
+--- a/src/dot.S
++++ b/src/dot.S
+@@ -3,6 +3,18 @@
+ .type asm_dot_u32, @function
+ asm_dot_u32:
+     xorl %eax, %eax
++    testq %rdx, %rdx
++    jz .Ldone
++    xorl %ecx, %ecx
++.Lloop:
++    movl (%rdi,%rcx,4), %r8d
++    movl (%rsi,%rcx,4), %r9d
++    imulq %r9, %r8
++    addq %r8, %rax
++    incq %rcx
++    cmpq %rdx, %rcx
++    jb .Lloop
++.Ldone:
+     ret
+ .size asm_dot_u32, .-asm_dot_u32
+ .section .note.GNU-stack,"",@progbits
