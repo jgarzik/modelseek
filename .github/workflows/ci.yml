@@ -1,0 +1,72 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  lint-and-unit-tests:
+    name: Clippy, Unit Tests & Release Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run strict clippy across all targets
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --workspace -- --skip docker_mock_llm_sandbox_and_evaluator_end_to_end
+
+      - name: Build release binaries
+        run: cargo build --release --workspace
+
+  docker-e2e-and-suites:
+    name: Docker Sandbox E2E & Built-in Suite Validation
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build sandbox Docker image
+        run: docker build -f docker/sandbox.Dockerfile -t modelseek/sandbox-dev:v1 .
+
+      - name: Run Docker mock-LLM sandbox + evaluator E2E test
+        run: cargo test -p msd docker_mock_llm_sandbox_and_evaluator_end_to_end -- --nocapture
+
+      - name: Build workspace binaries for suite validation
+        run: cargo build --workspace
+
+      - name: Validate all built-in L1 & L2 task fixtures offline inside Docker
+        env:
+          MODELSEEK_ALLOW_ROOT_FS: "1"
+          MODELSEEK_DATA_ROOT: /tmp/modelseek-ci-data
+          MODELSEEK_RUNTIME_DIR: /tmp/modelseek-ci-run
+        run: |
+          mkdir -p "$MODELSEEK_DATA_ROOT" "$MODELSEEK_RUNTIME_DIR"
+          ./target/debug/msc suite validate
+
+      - name: Stop CI daemon cleanly
+        if: always()
+        env:
+          MODELSEEK_ALLOW_ROOT_FS: "1"
+          MODELSEEK_DATA_ROOT: /tmp/modelseek-ci-data
+          MODELSEEK_RUNTIME_DIR: /tmp/modelseek-ci-run
+        run: ./target/debug/msc daemon stop || true
