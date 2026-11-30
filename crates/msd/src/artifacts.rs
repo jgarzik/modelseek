@@ -222,17 +222,28 @@ pub async fn resolve_model_artifacts(
                 for cand_repo in &target_repos {
                     if let Ok(cands) = fetch_repo_gguf_candidates(&client, &token, cand_repo).await
                         && !cands.is_empty() {
-                            // Check if this repo covers at least one requested quant (or any quant in best mode)
-                            let has_match = best_mode
-                                || quants
+                            if best_mode {
+                                // Prefer a trusted repo offering a real quant menu (>= 3 quants)
+                                // over a single-file repo (e.g., Q8_0-only), keeping the richest
+                                // fallback seen so far.
+                                if cands.len() >= 3 {
+                                    info!(base = %repo, gguf_repo = %cand_repo, count = cands.len(), "resolved trusted GGUF repo");
+                                    found_candidates = cands;
+                                    break;
+                                } else if cands.len() > found_candidates.len() {
+                                    found_candidates = cands;
+                                }
+                            } else {
+                                let has_match = quants
                                     .iter()
                                     .any(|q| select_candidate_for_quant(&cands, q).is_some());
-                            if has_match {
-                                info!(base = %repo, gguf_repo = %cand_repo, count = cands.len(), "resolved trusted GGUF repo");
-                                found_candidates = cands;
-                                break;
-                            } else if found_candidates.is_empty() {
-                                found_candidates = cands;
+                                if has_match {
+                                    info!(base = %repo, gguf_repo = %cand_repo, count = cands.len(), "resolved trusted GGUF repo");
+                                    found_candidates = cands;
+                                    break;
+                                } else if found_candidates.is_empty() {
+                                    found_candidates = cands;
+                                }
                             }
                         }
                 }
@@ -402,6 +413,10 @@ fn group_gguf_entries(
             || lower.contains("mmproj")
             || lower.contains("imatrix")
             || lower.contains("dspark")
+            || lower.contains("dflash")
+            || lower.contains("eagle")
+            || lower.contains("medusa")
+            || lower.contains("speculat")
             || lower.contains("draft")
         {
             continue;
@@ -433,6 +448,14 @@ fn group_gguf_entries(
             total_size_bytes: total_size,
             primary_oid: primary.lfs.as_ref().map(|l| l.oid.clone()),
         });
+    }
+    // Drop auxiliary tiny outlier GGUFs (< 10% of the largest GGUF in the same repo, e.g.
+    // unnamed speculative-decoding draft heads or adapters) when multiple files exist.
+    if out.len() > 1 {
+        let max_size = out.iter().map(|c| c.total_size_bytes).max().unwrap_or(0);
+        if max_size > 0 {
+            out.retain(|c| c.total_size_bytes.saturating_mul(10) >= max_size);
+        }
     }
     out.sort_by(|a, b| a.primary_filename.cmp(&b.primary_filename));
     out
@@ -1252,6 +1275,28 @@ mod tests {
         let q4 = select_candidate_for_quant(&cands, "Q4_K_M").unwrap();
         assert_eq!(q4.total_size_bytes, 18_000);
         assert!(q4.shard_files.is_empty());
+
+        // Speculative draft GGUFs (named dflash/dspark or < 10% size outlier) must be excluded
+        let with_drafts = vec![
+            HfTreeEntry {
+                path: "dflash-gemma-4-26B-A4B-it-BF16.gguf".into(),
+                size: 800_000_000,
+                lfs: None,
+            },
+            HfTreeEntry {
+                path: "aux-head-BF16.gguf".into(),
+                size: 500_000_000,
+                lfs: None,
+            },
+            HfTreeEntry {
+                path: "gemma-4-26B-A4B-it-Q6_K.gguf".into(),
+                size: 21_600_000_000,
+                lfs: None,
+            },
+        ];
+        let filtered = group_gguf_entries("org/gemma", "sha2", with_drafts);
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].quantization, "Q6_K");
     }
 
     #[test]
