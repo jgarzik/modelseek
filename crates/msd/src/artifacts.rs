@@ -398,7 +398,12 @@ fn group_gguf_entries(
     let mut groups: HashMap<String, Vec<HfTreeEntry>> = HashMap::new();
     for e in entries {
         let lower = e.path.to_ascii_lowercase();
-        if !lower.ends_with(".gguf") || lower.contains("mmproj") || lower.contains("imatrix") {
+        if !lower.ends_with(".gguf")
+            || lower.contains("mmproj")
+            || lower.contains("imatrix")
+            || lower.contains("dspark")
+            || lower.contains("draft")
+        {
             continue;
         }
         let stem = strip_shard_suffix(&e.path);
