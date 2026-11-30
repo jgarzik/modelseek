@@ -1,7 +1,7 @@
 # ModelSeek
 
 [![CI](https://github.com/jgarzik/modelseek/actions/workflows/ci.yml/badge.svg)](https://github.com/jgarzik/modelseek/actions/workflows/ci.yml)
-[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](Cargo.toml)
+[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-edition%202024-orange.svg)](Cargo.toml)
 
 > Find out which local coding LLM actually ships working code on **your** hardware — autonomously, safely, and end-to-end.
@@ -220,4 +220,4 @@ Contributions, new L2/L3 benchmark fixtures, and Phase 2 backend adapters (`Back
 
 ## License
 
-Dual-licensed under **MIT OR Apache-2.0** (see [Cargo.toml](Cargo.toml)).
+Licensed under the **MIT License** (see [LICENSE](LICENSE)).
