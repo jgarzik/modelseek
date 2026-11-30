@@ -239,10 +239,10 @@ impl Drop for RunProxyHandle {
     }
 }
 
-/// Detect OpenCode's background UI session-title generator request (no tools, system prompt
-/// asking to generate a short title). Short-circuiting this in the proxy prevents reasoning
-/// models from burning slot 0 on a 40K-token title thinking loop and starving the real
-/// coding turn.
+/// Detect OpenCode's background UI session-title generator request (no tools, system/user
+/// prompt asking to name the conversation / reply with only a title). Short-circuiting this
+/// in the proxy prevents reasoning models from burning slot 0 on a 16K-45K token title
+/// thinking loop and starving the real coding turn.
 fn is_title_generator_request(val: &serde_json::Value, has_tools: bool) -> bool {
     if has_tools {
         return false;
@@ -252,9 +252,6 @@ fn is_title_generator_request(val: &serde_json::Value, has_tools: bool) -> bool 
     };
     for m in msgs {
         let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("");
-        if role != "system" && role != "developer" {
-            continue;
-        }
         let mut text = String::new();
         if let Some(s) = m.get("content").and_then(|c| c.as_str()) {
             text.push_str(s);
@@ -267,7 +264,15 @@ fn is_title_generator_request(val: &serde_json::Value, has_tools: bool) -> bool 
             }
         }
         let low = text.to_ascii_lowercase();
-        if low.contains("title generator") || low.contains("generate a title") {
+        if (role == "system" || role == "developer")
+            && (low.contains("you name conversations")
+                || low.contains("reply with a title")
+                || low.contains("title generator")
+                || low.contains("generate a title"))
+        {
+            return true;
+        }
+        if role == "user" && low.contains("reply with only the title") {
             return true;
         }
     }
@@ -1213,13 +1218,13 @@ mod tests {
         .await
         .unwrap();
 
-        // 1. OpenCode title-generator request (no tools, system prompt mentions title generator)
+        // 1. OpenCode 2.4.3 title-generator request (no tools, real system/user phrasing)
         let title_payload = serde_json::json!({
             "model": "test",
             "stream": true,
             "messages": [
-                {"role": "system", "content": "You are a title generator. Output a short title."},
-                {"role": "user", "content": "Fix the bug in src/lib.rs"}
+                {"role": "system", "content": "You name conversations so the user can find them later in a list of past sessions. Reply with a title for it and nothing else."},
+                {"role": "user", "content": "Here is the first message of the conversation:\n\n<message>\nFix the bug in src/lib.rs\n</message>\n\nReply with only the title."}
             ]
         });
         {
