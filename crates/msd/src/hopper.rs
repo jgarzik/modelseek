@@ -545,6 +545,7 @@ pub async fn patch_model(
                     model_id.to_string(),
                     vec![
                         ConfigStatus::Queued,
+                        ConfigStatus::Fetching,
                         ConfigStatus::Paused,
                         ConfigStatus::PassedL1,
                         ConfigStatus::PassedL2,
@@ -552,6 +553,7 @@ pub async fn patch_model(
                     ConfigStatus::Dropped,
                 )
                 .await?;
+            st.active_cancel.notify_waiters();
             let _ = artifacts::reap_unreferenced_models(st, None).await;
         }
         "prioritize" => {
@@ -1142,6 +1144,12 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
                 Ok(p) => p,
                 Err(e) => {
                     let msg = e.to_string();
+                    if msg.starts_with("download cancelled") {
+                        if st.shutting_down.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        continue;
+                    }
                     let status = if msg.starts_with("skipped:") {
                         ConfigStatus::Skipped
                     } else {

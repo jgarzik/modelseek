@@ -109,6 +109,7 @@ impl Db {
             let cfgs_recovered = conn.execute(
                 "UPDATE configs
                  SET status = CASE
+                        WHEN (SELECT status FROM models WHERE models.id = configs.model_id) = 'dropped' THEN 'dropped'
                         WHEN stage >= 3 THEN 'passed_l2'
                         WHEN stage = 2 THEN 'passed_l1'
                         ELSE 'queued'

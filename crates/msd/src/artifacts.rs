@@ -836,7 +836,29 @@ pub async fn ensure_artifact_cached(
             let mut last_sse_emit = Instant::now();
             let mut last_sse_pct = -10.0_f64;
 
-            while let Some(chunk) = stream.next().await {
+            loop {
+                if st.shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
+                    drop(file);
+                    let _ = fs::remove_file(&part_path);
+                    bail!("download cancelled: daemon shutting down");
+                }
+                let next_item = tokio::select! {
+                    biased;
+                    _ = st.shutdown_notify.notified() => {
+                        drop(file);
+                        let _ = fs::remove_file(&part_path);
+                        bail!("download cancelled: daemon shutting down");
+                    }
+                    _ = st.active_cancel.notified() => {
+                        drop(file);
+                        let _ = fs::remove_file(&part_path);
+                        bail!("download cancelled by user");
+                    }
+                    item = stream.next() => item,
+                };
+                let Some(chunk) = next_item else {
+                    break;
+                };
                 let bytes = chunk.with_context(|| format!("streaming {rel_file}"))?;
                 file.write_all(&bytes)?;
                 hasher.update(&bytes);
