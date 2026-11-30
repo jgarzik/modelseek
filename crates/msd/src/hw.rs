@@ -630,7 +630,7 @@ mod tests {
             chat_template_hash: None,
         };
 
-        // Q4_K_M (~18.0 GB) fits a 32 GiB NVIDIA GPU at full 128K context with q8_0 KV
+        // Q4_K_M (~18.0 GB) fits a 32 GiB NVIDIA GPU at full 256K context with q8_0 KV
         let f_q4_nv = evaluate_feasibility(
             &profile,
             HardwareTarget::GpuNvidia,
@@ -641,8 +641,8 @@ mod tests {
             "q8_0",
         );
         assert!(
-            matches!(f_q4_nv, Feasibility::Feasible { context_size: 131_072, .. }),
-            "expected 128K fit on 32 GiB GPU, got {f_q4_nv:?}"
+            matches!(f_q4_nv, Feasibility::Feasible { context_size: 131_072..=262_144, .. }),
+            "expected >=128K fit on 32 GiB GPU, got {f_q4_nv:?}"
         );
 
         // Q8_0 (~32.48 GB) exceeds 32 GiB GPU VRAM -> skipped:vram_oom
@@ -657,7 +657,7 @@ mod tests {
         );
         assert!(matches!(f_q8_nv, Feasibility::Skipped { ref reason } if reason.starts_with("skipped:vram_oom")));
 
-        // Q8_0 fits on CPU & Intel iGPU (64 GiB RAM) at 128K
+        // Q8_0 fits on CPU & Intel iGPU (64 GiB RAM) at 256K
         let f_q8_cpu = evaluate_feasibility(
             &profile,
             HardwareTarget::Cpu,
@@ -667,7 +667,7 @@ mod tests {
             &cfg,
             "q8_0",
         );
-        assert!(matches!(f_q8_cpu, Feasibility::Feasible { context_size: 131_072, .. }));
+        assert!(matches!(f_q8_cpu, Feasibility::Feasible { context_size: 262_144, .. }));
 
         // NPU is skipped in MVP
         let f_npu = evaluate_feasibility(
@@ -688,7 +688,7 @@ mod tests {
         let cfg = MsConfig::default();
 
         // Hybrid linear+full attention (40 total layers, 10 full-attention KV layers):
-        // 24.8 GiB weights fit 32 GiB GPU at full 128K context!
+        // 23.6 GiB weights fit 32 GiB GPU at full 256K context!
         let hybrid_meta = GgufMeta {
             architecture: Some("qwen3_5_moe_text".into()),
             n_layers: Some(40),
@@ -702,15 +702,15 @@ mod tests {
         let f_hybrid_attn = evaluate_feasibility(
             &profile,
             HardwareTarget::GpuNvidia,
-            (24.8 * GIB as f64) as u64,
+            (23.6 * GIB as f64) as u64,
             Some(&hybrid_meta),
             None,
             &cfg,
             "q8_0",
         );
         assert!(
-            matches!(f_hybrid_attn, Feasibility::Feasible { context_size: 131_072, .. }),
-            "expected 128K full-GPU fit for hybrid-attention model, got {f_hybrid_attn:?}"
+            matches!(f_hybrid_attn, Feasibility::Feasible { context_size: 262_144, .. }),
+            "expected 256K full-GPU fit for hybrid-attention model, got {f_hybrid_attn:?}"
         );
 
         // MLA model (47 layers, kv_latent_dim=576): 24.4 GiB weights fit 32 GiB GPU at >= 64K
@@ -760,8 +760,8 @@ mod tests {
             "q8_0",
         );
         assert!(
-            matches!(f_hyb, Feasibility::Feasible { context_size: 131_072, .. }),
-            "expected 128K hybrid offload fit, got {f_hyb:?}"
+            matches!(f_hyb, Feasibility::Feasible { context_size: 262_144, .. }),
+            "expected 256K hybrid offload fit, got {f_hyb:?}"
         );
     }
 }

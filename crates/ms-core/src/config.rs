@@ -85,9 +85,9 @@ impl Default for MsConfig {
             keep_top_n_models: 1,
 
             default_quants: vec!["Q4_K_M".to_string(), "Q8_0".to_string()],
-            // Maximize coding context window: target 128K (auto-clamped to model max
-            // and largest VRAM/RAM fit >= min_ctx) with q8_0 KV cache.
-            default_ctx: 131_072,
+            // Always maximize coding context window: target full native context up to 256K
+            // (auto-clamped to model max and largest VRAM/RAM fit >= min_ctx) with q8_0 KV cache.
+            default_ctx: 262_144,
             min_ctx: 16_384,
             ctx_auto_fit: true,
             default_kv_cache_type: "q8_0".to_string(),

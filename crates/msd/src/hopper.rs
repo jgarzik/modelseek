@@ -386,13 +386,17 @@ async fn resolve_and_expand_model(
     st.schedule_notify.notify_waiters();
 }
 
-/// Select the single highest-resolution artifact that fits `target` (for `--quant best`).
+/// Select the single highest-resolution artifact that fits `target` (for `--quant best`),
+/// prioritizing the model's maximum context window (up to `cfg.default_ctx`, default 256K)
+/// so evaluations reflect normal developer usage with full context enabled.
 ///
-/// Strategy (preferring >= 64K context over squeezing a higher quant down to 32K):
-/// 1. Full-device fit at >= 64K context (requiring >= 4-bit `quant_rank >= 40` on `gpu:nvidia`
-///    so large MoE models use hybrid GPU+CPU offload instead of degrading to 2-bit).
-/// 2. Hybrid GPU+CPU auto-fit (`--fit on`) at >= 64K context on `gpu:nvidia`.
-/// 3. Fallback down to `cfg.min_ctx` (32K), full-device first, then hybrid on `gpu:nvidia`.
+/// Tiered selection:
+/// 1. Full native max context (`min(cfg.default_ctx, model_max_ctx)`):
+///    - Full-device fit with >= Q5 (`quant_rank >= 54`) first, then >= IQ4 (`quant_rank >= 40`).
+///    - Hybrid GPU+CPU auto-fit (`--fit on`) on `gpu:nvidia` with >= IQ4 (`quant_rank >= 40`).
+/// 2. >= 128K context (`>= IQ4` full-device, then hybrid on `gpu:nvidia`).
+/// 3. >= 64K context (`>= IQ4` full-device, then hybrid on `gpu:nvidia`).
+/// 4. Fallback down to `cfg.min_ctx` (full-device first, then hybrid on `gpu:nvidia`).
 pub fn select_best_artifact_for_device<'a>(
     artifacts: &'a [ArtifactRecord],
     hw_profile: &ms_core::types::HardwareProfile,
@@ -401,8 +405,8 @@ pub fn select_best_artifact_for_device<'a>(
     cfg: &ms_core::config::MsConfig,
     kv_cache_type: &str,
 ) -> Option<(&'a ArtifactRecord, u32, bool)> {
-    const PREFERRED_MIN_CTX: u32 = 65_536;
-    const MIN_FULL_GPU_QUANT_RANK: u32 = 40; // IQ4_XS / Q4+
+    const MIN_Q5_RANK: u32 = 54;
+    const MIN_Q4_RANK: u32 = 40;
 
     let mut ranked: Vec<&ArtifactRecord> = artifacts.iter().collect();
     ranked.sort_by_key(|a| {
@@ -412,36 +416,45 @@ pub fn select_best_artifact_for_device<'a>(
         )
     });
 
-    // Pass 1: full-device fit at >= 64K context (and >= 4-bit on gpu:nvidia)
-    for art in &ranked {
-        if target == HardwareTarget::GpuNvidia
-            && ms_core::scoring::quant_rank(&art.quantization) < MIN_FULL_GPU_QUANT_RANK
-        {
-            continue;
-        }
-        let min_target_ctx = explicit_ctx
-            .unwrap_or(PREFERRED_MIN_CTX)
-            .min(art.gguf_meta.as_ref().and_then(|m| m.context_length).unwrap_or(PREFERRED_MIN_CTX));
-        if let Feasibility::Feasible { context_size, .. } = evaluate_feasibility(
-            hw_profile,
-            target,
-            art.size_bytes,
-            art.gguf_meta.as_ref(),
-            explicit_ctx,
-            cfg,
-            kv_cache_type,
-        ) && context_size >= min_target_ctx
-        {
-            return Some((art, context_size, false));
-        }
-    }
+    let target_cap_for = |art: &ArtifactRecord| -> u32 {
+        let model_max = art.gguf_meta.as_ref().and_then(|m| m.context_length);
+        let base = explicit_ctx.unwrap_or(cfg.default_ctx);
+        model_max.map_or(base, |m| base.min(m))
+    };
 
-    // Pass 2: hybrid GPU+CPU auto-fit (`--fit on`) at >= 64K context on gpu:nvidia
-    if target == HardwareTarget::GpuNvidia {
+    let try_full = |min_rank: u32, min_ctx_fn: &dyn Fn(&ArtifactRecord) -> u32| -> Option<(&'a ArtifactRecord, u32, bool)> {
         for art in &ranked {
-            let min_target_ctx = explicit_ctx
-                .unwrap_or(PREFERRED_MIN_CTX)
-                .min(art.gguf_meta.as_ref().and_then(|m| m.context_length).unwrap_or(PREFERRED_MIN_CTX));
+            if target == HardwareTarget::GpuNvidia
+                && ms_core::scoring::quant_rank(&art.quantization) < min_rank
+            {
+                continue;
+            }
+            let min_req = min_ctx_fn(art);
+            if let Feasibility::Feasible { context_size, .. } = evaluate_feasibility(
+                hw_profile,
+                target,
+                art.size_bytes,
+                art.gguf_meta.as_ref(),
+                explicit_ctx,
+                cfg,
+                kv_cache_type,
+            ) && context_size >= min_req
+            {
+                return Some((art, context_size, false));
+            }
+        }
+        None
+    };
+
+    let try_hybrid = |min_rank: u32, min_ctx_fn: &dyn Fn(&ArtifactRecord) -> u32| -> Option<(&'a ArtifactRecord, u32, bool)> {
+        if target != HardwareTarget::GpuNvidia {
+            return None;
+        }
+        for art in &ranked {
+            if ms_core::scoring::quant_rank(&art.quantization) < min_rank {
+                continue;
+            }
+            let min_req = min_ctx_fn(art);
             if let Feasibility::Feasible { context_size, .. } = evaluate_hybrid_feasibility(
                 hw_profile,
                 target,
@@ -450,44 +463,46 @@ pub fn select_best_artifact_for_device<'a>(
                 explicit_ctx,
                 cfg,
                 kv_cache_type,
-            ) && context_size >= min_target_ctx
+            ) && context_size >= min_req
             {
                 return Some((art, context_size, true));
             }
         }
+        None
+    };
+
+    // Tier 1: Full native max context (up to cfg.default_ctx = 256K)
+    if let Some(hit) = try_full(MIN_Q5_RANK, &|a| target_cap_for(a)) {
+        return Some(hit);
+    }
+    if let Some(hit) = try_full(MIN_Q4_RANK, &|a| target_cap_for(a)) {
+        return Some(hit);
+    }
+    if let Some(hit) = try_hybrid(MIN_Q4_RANK, &|a| target_cap_for(a)) {
+        return Some(hit);
     }
 
-    // Pass 3: fallback down to cfg.min_ctx (full-device first, then hybrid)
-    for art in &ranked {
-        if let Feasibility::Feasible { context_size, .. } = evaluate_feasibility(
-            hw_profile,
-            target,
-            art.size_bytes,
-            art.gguf_meta.as_ref(),
-            explicit_ctx,
-            cfg,
-            kv_cache_type,
-        ) {
-            return Some((art, context_size, false));
-        }
+    // Tier 2: >= 128K context
+    if let Some(hit) = try_full(MIN_Q4_RANK, &|a| target_cap_for(a).min(131_072)) {
+        return Some(hit);
     }
-    if target == HardwareTarget::GpuNvidia {
-        for art in &ranked {
-            if let Feasibility::Feasible { context_size, .. } = evaluate_hybrid_feasibility(
-                hw_profile,
-                target,
-                art.size_bytes,
-                art.gguf_meta.as_ref(),
-                explicit_ctx,
-                cfg,
-                kv_cache_type,
-            ) {
-                return Some((art, context_size, true));
-            }
-        }
+    if let Some(hit) = try_hybrid(MIN_Q4_RANK, &|a| target_cap_for(a).min(131_072)) {
+        return Some(hit);
     }
 
-    None
+    // Tier 3: >= 64K context
+    if let Some(hit) = try_full(MIN_Q4_RANK, &|a| target_cap_for(a).min(65_536)) {
+        return Some(hit);
+    }
+    if let Some(hit) = try_hybrid(MIN_Q4_RANK, &|a| target_cap_for(a).min(65_536)) {
+        return Some(hit);
+    }
+
+    // Tier 4: Fallback down to cfg.min_ctx (any recognized quant)
+    if let Some(hit) = try_full(0, &|_| cfg.min_ctx) {
+        return Some(hit);
+    }
+    try_hybrid(0, &|_| cfg.min_ctx)
 }
 
 pub async fn patch_model(
