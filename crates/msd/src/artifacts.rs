@@ -409,6 +409,7 @@ fn group_gguf_entries(
     let mut groups: HashMap<String, Vec<HfTreeEntry>> = HashMap::new();
     for e in entries {
         let lower = e.path.to_ascii_lowercase();
+        let fname = lower.rsplit('/').next().unwrap_or(&lower);
         if !lower.ends_with(".gguf")
             || lower.contains("mmproj")
             || lower.contains("imatrix")
@@ -418,6 +419,10 @@ fn group_gguf_entries(
             || lower.contains("medusa")
             || lower.contains("speculat")
             || lower.contains("draft")
+            || fname.starts_with("mtp-")
+            || fname.starts_with("mtp_")
+            || lower.contains("-mtp-")
+            || lower.contains("_mtp_")
         {
             continue;
         }
@@ -1281,6 +1286,11 @@ mod tests {
             HfTreeEntry {
                 path: "dflash-gemma-4-26B-A4B-it-BF16.gguf".into(),
                 size: 800_000_000,
+                lfs: None,
+            },
+            HfTreeEntry {
+                path: "mtp-Qwen3.8-27B-BF16.gguf".into(),
+                size: 5_540_000_000,
                 lfs: None,
             },
             HfTreeEntry {
