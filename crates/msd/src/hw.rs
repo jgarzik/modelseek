@@ -363,18 +363,26 @@ pub fn estimate_memory_bytes(
     kv_cache_type: &str,
 ) -> u64 {
     let mem_weights = (artifact_size_bytes as f64 * 1.05) as u64;
-    let n_layers = gguf_meta.and_then(|m| m.n_layers).unwrap_or(48) as f64;
-    let n_kv_heads = gguf_meta.and_then(|m| m.n_kv_heads).unwrap_or(8) as f64;
-    let head_dim = gguf_meta.and_then(|m| m.head_dim).unwrap_or(128) as f64;
+    let n_layers = gguf_meta
+        .and_then(|m| m.kv_layers.or(m.n_layers))
+        .unwrap_or(48) as f64;
     let bpe = bytes_per_kv_elem(kv_cache_type);
-    let mem_kv = (2.0 * n_layers * n_kv_heads * head_dim * (context_size as f64) * bpe) as u64;
+    let kv_elems_per_tok_per_layer = if let Some(latent) = gguf_meta.and_then(|m| m.kv_latent_dim) {
+        latent as f64
+    } else {
+        let n_kv_heads = gguf_meta.and_then(|m| m.n_kv_heads).unwrap_or(8) as f64;
+        let head_dim = gguf_meta.and_then(|m| m.head_dim).unwrap_or(128) as f64;
+        2.0 * n_kv_heads * head_dim
+    };
+    let mem_kv = (n_layers * kv_elems_per_tok_per_layer * (context_size as f64) * bpe) as u64;
     mem_weights
         .saturating_add(mem_kv)
         .saturating_add(SCRATCH_BYTES)
 }
 
-/// Stage 0 static feasibility check + automatic maximum context-window selection.
-pub fn evaluate_feasibility(
+/// Stage 0 hybrid GPU+CPU auto-fit feasibility (`llama-server --fit on`) for models
+/// whose weights exceed discrete GPU VRAM alone but fit across VRAM + host RAM.
+pub fn evaluate_hybrid_feasibility(
     profile: &HardwareProfile,
     target: HardwareTarget,
     artifact_size_bytes: u64,
@@ -383,6 +391,11 @@ pub fn evaluate_feasibility(
     cfg: &MsConfig,
     kv_cache_type: &str,
 ) -> Feasibility {
+    if target != HardwareTarget::GpuNvidia {
+        return Feasibility::Skipped {
+            reason: "skipped:hybrid_unsupported_target".to_string(),
+        };
+    }
     let Some(dev) = profile.device(target) else {
         return Feasibility::Skipped {
             reason: "skipped:device_not_present".to_string(),
@@ -394,18 +407,28 @@ pub fn evaluate_feasibility(
         };
     }
 
-    let (budget_bytes, oom_reason) = match target {
-        HardwareTarget::GpuNvidia => ((dev.memory_bytes as f64 * 0.92) as u64, "skipped:vram_oom"),
-        HardwareTarget::Cpu | HardwareTarget::GpuIntel => {
-            ((profile.ram_bytes as f64 * 0.80) as u64, "skipped:ram_oom")
-        }
-        HardwareTarget::NpuIntel => {
-            return Feasibility::Skipped {
-                reason: "skipped:unsupported_backend_device".to_string(),
-            };
-        }
-    };
+    // Combined VRAM + host RAM budget leaving OS/sandbox/build headroom.
+    let budget_bytes = ((dev.memory_bytes as f64 * 0.85) + (profile.ram_bytes as f64 * 0.70)) as u64;
+    evaluate_with_budget(
+        budget_bytes,
+        "skipped:hybrid_oom",
+        artifact_size_bytes,
+        gguf_meta,
+        explicit_ctx,
+        cfg,
+        kv_cache_type,
+    )
+}
 
+fn evaluate_with_budget(
+    budget_bytes: u64,
+    oom_reason: &str,
+    artifact_size_bytes: u64,
+    gguf_meta: Option<&GgufMeta>,
+    explicit_ctx: Option<u32>,
+    cfg: &MsConfig,
+    kv_cache_type: &str,
+) -> Feasibility {
     let model_max_ctx = gguf_meta.and_then(|m| m.context_length);
 
     if let Some(fixed_ctx) = explicit_ctx {
@@ -428,8 +451,6 @@ pub fn evaluate_feasibility(
         };
     }
 
-    // Maximize context window: start from target ceiling (clamped by model native max)
-    // and pick the largest candidate >= cfg.min_ctx that fits within memory budget.
     let target_cap = model_max_ctx.map_or(cfg.default_ctx, |m| cfg.default_ctx.min(m));
     let mut candidates: Vec<u32> = Vec::new();
     if cfg.ctx_auto_fit {
@@ -468,6 +489,50 @@ pub fn evaluate_feasibility(
             budget_bytes as f64 / GIB as f64
         ),
     }
+}
+
+/// Stage 0 static feasibility check + automatic maximum context-window selection.
+pub fn evaluate_feasibility(
+    profile: &HardwareProfile,
+    target: HardwareTarget,
+    artifact_size_bytes: u64,
+    gguf_meta: Option<&GgufMeta>,
+    explicit_ctx: Option<u32>,
+    cfg: &MsConfig,
+    kv_cache_type: &str,
+) -> Feasibility {
+    let Some(dev) = profile.device(target) else {
+        return Feasibility::Skipped {
+            reason: "skipped:device_not_present".to_string(),
+        };
+    };
+    if !dev.available || !dev.backends.iter().any(|b| b == "llama.cpp") {
+        return Feasibility::Skipped {
+            reason: "skipped:unsupported_backend_device".to_string(),
+        };
+    }
+
+    let (budget_bytes, oom_reason) = match target {
+        HardwareTarget::GpuNvidia => ((dev.memory_bytes as f64 * 0.92) as u64, "skipped:vram_oom"),
+        HardwareTarget::Cpu | HardwareTarget::GpuIntel => {
+            ((profile.ram_bytes as f64 * 0.80) as u64, "skipped:ram_oom")
+        }
+        HardwareTarget::NpuIntel => {
+            return Feasibility::Skipped {
+                reason: "skipped:unsupported_backend_device".to_string(),
+            };
+        }
+    };
+
+    evaluate_with_budget(
+        budget_bytes,
+        oom_reason,
+        artifact_size_bytes,
+        gguf_meta,
+        explicit_ctx,
+        cfg,
+        kv_cache_type,
+    )
 }
 
 pub fn recommended_cpu_threads(cpu_cores: u32) -> u32 {
@@ -557,8 +622,10 @@ mod tests {
         let meta = GgufMeta {
             architecture: Some("qwen3moe".into()),
             n_layers: Some(48),
+            kv_layers: None,
             n_kv_heads: Some(4),
             head_dim: Some(128),
+            kv_latent_dim: None,
             context_length: Some(262_144),
             chat_template_hash: None,
         };
@@ -613,5 +680,88 @@ mod tests {
             "q8_0",
         );
         assert!(matches!(f_npu, Feasibility::Skipped { ref reason } if reason == "skipped:unsupported_backend_device"));
+    }
+
+    #[test]
+    fn hybrid_attention_mla_and_hybrid_offload_feasibility() {
+        let profile = reference_profile();
+        let cfg = MsConfig::default();
+
+        // Hybrid linear+full attention (40 total layers, 10 full-attention KV layers):
+        // 24.8 GiB weights fit 32 GiB GPU at full 128K context!
+        let hybrid_meta = GgufMeta {
+            architecture: Some("qwen3_5_moe_text".into()),
+            n_layers: Some(40),
+            kv_layers: Some(10),
+            n_kv_heads: Some(2),
+            head_dim: Some(256),
+            kv_latent_dim: None,
+            context_length: Some(262_144),
+            chat_template_hash: None,
+        };
+        let f_hybrid_attn = evaluate_feasibility(
+            &profile,
+            HardwareTarget::GpuNvidia,
+            (24.8 * GIB as f64) as u64,
+            Some(&hybrid_meta),
+            None,
+            &cfg,
+            "q8_0",
+        );
+        assert!(
+            matches!(f_hybrid_attn, Feasibility::Feasible { context_size: 131_072, .. }),
+            "expected 128K full-GPU fit for hybrid-attention model, got {f_hybrid_attn:?}"
+        );
+
+        // MLA model (47 layers, kv_latent_dim=576): 24.4 GiB weights fit 32 GiB GPU at >= 64K
+        let mla_meta = GgufMeta {
+            architecture: Some("glm4_moe_lite".into()),
+            n_layers: Some(47),
+            kv_layers: None,
+            n_kv_heads: Some(20),
+            head_dim: Some(102),
+            kv_latent_dim: Some(576),
+            context_length: Some(202_752),
+            chat_template_hash: None,
+        };
+        let f_mla = evaluate_feasibility(
+            &profile,
+            HardwareTarget::GpuNvidia,
+            (24.4 * GIB as f64) as u64,
+            Some(&mla_meta),
+            None,
+            &cfg,
+            "q8_0",
+        );
+        assert!(
+            matches!(f_mla, Feasibility::Feasible { context_size, .. } if context_size >= 65_536),
+            "expected >=64K full-GPU fit for MLA model, got {f_mla:?}"
+        );
+
+        // Large 57 GiB MoE model fails full VRAM, passes hybrid GPU+CPU offload at 128K
+        let f_full = evaluate_feasibility(
+            &profile,
+            HardwareTarget::GpuNvidia,
+            (57.2 * GIB as f64) as u64,
+            Some(&hybrid_meta),
+            None,
+            &cfg,
+            "q8_0",
+        );
+        assert!(matches!(f_full, Feasibility::Skipped { .. }));
+
+        let f_hyb = evaluate_hybrid_feasibility(
+            &profile,
+            HardwareTarget::GpuNvidia,
+            (57.2 * GIB as f64) as u64,
+            Some(&hybrid_meta),
+            None,
+            &cfg,
+            "q8_0",
+        );
+        assert!(
+            matches!(f_hyb, Feasibility::Feasible { context_size: 131_072, .. }),
+            "expected 128K hybrid offload fit, got {f_hyb:?}"
+        );
     }
 }

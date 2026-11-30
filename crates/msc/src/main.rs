@@ -40,7 +40,7 @@ enum Cmd {
         /// Model specs (HF repo ID, repo:quant, HF URL, or file:///path.gguf)
         #[arg(required = true)]
         specs: Vec<String>,
-        /// Comma-separated quantizations (e.g. Q4_K_M,Q6_K,Q8_0)
+        /// Comma-separated quantizations (e.g. Q4_K_M,Q6_K,Q8_0, or `best` for highest-fit)
         #[arg(long, value_delimiter = ',')]
         quant: Option<Vec<String>>,
         /// Comma-separated hardware targets (gpu:nvidia,gpu:intel,cpu)

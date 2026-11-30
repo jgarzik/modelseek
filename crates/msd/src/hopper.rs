@@ -2,7 +2,9 @@ use crate::artifacts;
 use crate::backend::RunningInference;
 use crate::docker::{DockerCtl, WorkDirGuard};
 use crate::evaluator::run_evaluator;
-use crate::hw::{Feasibility, evaluate_feasibility, recommended_cpu_threads};
+use crate::hw::{
+    Feasibility, evaluate_feasibility, evaluate_hybrid_feasibility, recommended_cpu_threads,
+};
 use crate::logs::{RunLogWriter, compress_run_dir};
 use crate::proxy::{LoopLimits, RunProxyHandle, SamplingOverrides};
 use crate::sandbox::run_sandbox;
@@ -145,13 +147,9 @@ async fn resolve_and_expand_model(
     let mut feasible_count = 0usize;
     let mut skipped_count = 0usize;
     let now = Utc::now().to_rfc3339();
+    let best_mode = quants_req.len() == 1 && quants_req[0].eq_ignore_ascii_case("best");
 
-    for art in artifacts {
-        if let Err(e) = st.db.upsert_artifact(art.clone()).await {
-            error!(artifact_id = %art.id, error = %e, "failed to persist artifact");
-            continue;
-        }
-
+    if best_mode {
         for &target in &targets {
             let image_name = match target {
                 HardwareTarget::Cpu => st.cfg.llama_cpu_image.clone(),
@@ -159,9 +157,6 @@ async fn resolve_and_expand_model(
                 HardwareTarget::GpuIntel => st.cfg.llama_vulkan_image.clone(),
                 HardwareTarget::NpuIntel => "openvino".to_string(),
             };
-
-            // Default Vulkan (gpu:intel) to f16 KV + flash_attn=off to avoid Intel ANV
-            // quantized-KV logit corruption / premature EOS, unless user overrides --kv.
             let kv_cache_type = explicit_kv.clone().unwrap_or_else(|| {
                 if target == HardwareTarget::GpuIntel {
                     "f16".to_string()
@@ -175,82 +170,192 @@ async fn resolve_and_expand_model(
                 st.cfg.default_flash_attn
             };
 
-            let feas = evaluate_feasibility(
+            if let Some((art, context_size, hybrid)) = select_best_artifact_for_device(
+                &artifacts,
                 &hw_profile,
                 target,
-                art.size_bytes,
-                art.gguf_meta.as_ref(),
                 explicit_ctx,
                 &st.cfg,
                 &kv_cache_type,
-            );
-
-            let (context_size, status, reason) = match feas {
-                Feasibility::Feasible { context_size, .. } => {
-                    feasible_count += 1;
-                    let init_status = if no_start {
-                        ConfigStatus::Paused
-                    } else {
-                        ConfigStatus::Queued
-                    };
-                    (context_size, init_status, None)
+            ) {
+                if let Err(e) = st.db.upsert_artifact(art.clone()).await {
+                    error!(artifact_id = %art.id, error = %e, "failed to persist artifact");
+                    continue;
                 }
-                Feasibility::Skipped { reason } => {
-                    skipped_count += 1;
-                    (
-                        explicit_ctx.unwrap_or(st.cfg.default_ctx),
-                        ConfigStatus::Skipped,
-                        Some(reason),
-                    )
-                }
-            };
-
-            let runtime_params = RuntimeParams {
-                kv_cache_type: kv_cache_type.clone(),
-                flash_attn,
-                threads: if target == HardwareTarget::Cpu {
-                    Some(recommended_cpu_threads(hw_profile.cpu_cores))
+                feasible_count += 1;
+                let init_status = if no_start {
+                    ConfigStatus::Paused
                 } else {
-                    None
-                },
-                ngl: if target == HardwareTarget::Cpu { 0 } else { 999 },
-                temperature: st.cfg.default_temperature,
-                top_p: st.cfg.default_top_p,
-                seed: st.cfg.default_seed,
-            };
+                    ConfigStatus::Queued
+                };
+                let (ngl, threads) = if target == HardwareTarget::Cpu || hybrid {
+                    (0, Some(recommended_cpu_threads(hw_profile.cpu_cores)))
+                } else {
+                    (999, None)
+                };
+                let runtime_params = RuntimeParams {
+                    kv_cache_type: kv_cache_type.clone(),
+                    flash_attn,
+                    threads,
+                    ngl,
+                    hybrid_offload: hybrid,
+                    temperature: st.cfg.default_temperature,
+                    top_p: st.cfg.default_top_p,
+                    seed: st.cfg.default_seed,
+                };
+                let cfg_id = compute_config_id(
+                    &hw_profile.id,
+                    &art.id,
+                    target,
+                    "llama.cpp",
+                    &image_name,
+                    context_size,
+                    &runtime_params,
+                );
+                info!(
+                    model_id = %model_id,
+                    target = %target,
+                    quant = %art.quantization,
+                    size_gib = format!("{:.1}", art.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+                    ctx = context_size,
+                    hybrid,
+                    "selected highest-resolution fitting artifact"
+                );
+                let cfg_rec = ConfigRecord {
+                    id: cfg_id,
+                    hardware_profile_id: hw_profile.id.clone(),
+                    model_id: model_id.clone(),
+                    artifact_id: art.id.clone(),
+                    device: target,
+                    backend: "llama.cpp".to_string(),
+                    backend_image_digest: image_name,
+                    context_size,
+                    runtime_params,
+                    chat_template_hash: art.gguf_meta.as_ref().and_then(|m| m.chat_template_hash.clone()),
+                    exec_mode,
+                    stage: 1,
+                    status: init_status,
+                    skip_or_fail_reason: None,
+                    priority,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    model_display_name: None,
+                    quantization: Some(art.quantization.clone()),
+                };
+                let _ = st.db.upsert_config(cfg_rec).await;
+            } else {
+                skipped_count += 1;
+                warn!(model_id = %model_id, target = %target, "no GGUF quantization fits target hardware");
+            }
+        }
+    } else {
+        for art in artifacts {
+            if let Err(e) = st.db.upsert_artifact(art.clone()).await {
+                error!(artifact_id = %art.id, error = %e, "failed to persist artifact");
+                continue;
+            }
 
-            let cfg_id = compute_config_id(
-                &hw_profile.id,
-                &art.id,
-                target,
-                "llama.cpp",
-                &image_name,
-                context_size,
-                &runtime_params,
-            );
+            for &target in &targets {
+                let image_name = match target {
+                    HardwareTarget::Cpu => st.cfg.llama_cpu_image.clone(),
+                    HardwareTarget::GpuNvidia => st.cfg.llama_cuda_image.clone(),
+                    HardwareTarget::GpuIntel => st.cfg.llama_vulkan_image.clone(),
+                    HardwareTarget::NpuIntel => "openvino".to_string(),
+                };
 
-            let cfg_rec = ConfigRecord {
-                id: cfg_id,
-                hardware_profile_id: hw_profile.id.clone(),
-                model_id: model_id.clone(),
-                artifact_id: art.id.clone(),
-                device: target,
-                backend: "llama.cpp".to_string(),
-                backend_image_digest: image_name,
-                context_size,
-                runtime_params,
-                chat_template_hash: art.gguf_meta.as_ref().and_then(|m| m.chat_template_hash.clone()),
-                exec_mode,
-                stage: 1,
-                status,
-                skip_or_fail_reason: reason,
-                priority,
-                created_at: now.clone(),
-                updated_at: now.clone(),
-                model_display_name: None,
-                quantization: Some(art.quantization.clone()),
-            };
-            let _ = st.db.upsert_config(cfg_rec).await;
+                // Default Vulkan (gpu:intel) to f16 KV + flash_attn=off to avoid Intel ANV
+                // quantized-KV logit corruption / premature EOS, unless user overrides --kv.
+                let kv_cache_type = explicit_kv.clone().unwrap_or_else(|| {
+                    if target == HardwareTarget::GpuIntel {
+                        "f16".to_string()
+                    } else {
+                        st.cfg.default_kv_cache_type.clone()
+                    }
+                });
+                let flash_attn = if target == HardwareTarget::GpuIntel {
+                    false
+                } else {
+                    st.cfg.default_flash_attn
+                };
+
+                let feas = evaluate_feasibility(
+                    &hw_profile,
+                    target,
+                    art.size_bytes,
+                    art.gguf_meta.as_ref(),
+                    explicit_ctx,
+                    &st.cfg,
+                    &kv_cache_type,
+                );
+
+                let (context_size, status, reason) = match feas {
+                    Feasibility::Feasible { context_size, .. } => {
+                        feasible_count += 1;
+                        let init_status = if no_start {
+                            ConfigStatus::Paused
+                        } else {
+                            ConfigStatus::Queued
+                        };
+                        (context_size, init_status, None)
+                    }
+                    Feasibility::Skipped { reason } => {
+                        skipped_count += 1;
+                        (
+                            explicit_ctx.unwrap_or(st.cfg.default_ctx),
+                            ConfigStatus::Skipped,
+                            Some(reason),
+                        )
+                    }
+                };
+
+                let runtime_params = RuntimeParams {
+                    kv_cache_type: kv_cache_type.clone(),
+                    flash_attn,
+                    threads: if target == HardwareTarget::Cpu {
+                        Some(recommended_cpu_threads(hw_profile.cpu_cores))
+                    } else {
+                        None
+                    },
+                    ngl: if target == HardwareTarget::Cpu { 0 } else { 999 },
+                    hybrid_offload: false,
+                    temperature: st.cfg.default_temperature,
+                    top_p: st.cfg.default_top_p,
+                    seed: st.cfg.default_seed,
+                };
+
+                let cfg_id = compute_config_id(
+                    &hw_profile.id,
+                    &art.id,
+                    target,
+                    "llama.cpp",
+                    &image_name,
+                    context_size,
+                    &runtime_params,
+                );
+
+                let cfg_rec = ConfigRecord {
+                    id: cfg_id,
+                    hardware_profile_id: hw_profile.id.clone(),
+                    model_id: model_id.clone(),
+                    artifact_id: art.id.clone(),
+                    device: target,
+                    backend: "llama.cpp".to_string(),
+                    backend_image_digest: image_name,
+                    context_size,
+                    runtime_params,
+                    chat_template_hash: art.gguf_meta.as_ref().and_then(|m| m.chat_template_hash.clone()),
+                    exec_mode,
+                    stage: 1,
+                    status,
+                    skip_or_fail_reason: reason,
+                    priority,
+                    created_at: now.clone(),
+                    updated_at: now.clone(),
+                    model_display_name: None,
+                    quantization: Some(art.quantization.clone()),
+                };
+                let _ = st.db.upsert_config(cfg_rec).await;
+            }
         }
     }
 
@@ -279,6 +384,110 @@ async fn resolve_and_expand_model(
         skipped_configs: skipped_count,
     });
     st.schedule_notify.notify_waiters();
+}
+
+/// Select the single highest-resolution artifact that fits `target` (for `--quant best`).
+///
+/// Strategy (preferring >= 64K context over squeezing a higher quant down to 32K):
+/// 1. Full-device fit at >= 64K context (requiring >= 4-bit `quant_rank >= 40` on `gpu:nvidia`
+///    so large MoE models use hybrid GPU+CPU offload instead of degrading to 2-bit).
+/// 2. Hybrid GPU+CPU auto-fit (`--fit on`) at >= 64K context on `gpu:nvidia`.
+/// 3. Fallback down to `cfg.min_ctx` (32K), full-device first, then hybrid on `gpu:nvidia`.
+pub fn select_best_artifact_for_device<'a>(
+    artifacts: &'a [ArtifactRecord],
+    hw_profile: &ms_core::types::HardwareProfile,
+    target: HardwareTarget,
+    explicit_ctx: Option<u32>,
+    cfg: &ms_core::config::MsConfig,
+    kv_cache_type: &str,
+) -> Option<(&'a ArtifactRecord, u32, bool)> {
+    const PREFERRED_MIN_CTX: u32 = 65_536;
+    const MIN_FULL_GPU_QUANT_RANK: u32 = 40; // IQ4_XS / Q4+
+
+    let mut ranked: Vec<&ArtifactRecord> = artifacts.iter().collect();
+    ranked.sort_by_key(|a| {
+        (
+            std::cmp::Reverse(ms_core::scoring::quant_rank(&a.quantization)),
+            std::cmp::Reverse(a.size_bytes),
+        )
+    });
+
+    // Pass 1: full-device fit at >= 64K context (and >= 4-bit on gpu:nvidia)
+    for art in &ranked {
+        if target == HardwareTarget::GpuNvidia
+            && ms_core::scoring::quant_rank(&art.quantization) < MIN_FULL_GPU_QUANT_RANK
+        {
+            continue;
+        }
+        let min_target_ctx = explicit_ctx
+            .unwrap_or(PREFERRED_MIN_CTX)
+            .min(art.gguf_meta.as_ref().and_then(|m| m.context_length).unwrap_or(PREFERRED_MIN_CTX));
+        if let Feasibility::Feasible { context_size, .. } = evaluate_feasibility(
+            hw_profile,
+            target,
+            art.size_bytes,
+            art.gguf_meta.as_ref(),
+            explicit_ctx,
+            cfg,
+            kv_cache_type,
+        ) && context_size >= min_target_ctx
+        {
+            return Some((art, context_size, false));
+        }
+    }
+
+    // Pass 2: hybrid GPU+CPU auto-fit (`--fit on`) at >= 64K context on gpu:nvidia
+    if target == HardwareTarget::GpuNvidia {
+        for art in &ranked {
+            let min_target_ctx = explicit_ctx
+                .unwrap_or(PREFERRED_MIN_CTX)
+                .min(art.gguf_meta.as_ref().and_then(|m| m.context_length).unwrap_or(PREFERRED_MIN_CTX));
+            if let Feasibility::Feasible { context_size, .. } = evaluate_hybrid_feasibility(
+                hw_profile,
+                target,
+                art.size_bytes,
+                art.gguf_meta.as_ref(),
+                explicit_ctx,
+                cfg,
+                kv_cache_type,
+            ) && context_size >= min_target_ctx
+            {
+                return Some((art, context_size, true));
+            }
+        }
+    }
+
+    // Pass 3: fallback down to cfg.min_ctx (full-device first, then hybrid)
+    for art in &ranked {
+        if let Feasibility::Feasible { context_size, .. } = evaluate_feasibility(
+            hw_profile,
+            target,
+            art.size_bytes,
+            art.gguf_meta.as_ref(),
+            explicit_ctx,
+            cfg,
+            kv_cache_type,
+        ) {
+            return Some((art, context_size, false));
+        }
+    }
+    if target == HardwareTarget::GpuNvidia {
+        for art in &ranked {
+            if let Feasibility::Feasible { context_size, .. } = evaluate_hybrid_feasibility(
+                hw_profile,
+                target,
+                art.size_bytes,
+                art.gguf_meta.as_ref(),
+                explicit_ctx,
+                cfg,
+                kv_cache_type,
+            ) {
+                return Some((art, context_size, true));
+            }
+        }
+    }
+
+    None
 }
 
 pub async fn patch_model(
@@ -1442,6 +1651,7 @@ mod tests {
                 flash_attn: true,
                 threads: None,
                 ngl: 999,
+                hybrid_offload: false,
                 temperature: 0.2,
                 top_p: 0.95,
                 seed: 42,

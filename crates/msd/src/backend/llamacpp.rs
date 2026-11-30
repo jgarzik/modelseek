@@ -101,8 +101,26 @@ impl BackendAdapter for LlamaCppAdapter {
                 args.push(threads.to_string());
             }
             HardwareTarget::GpuNvidia => {
-                args.push("--n-gpu-layers".to_string());
-                args.push(spec.runtime_params.ngl.to_string());
+                if spec.runtime_params.hybrid_offload {
+                    // Hybrid GPU+CPU auto-fit: omit --n-gpu-layers so llama-server's
+                    // --fit places attention, KV cache, and as many MoE layers as fit
+                    // into VRAM, spilling remaining layers to host CPU threads.
+                    let threads = spec
+                        .runtime_params
+                        .threads
+                        .unwrap_or_else(|| recommended_cpu_threads(ctx.hw_profile.cpu_cores));
+                    args.push("--fit".to_string());
+                    args.push("on".to_string());
+                    args.push("--fit-ctx".to_string());
+                    args.push(spec.context_size.to_string());
+                    args.push("--fit-target".to_string());
+                    args.push("1024".to_string());
+                    args.push("--threads".to_string());
+                    args.push(threads.to_string());
+                } else {
+                    args.push("--n-gpu-layers".to_string());
+                    args.push(spec.runtime_params.ngl.to_string());
+                }
                 use_nvidia_gpu = true;
             }
             HardwareTarget::GpuIntel => {

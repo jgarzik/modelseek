@@ -202,21 +202,31 @@ pub async fn resolve_model_artifacts(
                 }
 
             // 2. If base repo has no GGUFs, fetch base config.json for fallback arch metadata
-            //    and search trusted quantizers for `<quantizer>/<model_name>-GGUF`.
+            //    and search official author + trusted quantizers for `<author>/<model_name>-GGUF`.
+            let best_mode = quants.len() == 1 && quants[0].eq_ignore_ascii_case("best");
             if found_candidates.is_empty() {
                 base_config_meta = fetch_hf_config_json_meta(&client, &token, &repo).await.ok().flatten();
-                let short_name = repo.split('/').nth(1).unwrap_or(&repo);
+                let mut repo_parts = repo.split('/');
+                let base_org = repo_parts.next().unwrap_or("");
+                let short_name = repo_parts.next().unwrap_or(&repo);
                 target_repos.clear();
+                if !base_org.is_empty() {
+                    target_repos.push(format!("{base_org}/{short_name}-GGUF"));
+                }
                 for author in &cfg.trusted_quantizers {
-                    target_repos.push(format!("{author}/{short_name}-GGUF"));
+                    let cand = format!("{author}/{short_name}-GGUF");
+                    if !target_repos.iter().any(|r| r.eq_ignore_ascii_case(&cand)) {
+                        target_repos.push(cand);
+                    }
                 }
                 for cand_repo in &target_repos {
                     if let Ok(cands) = fetch_repo_gguf_candidates(&client, &token, cand_repo).await
                         && !cands.is_empty() {
-                            // Check if this repo covers at least one requested quant
-                            let has_match = quants
-                                .iter()
-                                .any(|q| select_candidate_for_quant(&cands, q).is_some());
+                            // Check if this repo covers at least one requested quant (or any quant in best mode)
+                            let has_match = best_mode
+                                || quants
+                                    .iter()
+                                    .any(|q| select_candidate_for_quant(&cands, q).is_some());
                             if has_match {
                                 info!(base = %repo, gguf_repo = %cand_repo, count = cands.len(), "resolved trusted GGUF repo");
                                 found_candidates = cands;
@@ -245,43 +255,103 @@ pub async fn resolve_model_artifacts(
 
             let mut artifacts = Vec::new();
             let mut seen_ids = HashSet::new();
-            for q in &quants {
-                let Some(cand) = select_candidate_for_quant(&found_candidates, q) else {
-                    warn!(repo = %repo, quant = %q, "requested quantization not found in resolved GGUF repo");
-                    continue;
-                };
-                let id = compute_artifact_id(&cand.hf_repo, &cand.commit_sha, &cand.primary_filename);
-                if !seen_ids.insert(id.clone()) {
-                    continue;
-                }
-
-                // Read GGUF header via HTTP Range request (first 256 KiB) for exact KV cache & template hash
-                let mut gmeta = fetch_remote_gguf_header(&client, &token, &cand.hf_repo, &cand.commit_sha, &cand.primary_filename)
+            if best_mode {
+                // Return all recognized GGUF quant candidates sorted highest-precision first,
+                // reusing one remote GGUF header probe for shared architecture metadata.
+                let mut ranked_cands: Vec<&CandidateGguf> = found_candidates
+                    .iter()
+                    .filter(|c| ms_core::scoring::quant_rank(&c.quantization) > 0)
+                    .collect();
+                ranked_cands.sort_by_key(|c| {
+                    (
+                        std::cmp::Reverse(ms_core::scoring::quant_rank(&c.quantization)),
+                        std::cmp::Reverse(c.total_size_bytes),
+                    )
+                });
+                let mut shared_gmeta = if let Some(first) = ranked_cands.first() {
+                    fetch_remote_gguf_header(
+                        &client,
+                        &token,
+                        &first.hf_repo,
+                        &first.commit_sha,
+                        &first.primary_filename,
+                    )
                     .await
-                    .ok();
+                    .ok()
+                } else {
+                    None
+                };
                 if let Some(ref base_m) = base_config_meta {
-                    let m = gmeta.get_or_insert_with(GgufMeta::default);
+                    let m = shared_gmeta.get_or_insert_with(GgufMeta::default);
                     if m.n_layers.is_none() { m.n_layers = base_m.n_layers; }
+                    if m.kv_layers.is_none() { m.kv_layers = base_m.kv_layers; }
                     if m.n_kv_heads.is_none() { m.n_kv_heads = base_m.n_kv_heads; }
                     if m.head_dim.is_none() { m.head_dim = base_m.head_dim; }
+                    if m.kv_latent_dim.is_none() { m.kv_latent_dim = base_m.kv_latent_dim; }
                     if m.context_length.is_none() { m.context_length = base_m.context_length; }
                 }
+                for cand in ranked_cands {
+                    let id = compute_artifact_id(&cand.hf_repo, &cand.commit_sha, &cand.primary_filename);
+                    if !seen_ids.insert(id.clone()) {
+                        continue;
+                    }
+                    artifacts.push(ArtifactRecord {
+                        id,
+                        model_id: model_id.to_string(),
+                        hf_repo: cand.hf_repo.clone(),
+                        hf_commit_sha: cand.commit_sha.clone(),
+                        filename: cand.primary_filename.clone(),
+                        shard_files: cand.shard_files.clone(),
+                        format: ArtifactFormat::Gguf,
+                        quantization: cand.quantization.clone(),
+                        size_bytes: cand.total_size_bytes,
+                        gguf_meta: shared_gmeta.clone(),
+                        local_path: None,
+                        sha256: cand.primary_oid.clone(),
+                        fetched_at: None,
+                    });
+                }
+            } else {
+                for q in &quants {
+                    let Some(cand) = select_candidate_for_quant(&found_candidates, q) else {
+                        warn!(repo = %repo, quant = %q, "requested quantization not found in resolved GGUF repo");
+                        continue;
+                    };
+                    let id = compute_artifact_id(&cand.hf_repo, &cand.commit_sha, &cand.primary_filename);
+                    if !seen_ids.insert(id.clone()) {
+                        continue;
+                    }
 
-                artifacts.push(ArtifactRecord {
-                    id,
-                    model_id: model_id.to_string(),
-                    hf_repo: cand.hf_repo.clone(),
-                    hf_commit_sha: cand.commit_sha.clone(),
-                    filename: cand.primary_filename.clone(),
-                    shard_files: cand.shard_files.clone(),
-                    format: ArtifactFormat::Gguf,
-                    quantization: cand.quantization.clone(),
-                    size_bytes: cand.total_size_bytes,
-                    gguf_meta: gmeta,
-                    local_path: None,
-                    sha256: cand.primary_oid.clone(),
-                    fetched_at: None,
-                });
+                    // Read GGUF header via HTTP Range request (first 256 KiB) for exact KV cache & template hash
+                    let mut gmeta = fetch_remote_gguf_header(&client, &token, &cand.hf_repo, &cand.commit_sha, &cand.primary_filename)
+                        .await
+                        .ok();
+                    if let Some(ref base_m) = base_config_meta {
+                        let m = gmeta.get_or_insert_with(GgufMeta::default);
+                        if m.n_layers.is_none() { m.n_layers = base_m.n_layers; }
+                        if m.kv_layers.is_none() { m.kv_layers = base_m.kv_layers; }
+                        if m.n_kv_heads.is_none() { m.n_kv_heads = base_m.n_kv_heads; }
+                        if m.head_dim.is_none() { m.head_dim = base_m.head_dim; }
+                        if m.kv_latent_dim.is_none() { m.kv_latent_dim = base_m.kv_latent_dim; }
+                        if m.context_length.is_none() { m.context_length = base_m.context_length; }
+                    }
+
+                    artifacts.push(ArtifactRecord {
+                        id,
+                        model_id: model_id.to_string(),
+                        hf_repo: cand.hf_repo.clone(),
+                        hf_commit_sha: cand.commit_sha.clone(),
+                        filename: cand.primary_filename.clone(),
+                        shard_files: cand.shard_files.clone(),
+                        format: ArtifactFormat::Gguf,
+                        quantization: cand.quantization.clone(),
+                        size_bytes: cand.total_size_bytes,
+                        gguf_meta: gmeta,
+                        local_path: None,
+                        sha256: cand.primary_oid.clone(),
+                        fetched_at: None,
+                    });
+                }
             }
 
             if artifacts.is_empty() {
@@ -328,7 +398,7 @@ fn group_gguf_entries(
     let mut groups: HashMap<String, Vec<HfTreeEntry>> = HashMap::new();
     for e in entries {
         let lower = e.path.to_ascii_lowercase();
-        if !lower.ends_with(".gguf") || lower.contains("mmproj") {
+        if !lower.ends_with(".gguf") || lower.contains("mmproj") || lower.contains("imatrix") {
             continue;
         }
         let stem = strip_shard_suffix(&e.path);
@@ -417,12 +487,22 @@ pub fn detect_quant_from_filename(filename: &str) -> Option<String> {
     let upper = filename.to_ascii_uppercase();
     // Order longest/most-specific patterns first
     const KNOWN: &[&str] = &[
-        "UD-Q8_K_XL", "UD-Q6_K_XL", "UD-Q5_K_XL", "UD-Q4_K_XL", "UD-Q3_K_XL", "UD-Q2_K_XL",
-        "IQ4_NL", "IQ4_XS", "IQ3_XXS", "IQ3_XS", "IQ3_M", "IQ2_XXS", "IQ2_XS", "IQ2_M",
+        "UD-Q8_K_XL", "UD-Q8_K_L",
+        "UD-Q6_K_XL", "UD-Q6_K_L", "UD-Q6_K_M", "UD-Q6_K",
+        "UD-Q5_K_XL", "UD-Q5_K_M", "UD-Q5_K_S",
+        "UD-Q4_K_XL", "UD-Q4_K_M", "UD-Q4_K_S",
+        "UD-IQ4_NL", "UD-IQ4_XS",
+        "UD-Q3_K_XL", "UD-Q3_K_M", "UD-Q3_K_S",
+        "UD-IQ3_XXS", "UD-IQ3_XS", "UD-IQ3_M", "UD-IQ3_S",
+        "UD-Q2_K_XL", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_M",
+        "UD-IQ1_M", "UD-IQ1_S",
+        "MXFP4_MOE",
+        "IQ4_NL", "IQ4_XS", "IQ3_XXS", "IQ3_XS", "IQ3_M", "IQ3_S",
+        "IQ2_XXS", "IQ2_XS", "IQ2_M", "IQ1_M", "IQ1_S",
         "Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q5_K_L", "Q5_0", "Q5_1",
         "Q4_K_M", "Q4_K_S", "Q4_K_L", "Q4_0", "Q4_1",
         "Q3_K_XL", "Q3_K_L", "Q3_K_M", "Q3_K_S",
-        "Q2_K_L", "Q2_K", "BF16", "F16", "F32",
+        "Q2_K_L", "Q2_K", "Q1_0", "FP8", "BF16", "F16", "F32",
     ];
     for &pat in KNOWN {
         if upper.contains(pat) {
@@ -447,16 +527,21 @@ async fn search_hf_gguf_repos(
         return Ok(vec![]);
     }
     let items: Vec<HfModelInfo> = resp.json().await?;
-    let mut ranked: Vec<(bool, String)> = items
+    let q_low = query.to_ascii_lowercase();
+    let mut ranked: Vec<(bool, bool, String)> = items
         .into_iter()
         .map(|m| {
             let author = m.id.split('/').next().unwrap_or("");
             let is_trusted = trusted.iter().any(|t| t.eq_ignore_ascii_case(author));
-            (is_trusted, m.id)
+            let id_low = m.id.to_ascii_lowercase();
+            let is_remix = ["abliterated", "uncensored", "heretic", "-mtp-", "-apex-"]
+                .iter()
+                .any(|kw| id_low.contains(kw) && !q_low.contains(kw));
+            (!is_remix, is_trusted, m.id)
         })
         .collect();
-    ranked.sort_by_key(|a| std::cmp::Reverse(a.0));
-    Ok(ranked.into_iter().map(|(_, id)| id).collect())
+    ranked.sort_by_key(|a| (std::cmp::Reverse(a.0), std::cmp::Reverse(a.1)));
+    Ok(ranked.into_iter().map(|(_, _, id)| id).collect())
 }
 
 async fn fetch_hf_config_json_meta(
@@ -469,8 +554,30 @@ async fn fetch_hf_config_json_meta(
     if !resp.status().is_success() {
         return Ok(None);
     }
-    let v: serde_json::Value = resp.json().await?;
+    let root: serde_json::Value = resp.json().await?;
+    Ok(Some(parse_hf_config_json(&root)))
+}
+
+pub fn parse_hf_config_json(root: &serde_json::Value) -> GgufMeta {
+    // Multimodal checkpoints (Qwen3.5/3.6/3.8, Gemma-4, Devstral-2, Inkling-2) nest LLM
+    // geometry under `text_config`.
+    let v = root.get("text_config").filter(|x| x.is_object()).unwrap_or(root);
     let n_layers = v.get("num_hidden_layers").and_then(|x| x.as_u64()).map(|x| x as u32);
+    // Hybrid linear/sliding-window models list per-layer types; only `full_attention`
+    // layers maintain an O(ctx) KV cache.
+    let kv_layers = v
+        .get("layer_types")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter(|item| {
+                    item.as_str()
+                        .map(|s| s.to_ascii_lowercase().contains("full"))
+                        .unwrap_or(false)
+                })
+                .count() as u32
+        })
+        .filter(|&c| c > 0);
     let n_kv_heads = v
         .get("num_key_value_heads")
         .or_else(|| v.get("num_attention_heads"))
@@ -485,22 +592,34 @@ async fn fetch_hf_config_json_meta(
             let heads = v.get("num_attention_heads")?.as_u64()?;
             hidden.checked_div(heads).map(|v| v as u32)
         });
+    // MLA (DeepSeek / GLM-4.7-Flash) stores compressed latent KV + RoPE key per token per layer.
+    let kv_latent_dim = v.get("kv_lora_rank").and_then(|x| x.as_u64()).map(|lora| {
+        let rope = v
+            .get("qk_rope_head_dim")
+            .and_then(|x| x.as_u64())
+            .unwrap_or(64);
+        (lora + rope) as u32
+    });
     let context_length = v
         .get("max_position_embeddings")
+        .or_else(|| root.get("max_position_embeddings"))
         .and_then(|x| x.as_u64())
         .map(|x| x as u32);
     let architecture = v
         .get("model_type")
+        .or_else(|| root.get("model_type"))
         .and_then(|x| x.as_str())
         .map(str::to_string);
-    Ok(Some(GgufMeta {
+    GgufMeta {
         architecture,
         n_layers,
+        kv_layers,
         n_kv_heads,
         head_dim,
+        kv_latent_dim,
         context_length,
         chat_template_hash: None,
-    }))
+    }
 }
 
 async fn fetch_remote_gguf_header(
@@ -1148,5 +1267,40 @@ mod tests {
         assert_eq!(meta.n_kv_heads, Some(4));
         assert_eq!(meta.context_length, Some(262144));
         assert!(meta.chat_template_hash.is_some());
+    }
+
+    #[test]
+    fn parses_nested_text_config_hybrid_layers_and_mla() {
+        let hybrid_cfg = serde_json::json!({
+            "model_type": "qwen3_5_moe",
+            "text_config": {
+                "model_type": "qwen3_5_moe_text",
+                "num_hidden_layers": 4,
+                "num_key_value_heads": 2,
+                "head_dim": 256,
+                "max_position_embeddings": 262144,
+                "layer_types": ["linear_attention", "linear_attention", "linear_attention", "full_attention"]
+            }
+        });
+        let m = parse_hf_config_json(&hybrid_cfg);
+        assert_eq!(m.n_layers, Some(4));
+        assert_eq!(m.kv_layers, Some(1));
+        assert_eq!(m.n_kv_heads, Some(2));
+        assert_eq!(m.head_dim, Some(256));
+        assert_eq!(m.kv_latent_dim, None);
+        assert_eq!(m.context_length, Some(262_144));
+
+        let mla_cfg = serde_json::json!({
+            "model_type": "glm4_moe_lite",
+            "num_hidden_layers": 47,
+            "num_key_value_heads": 20,
+            "kv_lora_rank": 512,
+            "qk_rope_head_dim": 64,
+            "max_position_embeddings": 202752
+        });
+        let m2 = parse_hf_config_json(&mla_cfg);
+        assert_eq!(m2.n_layers, Some(47));
+        assert_eq!(m2.kv_latent_dim, Some(576));
+        assert_eq!(m2.context_length, Some(202_752));
     }
 }

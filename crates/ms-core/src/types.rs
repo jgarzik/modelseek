@@ -122,8 +122,17 @@ impl FromStr for ArtifactFormat {
 pub struct GgufMeta {
     pub architecture: Option<String>,
     pub n_layers: Option<u32>,
+    /// Number of full-attention layers that maintain an O(ctx) KV cache (for hybrid
+    /// linear/sliding-window architectures). Defaults to `n_layers` when None.
+    #[serde(default)]
+    pub kv_layers: Option<u32>,
     pub n_kv_heads: Option<u32>,
     pub head_dim: Option<u32>,
+    /// Combined latent KV dimension per layer for MLA architectures
+    /// (e.g. `kv_lora_rank + qk_rope_head_dim`). When set, KV bytes per token per layer
+    /// is `kv_latent_dim * bytes_per_elem` instead of `2 * n_kv_heads * head_dim * bytes_per_elem`.
+    #[serde(default)]
+    pub kv_latent_dim: Option<u32>,
     pub context_length: Option<u32>,
     pub chat_template_hash: Option<String>,
 }
@@ -301,6 +310,8 @@ pub struct RuntimeParams {
     pub flash_attn: bool,
     pub threads: Option<u32>,
     pub ngl: u32,
+    #[serde(default)]
+    pub hybrid_offload: bool,
     pub temperature: f32,
     pub top_p: f32,
     pub seed: i64,
@@ -339,7 +350,7 @@ pub fn compute_config_id(
     context_size: u32,
     params: &RuntimeParams,
 ) -> String {
-    let canonical = serde_json::json!({
+    let mut canonical = serde_json::json!({
         "hw": hw_id,
         "artifact": artifact_id,
         "device": device.as_str(),
@@ -354,6 +365,11 @@ pub fn compute_config_id(
         "top_p": format!("{:.4}", params.top_p),
         "seed": params.seed,
     });
+    if params.hybrid_offload
+        && let Some(obj) = canonical.as_object_mut()
+    {
+        obj.insert("hybrid".to_string(), serde_json::Value::Bool(true));
+    }
     let mut h = Sha256::new();
     h.update(canonical.to_string().as_bytes());
     hex::encode(h.finalize())[..16].to_string()

@@ -631,6 +631,7 @@ mod tests {
                 flash_attn: true,
                 threads: None,
                 ngl: 999,
+                hybrid_offload: false,
                 temperature: 0.2,
                 top_p: 0.95,
                 seed: 42,

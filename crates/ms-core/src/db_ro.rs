@@ -316,6 +316,7 @@ fn map_config_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ConfigRecord> {
         flash_attn: true,
         threads: None,
         ngl: 0,
+        hybrid_offload: false,
         temperature: 0.2,
         top_p: 0.95,
         seed: 42,

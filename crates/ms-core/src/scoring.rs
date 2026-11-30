@@ -375,26 +375,73 @@ pub fn score_configs(
 
 pub fn quant_rank(q: &str) -> u32 {
     let u = q.to_ascii_uppercase();
-    if u.starts_with("Q2") || u.starts_with("IQ2") {
-        20
-    } else if u.starts_with("Q3") || u.starts_with("IQ3") {
-        30
-    } else if u.starts_with("IQ4") {
-        40
-    } else if u.starts_with("Q4") {
-        45
-    } else if u.starts_with("Q5") {
-        55
-    } else if u.starts_with("Q6") {
-        65
-    } else if u.starts_with("Q8") {
-        80
-    } else if u.starts_with("FP8") {
-        85
-    } else if u.starts_with("F16") || u.starts_with("BF16") {
-        160
-    } else {
-        100
+    match u.as_str() {
+        "F32" => 320,
+        "BF16" | "F16" => 160,
+        "FP8" => 88,
+        "UD-Q8_K_XL" => 84,
+        "Q8_0" => 82,
+        "UD-Q8_K_L" => 80,
+        "UD-Q6_K_XL" => 68,
+        "Q6_K" | "UD-Q6_K" => 66,
+        "UD-Q6_K_L" => 65,
+        "UD-Q6_K_M" => 64,
+        "UD-Q5_K_XL" => 58,
+        "Q5_K_L" => 57,
+        "Q5_K_M" | "UD-Q5_K_M" => 56,
+        "Q5_K_S" | "UD-Q5_K_S" => 54,
+        "Q5_1" | "Q5_0" => 52,
+        "UD-Q4_K_XL" => 48,
+        "Q4_K_L" => 47,
+        "Q4_K_M" | "UD-Q4_K_M" => 46,
+        "Q4_1" => 45,
+        "Q4_K_S" | "UD-Q4_K_S" => 44,
+        "Q4_0" => 43,
+        "MXFP4_MOE" => 42,
+        "UD-IQ4_NL" | "IQ4_NL" => 41,
+        "UD-IQ4_XS" | "IQ4_XS" => 40,
+        "UD-Q3_K_XL" | "Q3_K_XL" => 36,
+        "Q3_K_L" => 35,
+        "Q3_K_M" | "UD-Q3_K_M" => 34,
+        "Q3_K_S" | "UD-Q3_K_S" => 32,
+        "UD-IQ3_S" | "IQ3_S" => 31,
+        "UD-IQ3_M" | "IQ3_M" => 30,
+        "UD-IQ3_XS" | "IQ3_XS" => 29,
+        "UD-IQ3_XXS" | "IQ3_XXS" => 28,
+        "UD-Q2_K_XL" => 24,
+        "Q2_K_L" => 23,
+        "Q2_K" => 22,
+        "UD-IQ2_M" | "IQ2_M" => 20,
+        "UD-IQ2_XS" | "IQ2_XS" => 19,
+        "UD-IQ2_XXS" | "IQ2_XXS" => 18,
+        "UD-IQ1_M" | "IQ1_M" => 14,
+        "UD-IQ1_S" | "IQ1_S" => 12,
+        "Q1_0" => 10,
+        _ => {
+            if u.contains("F16") || u.contains("BF16") {
+                160
+            } else if u.contains("FP8") {
+                88
+            } else if u.contains("Q8") {
+                80
+            } else if u.contains("Q6") {
+                64
+            } else if u.contains("Q5") {
+                54
+            } else if u.contains("Q4") {
+                44
+            } else if u.contains("IQ4") {
+                40
+            } else if u.contains("Q3") || u.contains("IQ3") {
+                30
+            } else if u.contains("Q2") || u.contains("IQ2") {
+                20
+            } else if u.contains("Q1") || u.contains("IQ1") {
+                10
+            } else {
+                0
+            }
+        }
     }
 }
 
@@ -494,6 +541,7 @@ mod tests {
                 flash_attn: true,
                 threads: None,
                 ngl: 999,
+                hybrid_offload: false,
                 temperature: 0.2,
                 top_p: 0.95,
                 seed: 42,
