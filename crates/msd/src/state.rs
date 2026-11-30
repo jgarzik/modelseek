@@ -2,10 +2,11 @@ use crate::db::Db;
 use crate::logs::RunLogHub;
 use chrono::Utc;
 use ms_core::config::MsConfig;
-use ms_core::types::{ActivePhase, DaemonEvent, HardwareProfile, LiveSnapshot};
+use ms_core::types::{ActivePhase, DaemonEvent, HardwareProfile, LiveSnapshot, PrefetchStatus};
+use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
-use tokio::sync::{Notify, RwLock, broadcast, watch};
+use tokio::sync::{Mutex, Notify, RwLock, broadcast, watch};
 
 pub struct DaemonState {
     pub cfg: MsConfig,
@@ -24,6 +25,12 @@ pub struct DaemonState {
     pub shutdown_notify: Notify,
     pub schedule_notify: Notify,
     pub active_cancel: Arc<Notify>,
+    pub prefetch_cancel: Arc<Notify>,
+    /// Tracks active foreground or background downloads by `artifact_id` so the serial
+    /// worker and background prefetcher never race on the same `.part` file.
+    pub in_flight_downloads: Mutex<HashMap<String, Arc<Notify>>>,
+    /// Currently active/warm inference artifact ID (protected from prefetch eviction).
+    pub active_artifact_id: RwLock<Option<String>>,
 }
 
 impl DaemonState {
@@ -41,6 +48,7 @@ impl DaemonState {
             idle_timeout_secs: cfg.idle_timeout_secs,
             paused: false,
             phase: ActivePhase::Idle { idle_since_ms: now },
+            prefetch: None,
         };
         let (snapshot_tx, snapshot_rx) = watch::channel(initial);
         let (events_tx, _) = broadcast::channel(512);
@@ -61,7 +69,16 @@ impl DaemonState {
             shutdown_notify: Notify::new(),
             schedule_notify: Notify::new(),
             active_cancel: Arc::new(Notify::new()),
+            prefetch_cancel: Arc::new(Notify::new()),
+            in_flight_downloads: Mutex::new(HashMap::new()),
+            active_artifact_id: RwLock::new(None),
         })
+    }
+
+    pub fn set_prefetch(&self, prefetch: Option<PrefetchStatus>) {
+        self.snapshot_tx.send_modify(|s| {
+            s.prefetch = prefetch;
+        });
     }
 
     pub fn touch_activity(&self) {

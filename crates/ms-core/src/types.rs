@@ -642,6 +642,16 @@ pub enum ActivePhase {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrefetchStatus {
+    pub model_id: String,
+    pub artifact_id: String,
+    pub filename: String,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub bytes_per_sec: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveSnapshot {
     pub daemon_pid: u32,
     pub started_at_ms: i64,
@@ -649,6 +659,8 @@ pub struct LiveSnapshot {
     pub idle_timeout_secs: u64,
     pub paused: bool,
     pub phase: ActivePhase,
+    #[serde(default)]
+    pub prefetch: Option<PrefetchStatus>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

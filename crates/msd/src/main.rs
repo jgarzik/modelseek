@@ -224,10 +224,14 @@ async fn run_daemon(cfg: MsConfig) -> Result<()> {
         }
     });
 
-    // Spawn the strict serial qualification worker
+    // Spawn the strict serial qualification worker and background X+1/X+2 prefetcher
     let worker_st = st.clone();
     let worker_handle = tokio::spawn(async move {
         hopper::run_serial_worker(worker_st).await;
+    });
+    let prefetch_st = st.clone();
+    let prefetch_handle = tokio::spawn(async move {
+        hopper::run_prefetch_worker(prefetch_st).await;
     });
 
     // Signal handler (SIGTERM / SIGINT)
@@ -249,6 +253,7 @@ async fn run_daemon(cfg: MsConfig) -> Result<()> {
         }
         sig_state.shutting_down.store(true, Ordering::Relaxed);
         sig_state.active_cancel.notify_waiters();
+        sig_state.prefetch_cancel.notify_waiters();
         sig_state.shutdown_notify.notify_waiters();
     });
 
@@ -266,8 +271,10 @@ async fn run_daemon(cfg: MsConfig) -> Result<()> {
 
     st.shutting_down.store(true, Ordering::Relaxed);
     st.active_cancel.notify_waiters();
+    st.prefetch_cancel.notify_waiters();
     st.schedule_notify.notify_waiters();
     let _ = tokio::time::timeout(Duration::from_secs(20), worker_handle).await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), prefetch_handle).await;
 
     info!("checkpointing SQLite WAL before exit");
     let _ = st.db.checkpoint_truncate().await;

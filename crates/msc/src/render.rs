@@ -118,6 +118,27 @@ pub fn print_status(st: &StatusResponse) {
                 snap.daemon_pid,
                 format_phase(&snap.phase)
             );
+            let active_downloading_id = match &snap.phase {
+                ActivePhase::Downloading { artifact_id, .. } => Some(artifact_id.as_str()),
+                _ => None,
+            };
+            if let Some(ref pf) = snap.prefetch
+                && active_downloading_id != Some(pf.artifact_id.as_str())
+            {
+                let pct = if pf.bytes_total > 0 {
+                    (pf.bytes_done as f64 / pf.bytes_total as f64) * 100.0
+                } else {
+                    0.0
+                };
+                println!(
+                    "prefetch: {} {:.1}% ({:.2}/{:.2} GiB @ {:.1} MiB/s)",
+                    pf.filename,
+                    pct,
+                    pf.bytes_done as f64 / GIB,
+                    pf.bytes_total as f64 / GIB,
+                    pf.bytes_per_sec / (1024.0 * 1024.0)
+                );
+            }
         }
     } else {
         println!("daemon: stopped (idle)");
