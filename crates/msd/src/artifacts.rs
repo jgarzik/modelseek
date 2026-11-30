@@ -10,16 +10,20 @@ use ms_core::db_ro;
 use ms_core::ipc::{GcRequest, GcResponse, RunsQuery};
 use ms_core::scoring::{SortMode, score_configs};
 use ms_core::types::{
-    ActivePhase, ArtifactFormat, ArtifactRecord, GgufMeta, compute_artifact_id,
+    ActivePhase, ArtifactFormat, ArtifactRecord, GgufMeta, PrefetchStatus, compute_artifact_id,
 };
+use nix::fcntl::{PosixFadviseAdvice, posix_fadvise};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Cursor, Read, Write};
+use std::os::unix::fs::FileExt;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 use tracing::{info, warn};
 
 const GIB: u64 = 1024 * 1024 * 1024;
@@ -807,6 +811,18 @@ fn skip_gguf_value(c: &mut Cursor<&[u8]>, vtype: u32) -> Result<()> {
     }
 }
 
+fn fadvise_dontneed(file: &File, offset: u64, len: u64) {
+    if len == 0 {
+        return;
+    }
+    let _ = posix_fadvise(
+        file.as_raw_fd(),
+        offset as i64,
+        len as i64,
+        PosixFadviseAdvice::POSIX_FADV_DONTNEED,
+    );
+}
+
 fn sha256_file(path: &Path) -> Result<String> {
     let mut f = File::open(path).with_context(|| format!("opening {} for sha256", path.display()))?;
     let mut hasher = Sha256::new();
@@ -821,23 +837,169 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DownloadMode {
+    /// Active foreground download required by the serial worker right now.
+    Foreground,
+    /// Non-evicting background prefetch of upcoming `X+1`/`X+2` models while `X` qualifies.
+    Prefetch,
+}
+
+/// Parse total file size from an HTTP `Content-Range: bytes 0-0/<total>` header.
+fn parse_content_range_total(header_val: &str) -> Option<u64> {
+    let (_, total_s) = header_val.rsplit_once('/')?;
+    total_s.trim().parse::<u64>().ok()
+}
+
+/// Probe remote URL with `Range: bytes=0-0` to check HTTP Range support and exact total size.
+async fn probe_range_support(
+    client: &reqwest::Client,
+    token: &Option<String>,
+    url: &str,
+) -> Option<u64> {
+    let resp = apply_auth(client.get(url).header("Range", "bytes=0-0"), token)
+        .send()
+        .await
+        .ok()?;
+    if resp.status() != reqwest::StatusCode::PARTIAL_CONTENT {
+        return None;
+    }
+    let cr = resp.headers().get("content-range")?.to_str().ok()?;
+    parse_content_range_total(cr)
+}
+
 /// Ensure an artifact's weight file(s) exist locally under `<data_root>/cache/models/<id>/`.
-/// Enforces cache watermark & min free disk eviction before pulling, updates LiveSnapshot,
-/// verifies SHA-256, and uses atomic `.part` -> final rename.
+/// Convenience wrapper for foreground downloads by the serial execution worker.
 pub async fn ensure_artifact_cached(
     st: &Arc<DaemonState>,
     art: &ArtifactRecord,
     protected_artifact_id: Option<&str>,
 ) -> Result<PathBuf> {
+    ensure_artifact_cached_with_mode(st, art, protected_artifact_id, DownloadMode::Foreground).await
+}
+
+/// Ensure an artifact's weight file(s) exist locally in either `Foreground` or `Prefetch` mode.
+/// Coordinates with `st.in_flight_downloads` so foreground and background workers never race on
+/// the same `.part` file, enforces adaptive disk safety reserves, uses multi-chunk parallel
+/// HTTP Range streams for large files with `POSIX_FADV_DONTNEED`, and runs a live free-space
+/// watchdog during downloads.
+pub async fn ensure_artifact_cached_with_mode(
+    st: &Arc<DaemonState>,
+    art: &ArtifactRecord,
+    protected_artifact_id: Option<&str>,
+    mode: DownloadMode,
+) -> Result<PathBuf> {
+    // 1. Fast path: already cached on disk (check DB too in case prefetch just finished)
     if let Some(ref lp) = art.local_path {
         let p = PathBuf::from(lp);
         if p.exists() {
             return Ok(p);
         }
     }
+    let aid_check = art.id.clone();
+    if let Ok(Some(fresh)) = st
+        .db
+        .read(move |conn| db_ro::get_artifact(conn, &aid_check))
+        .await
+        && let Some(ref lp) = fresh.local_path
+    {
+        let p = PathBuf::from(lp);
+        if p.exists() {
+            return Ok(p);
+        }
+    }
 
-    // Pre-download disk watermark check & eviction
-    ensure_disk_budget_for_download(st, art.size_bytes, protected_artifact_id).await?;
+    // 2. Deduplicate against any in-flight foreground/prefetch download of the same artifact
+    let my_notify = loop {
+        let existing = {
+            let mut guard = st.in_flight_downloads.lock().await;
+            if let Some(n) = guard.get(&art.id) {
+                Some(n.clone())
+            } else {
+                let n = Arc::new(tokio::sync::Notify::new());
+                guard.insert(art.id.clone(), n.clone());
+                break n;
+            }
+        };
+        if let Some(wait_notify) = existing {
+            if mode == DownloadMode::Prefetch {
+                bail!("prefetch skipped: artifact {} already downloading", art.id);
+            }
+            // Foreground waits for the already-running background prefetch to finish,
+            // mirroring its live progress into ActivePhase::Downloading!
+            info!(artifact_id = %art.id, "promoting active background prefetch to foreground");
+            loop {
+                if let Some(pf) = st.current_snapshot().prefetch
+                    && pf.artifact_id == art.id
+                {
+                    st.update_live_phase(ActivePhase::Downloading {
+                        model_id: pf.model_id,
+                        artifact_id: pf.artifact_id,
+                        filename: pf.filename,
+                        bytes_done: pf.bytes_done,
+                        bytes_total: pf.bytes_total,
+                        bytes_per_sec: pf.bytes_per_sec,
+                    });
+                }
+                tokio::select! {
+                    biased;
+                    _ = st.shutdown_notify.notified() => bail!("download cancelled: daemon shutting down"),
+                    _ = st.active_cancel.notified() => {
+                        st.prefetch_cancel.notify_waiters();
+                        bail!("download cancelled by user");
+                    }
+                    _ = wait_notify.notified() => break,
+                    _ = tokio::time::sleep(Duration::from_millis(500)) => {
+                        let still_in_flight = st.in_flight_downloads.lock().await.contains_key(&art.id);
+                        if !still_in_flight {
+                            break;
+                        }
+                    }
+                }
+            }
+            // Check if the awaited download succeeded
+            let aid_recheck = art.id.clone();
+            if let Ok(Some(fresh)) = st
+                .db
+                .read(move |conn| db_ro::get_artifact(conn, &aid_recheck))
+                .await
+                && let Some(ref lp) = fresh.local_path
+            {
+                let p = PathBuf::from(lp);
+                if p.exists() {
+                    return Ok(p);
+                }
+            }
+            // Otherwise loop and acquire the in-flight slot ourselves
+        }
+    };
+
+    let res = run_artifact_download(st, art, protected_artifact_id, mode).await;
+
+    // Release in-flight slot and wake any waiter
+    {
+        let mut guard = st.in_flight_downloads.lock().await;
+        guard.remove(&art.id);
+    }
+    my_notify.notify_waiters();
+    if mode == DownloadMode::Prefetch {
+        st.set_prefetch(None);
+    }
+    res
+}
+
+async fn run_artifact_download(
+    st: &Arc<DaemonState>,
+    art: &ArtifactRecord,
+    protected_artifact_id: Option<&str>,
+    mode: DownloadMode,
+) -> Result<PathBuf> {
+    // Pre-download adaptive disk budget check (evicting inactive models only in Foreground mode).
+    // Subtract any already-present partial bytes under this artifact's own directory so resumes
+    // don't double-count sparse/partial `.part` files against the storage cap.
+    let existing_art_bytes = dir_size_bytes(&st.cfg.models_cache_dir().join(&art.id));
+    let remaining_bytes = art.size_bytes.saturating_sub(existing_art_bytes);
+    let budget = ensure_disk_budget_for_download(st, remaining_bytes, protected_artifact_id, mode).await?;
 
     let art_dir = st.cfg.models_cache_dir().join(&art.id);
     fs::create_dir_all(&art_dir)?;
@@ -860,214 +1022,60 @@ pub async fn ensure_artifact_cached(
             .unwrap_or(rel_file);
         let final_path = art_dir.join(basename);
         let part_path = art_dir.join(format!("{basename}.part"));
+        let done_path = art_dir.join(format!("{basename}.part.done"));
 
         if !final_path.exists() {
             let url = format!(
                 "https://huggingface.co/{}/resolve/{}/{}",
                 art.hf_repo, art.hf_commit_sha, rel_file
             );
-            const MAX_ATTEMPTS: u32 = 5;
-            let file_base_offset = cumulative_done;
-            let started = Instant::now();
-            let mut last_snap_update = Instant::now();
-            let mut last_sse_emit = Instant::now();
-            let mut last_sse_pct = -10.0_f64;
-            let mut session_downloaded: u64 = 0;
+            let concurrency = st.cfg.download_concurrency.clamp(1, 8);
+            let remote_total = if concurrency > 1 {
+                probe_range_support(&client, &token, &url).await
+            } else {
+                None
+            };
 
-            let mut attempt = 1u32;
-            loop {
-                if st.shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
-                    let _ = fs::remove_file(&part_path);
-                    bail!("download cancelled: daemon shutting down");
-                }
-                let resume_from = fs::metadata(&part_path).map(|m| m.len()).unwrap_or(0);
-                if attempt == 1 {
-                    info!(
-                        artifact_id = %art.id,
-                        file = %rel_file,
-                        resume_from,
-                        "downloading model artifact"
-                    );
-                } else {
-                    warn!(
-                        artifact_id = %art.id,
-                        file = %rel_file,
-                        attempt,
-                        resume_from,
-                        "retrying model artifact download with HTTP Range resume"
-                    );
-                }
-
-                let mut req = apply_auth(client.get(&url), &token);
-                if resume_from > 0 {
-                    req = req.header("Range", format!("bytes={resume_from}-"));
-                }
-                let send_res = tokio::select! {
-                    biased;
-                    _ = st.shutdown_notify.notified() => {
-                        let _ = fs::remove_file(&part_path);
-                        bail!("download cancelled: daemon shutting down");
-                    }
-                    _ = st.active_cancel.notified() => {
-                        let _ = fs::remove_file(&part_path);
-                        bail!("download cancelled by user");
-                    }
-                    r = req.send() => r,
-                };
-
-                let resp = match send_res {
-                    Ok(r) => r,
-                    Err(e) if attempt < MAX_ATTEMPTS => {
-                        warn!(file = %rel_file, attempt, error = %e, "transient HF request error; backing off");
-                        let delay = std::time::Duration::from_secs(2u64 << (attempt - 1).min(4));
-                        tokio::select! {
-                            biased;
-                            _ = st.shutdown_notify.notified() => {
-                                let _ = fs::remove_file(&part_path);
-                                bail!("download cancelled: daemon shutting down");
-                            }
-                            _ = st.active_cancel.notified() => {
-                                let _ = fs::remove_file(&part_path);
-                                bail!("download cancelled by user");
-                            }
-                            _ = tokio::time::sleep(delay) => {}
-                        }
-                        attempt += 1;
-                        continue;
-                    }
-                    Err(e) => {
-                        let _ = fs::remove_file(&part_path);
-                        return Err(e).with_context(|| format!("requesting {url}"));
-                    }
-                };
-
-                // 416 Range Not Satisfiable when resume_from > 0 means .part already reached EOF.
-                if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && resume_from > 0 {
-                    cumulative_done = file_base_offset + resume_from;
-                    break;
-                }
-                if !resp.status().is_success() {
-                    let status = resp.status();
-                    if attempt < MAX_ATTEMPTS && (status.is_server_error() || status.as_u16() == 429) {
-                        warn!(file = %rel_file, attempt, %status, "retryable HF status; backing off");
-                        let delay = std::time::Duration::from_secs(2u64 << (attempt - 1).min(4));
-                        tokio::time::sleep(delay).await;
-                        attempt += 1;
-                        continue;
-                    }
-                    let _ = fs::remove_file(&part_path);
-                    bail!("HF download {} failed with {}", url, status);
-                }
-
-                let (mut file, mut file_written) =
-                    if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT && resume_from > 0 {
-                        let f = OpenOptions::new().append(true).open(&part_path)?;
-                        (f, resume_from)
-                    } else {
-                        let f = File::create(&part_path)?;
-                        (f, 0u64)
-                    };
-                cumulative_done = file_base_offset + file_written;
-
-                let mut stream = resp.bytes_stream();
-                let mut stream_err: Option<anyhow::Error> = None;
-                loop {
-                    if st.shutting_down.load(std::sync::atomic::Ordering::Relaxed) {
-                        drop(file);
-                        let _ = fs::remove_file(&part_path);
-                        bail!("download cancelled: daemon shutting down");
-                    }
-                    let next_item = tokio::select! {
-                        biased;
-                        _ = st.shutdown_notify.notified() => {
-                            drop(file);
-                            let _ = fs::remove_file(&part_path);
-                            bail!("download cancelled: daemon shutting down");
-                        }
-                        _ = st.active_cancel.notified() => {
-                            drop(file);
-                            let _ = fs::remove_file(&part_path);
-                            bail!("download cancelled by user");
-                        }
-                        item = stream.next() => item,
-                    };
-                    let Some(chunk) = next_item else {
-                        break;
-                    };
-                    let bytes = match chunk {
-                        Ok(b) => b,
-                        Err(e) => {
-                            stream_err = Some(anyhow::Error::new(e).context(format!("streaming {rel_file}")));
-                            break;
-                        }
-                    };
-                    file.write_all(&bytes)?;
-                    file_written += bytes.len() as u64;
-                    session_downloaded += bytes.len() as u64;
-                    cumulative_done = file_base_offset + file_written;
-
-                    if last_snap_update.elapsed().as_millis() >= 500 {
-                        let elapsed = started.elapsed().as_secs_f64().max(0.001);
-                        let total = art.size_bytes.max(cumulative_done);
-                        let pct = if total > 0 {
-                            (cumulative_done as f64 / total as f64) * 100.0
-                        } else {
-                            0.0
-                        };
-                        let phase = ActivePhase::Downloading {
-                            model_id: art.model_id.clone(),
-                            artifact_id: art.id.clone(),
-                            filename: basename.to_string(),
-                            bytes_done: cumulative_done,
-                            bytes_total: total,
-                            bytes_per_sec: session_downloaded as f64 / elapsed,
-                        };
-                        let emit_sse = (last_sse_emit.elapsed().as_secs() >= 5 && (pct - last_sse_pct) >= 1.0)
-                            || last_sse_emit.elapsed().as_secs() >= 15
-                            || last_sse_pct < 0.0;
-                        if emit_sse {
-                            st.set_phase(phase);
-                            last_sse_emit = Instant::now();
-                            last_sse_pct = pct;
-                        } else {
-                            st.update_live_phase(phase);
-                        }
-                        last_snap_update = Instant::now();
-                    }
-                }
-                file.flush()?;
-                file.sync_all()?;
-                drop(file);
-
-                if let Some(err) = stream_err {
-                    if attempt < MAX_ATTEMPTS {
-                        warn!(
-                            file = %rel_file,
-                            attempt,
-                            bytes_saved = file_written,
-                            error = %err,
-                            "transient stream interruption; will resume from saved .part offset"
-                        );
-                        let delay = std::time::Duration::from_secs(2u64 << (attempt - 1).min(4));
-                        tokio::select! {
-                            biased;
-                            _ = st.shutdown_notify.notified() => {
-                                let _ = fs::remove_file(&part_path);
-                                bail!("download cancelled: daemon shutting down");
-                            }
-                            _ = st.active_cancel.notified() => {
-                                let _ = fs::remove_file(&part_path);
-                                bail!("download cancelled by user");
-                            }
-                            _ = tokio::time::sleep(delay) => {}
-                        }
-                        attempt += 1;
-                        continue;
-                    }
-                    let _ = fs::remove_file(&part_path);
-                    return Err(err);
-                }
-                break;
+            const PARALLEL_MIN_BYTES: u64 = 64 * 1024 * 1024; // 64 MiB
+            const PARALLEL_CHUNK_SIZE: u64 = 16 * 1024 * 1024; // 16 MiB per Range chunk
+            if let Some(total_len) = remote_total
+                && concurrency > 1
+                && total_len >= PARALLEL_MIN_BYTES
+            {
+                let fetched = download_file_parallel_chunks(
+                    st,
+                    &client,
+                    &token,
+                    &url,
+                    art,
+                    basename,
+                    &part_path,
+                    &done_path,
+                    total_len,
+                    PARALLEL_CHUNK_SIZE,
+                    cumulative_done,
+                    concurrency,
+                    budget.min_free_bytes,
+                    mode,
+                )
+                .await?;
+                cumulative_done += fetched;
+            } else {
+                let fetched = download_file_single_stream(
+                    st,
+                    &client,
+                    &token,
+                    &url,
+                    art,
+                    rel_file,
+                    basename,
+                    &part_path,
+                    cumulative_done,
+                    budget.min_free_bytes,
+                    mode,
+                )
+                .await?;
+                cumulative_done += fetched;
             }
 
             // Verify SHA-256 against pinned LFS OID for primary single-file artifact
@@ -1077,6 +1085,7 @@ pub async fn ensure_artifact_cached(
                 if let Some(ref expected_oid) = art.sha256
                     && expected_oid.len() == 64 && !expected_oid.eq_ignore_ascii_case(&computed_sha) {
                         let _ = fs::remove_file(&part_path);
+                        let _ = fs::remove_file(&done_path);
                         bail!(
                             "SHA-256 mismatch for {}: expected {}, got {}",
                             rel_file,
@@ -1087,7 +1096,10 @@ pub async fn ensure_artifact_cached(
                 primary_sha = Some(computed_sha);
             }
 
+            let _ = fs::remove_file(&done_path);
             fs::rename(&part_path, &final_path)?;
+        } else if let Ok(m) = fs::metadata(&final_path) {
+            cumulative_done += m.len();
         }
 
         if primary_local.is_none() {
@@ -1107,22 +1119,732 @@ pub async fn ensure_artifact_cached(
     Ok(local)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn emit_download_progress(
+    st: &Arc<DaemonState>,
+    art: &ArtifactRecord,
+    basename: &str,
+    bytes_done: u64,
+    bytes_per_sec: f64,
+    mode: DownloadMode,
+    last_sse_emit: &mut Instant,
+    last_sse_pct: &mut f64,
+) {
+    let total = art.size_bytes.max(bytes_done);
+    let pct = if total > 0 {
+        (bytes_done as f64 / total as f64) * 100.0
+    } else {
+        0.0
+    };
+    match mode {
+        DownloadMode::Foreground => {
+            let phase = ActivePhase::Downloading {
+                model_id: art.model_id.clone(),
+                artifact_id: art.id.clone(),
+                filename: basename.to_string(),
+                bytes_done,
+                bytes_total: total,
+                bytes_per_sec,
+            };
+            let emit_sse = (last_sse_emit.elapsed().as_secs() >= 5 && (pct - *last_sse_pct) >= 1.0)
+                || last_sse_emit.elapsed().as_secs() >= 15
+                || *last_sse_pct < 0.0;
+            if emit_sse {
+                st.set_phase(phase);
+                *last_sse_emit = Instant::now();
+                *last_sse_pct = pct;
+            } else {
+                st.update_live_phase(phase);
+            }
+        }
+        DownloadMode::Prefetch => {
+            st.set_prefetch(Some(PrefetchStatus {
+                model_id: art.model_id.clone(),
+                artifact_id: art.id.clone(),
+                filename: basename.to_string(),
+                bytes_done,
+                bytes_total: total,
+                bytes_per_sec,
+            }));
+        }
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ChunkDoneState {
+    total_len: u64,
+    chunk_size: u64,
+    completed: Vec<usize>,
+}
+
+/// Multi-chunk parallel HTTP `Range` downloader with resumable chunk bitmap,
+/// `POSIX_FADV_DONTNEED` page-cache eviction, and live free-space watchdog.
+#[allow(clippy::too_many_arguments)]
+async fn download_file_parallel_chunks(
+    st: &Arc<DaemonState>,
+    client: &reqwest::Client,
+    token: &Option<String>,
+    url: &str,
+    art: &ArtifactRecord,
+    basename: &str,
+    part_path: &Path,
+    done_path: &Path,
+    total_len: u64,
+    chunk_size: u64,
+    file_base_offset: u64,
+    concurrency: usize,
+    min_free_bytes: u64,
+    mode: DownloadMode,
+) -> Result<u64> {
+    let chunk_size = chunk_size.max(4096);
+    let num_chunks = total_len.div_ceil(chunk_size) as usize;
+
+    let mut completed_set: HashSet<usize> = HashSet::new();
+    let existing_part_len = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+    if existing_part_len == total_len
+        && let Ok(raw) = fs::read_to_string(done_path)
+        && let Ok(saved) = serde_json::from_str::<ChunkDoneState>(&raw)
+        && saved.total_len == total_len
+        && saved.chunk_size == chunk_size
+    {
+        for idx in saved.completed {
+            if idx < num_chunks {
+                completed_set.insert(idx);
+            }
+        }
+    }
+
+    let file = OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(part_path)?;
+    if existing_part_len != total_len {
+        file.set_len(total_len)?;
+        completed_set.clear();
+    }
+    let file = Arc::new(file);
+
+    let pending_chunks: Vec<usize> = (0..num_chunks)
+        .filter(|i| !completed_set.contains(i))
+        .collect();
+    let already_done_bytes: u64 = completed_set
+        .iter()
+        .map(|&i| {
+            let start = (i as u64) * chunk_size;
+            let end = (start + chunk_size).min(total_len);
+            end - start
+        })
+        .sum();
+
+    info!(
+        artifact_id = %art.id,
+        file = %basename,
+        total_mb = total_len / (1024 * 1024),
+        concurrency,
+        resumed_chunks = completed_set.len(),
+        pending_chunks = pending_chunks.len(),
+        ?mode,
+        "downloading model artifact with parallel HTTP Range chunks"
+    );
+
+    let pending = Arc::new(pending_chunks);
+    let next_idx = Arc::new(AtomicUsize::new(0));
+    let file_done_bytes = Arc::new(AtomicU64::new(already_done_bytes));
+    let session_bytes = Arc::new(AtomicU64::new(0));
+    let abort_flag = Arc::new(AtomicBool::new(false));
+    let abort_reason: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    let completed_lock = Arc::new(std::sync::Mutex::new(completed_set));
+    let done_path_arc = Arc::new(done_path.to_path_buf());
+    let started = Instant::now();
+
+    let cancel_notify = match mode {
+        DownloadMode::Foreground => st.active_cancel.clone(),
+        DownloadMode::Prefetch => st.prefetch_cancel.clone(),
+    };
+
+    // Spawn worker tasks
+    let mut handles = Vec::with_capacity(concurrency);
+    for _ in 0..concurrency {
+        let st_w = st.clone();
+        let client_w = client.clone();
+        let token_w = token.clone();
+        let url_w = url.to_string();
+        let file_w = file.clone();
+        let pending_w = pending.clone();
+        let next_w = next_idx.clone();
+        let file_done_w = file_done_bytes.clone();
+        let sess_w = session_bytes.clone();
+        let abort_w = abort_flag.clone();
+        let reason_w = abort_reason.clone();
+        let comp_w = completed_lock.clone();
+        let done_p_w = done_path_arc.clone();
+        let cancel_w = cancel_notify.clone();
+
+        handles.push(tokio::spawn(async move {
+            const MAX_CHUNK_ATTEMPTS: u32 = 5;
+            loop {
+                if abort_w.load(Ordering::Relaxed)
+                    || st_w.shutting_down.load(Ordering::Relaxed)
+                {
+                    return;
+                }
+                let pos = next_w.fetch_add(1, Ordering::Relaxed);
+                let Some(&chunk_idx) = pending_w.get(pos) else {
+                    return;
+                };
+                let start = (chunk_idx as u64) * chunk_size;
+                let end_excl = (start + chunk_size).min(total_len);
+                let expected_len = (end_excl - start) as usize;
+                let range_hdr = format!("bytes={}-{}", start, end_excl - 1);
+
+                let mut attempt = 1u32;
+                let mut ok = false;
+                while attempt <= MAX_CHUNK_ATTEMPTS && !abort_w.load(Ordering::Relaxed) {
+                    let req = apply_auth(client_w.get(&url_w).header("Range", &range_hdr), &token_w);
+                    let resp_res = tokio::select! {
+                        biased;
+                        _ = st_w.shutdown_notify.notified() => {
+                            abort_w.store(true, Ordering::Relaxed);
+                            *reason_w.lock().unwrap() = Some("download cancelled: daemon shutting down".into());
+                            return;
+                        }
+                        _ = cancel_w.notified() => {
+                            abort_w.store(true, Ordering::Relaxed);
+                            *reason_w.lock().unwrap() = Some("download cancelled by user".into());
+                            return;
+                        }
+                        r = req.send() => r,
+                    };
+
+                    let resp = match resp_res {
+                        Ok(r) if r.status() == reqwest::StatusCode::PARTIAL_CONTENT => r,
+                        Ok(r) => {
+                            let status = r.status();
+                            if attempt == MAX_CHUNK_ATTEMPTS {
+                                abort_w.store(true, Ordering::Relaxed);
+                                *reason_w.lock().unwrap() = Some(format!("HF chunk {chunk_idx} failed with {status}"));
+                                return;
+                            }
+                            let delay = Duration::from_secs(2u64 << (attempt - 1).min(4));
+                            tokio::select! {
+                                biased;
+                                _ = st_w.shutdown_notify.notified() => {
+                                    abort_w.store(true, Ordering::Relaxed);
+                                    *reason_w.lock().unwrap() = Some("download cancelled: daemon shutting down".into());
+                                    return;
+                                }
+                                _ = cancel_w.notified() => {
+                                    abort_w.store(true, Ordering::Relaxed);
+                                    *reason_w.lock().unwrap() = Some("download cancelled by user".into());
+                                    return;
+                                }
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                            attempt += 1;
+                            continue;
+                        }
+                        Err(e) => {
+                            if attempt == MAX_CHUNK_ATTEMPTS {
+                                abort_w.store(true, Ordering::Relaxed);
+                                *reason_w.lock().unwrap() = Some(format!("HF chunk {chunk_idx} request error: {e}"));
+                                return;
+                            }
+                            let delay = Duration::from_secs(2u64 << (attempt - 1).min(4));
+                            tokio::select! {
+                                biased;
+                                _ = st_w.shutdown_notify.notified() => {
+                                    abort_w.store(true, Ordering::Relaxed);
+                                    *reason_w.lock().unwrap() = Some("download cancelled: daemon shutting down".into());
+                                    return;
+                                }
+                                _ = cancel_w.notified() => {
+                                    abort_w.store(true, Ordering::Relaxed);
+                                    *reason_w.lock().unwrap() = Some("download cancelled by user".into());
+                                    return;
+                                }
+                                _ = tokio::time::sleep(delay) => {}
+                            }
+                            attempt += 1;
+                            continue;
+                        }
+                    };
+
+                    let mut stream = resp.bytes_stream();
+                    let mut buf = Vec::with_capacity(expected_len);
+                    let mut chunk_added = 0u64;
+                    let mut chunk_err = false;
+                    loop {
+                        if abort_w.load(Ordering::Relaxed) {
+                            return;
+                        }
+                        let next_item = tokio::select! {
+                            biased;
+                            _ = st_w.shutdown_notify.notified() => {
+                                abort_w.store(true, Ordering::Relaxed);
+                                *reason_w.lock().unwrap() = Some("download cancelled: daemon shutting down".into());
+                                return;
+                            }
+                            _ = cancel_w.notified() => {
+                                abort_w.store(true, Ordering::Relaxed);
+                                *reason_w.lock().unwrap() = Some("download cancelled by user".into());
+                                return;
+                            }
+                            item = stream.next() => item,
+                        };
+                        let Some(item) = next_item else {
+                            break;
+                        };
+                        match item {
+                            Ok(b) => {
+                                if buf.len() + b.len() > expected_len {
+                                    chunk_err = true;
+                                    break;
+                                }
+                                let n = b.len() as u64;
+                                buf.extend_from_slice(&b);
+                                chunk_added += n;
+                                file_done_w.fetch_add(n, Ordering::Relaxed);
+                                sess_w.fetch_add(n, Ordering::Relaxed);
+                            }
+                            Err(_) => {
+                                chunk_err = true;
+                                break;
+                            }
+                        }
+                    }
+
+                    if !chunk_err && buf.len() == expected_len {
+                        let f_write = file_w.clone();
+                        let write_res = tokio::task::spawn_blocking(move || -> Result<()> {
+                            f_write.write_all_at(&buf, start)?;
+                            fadvise_dontneed(&f_write, start, buf.len() as u64);
+                            Ok(())
+                        })
+                        .await;
+                        match write_res {
+                            Ok(Ok(())) => {
+                                {
+                                    let mut guard = comp_w.lock().unwrap();
+                                    guard.insert(chunk_idx);
+                                    let snap_state = ChunkDoneState {
+                                        total_len,
+                                        chunk_size,
+                                        completed: guard.iter().copied().collect(),
+                                    };
+                                    if let Ok(json) = serde_json::to_string(&snap_state) {
+                                        let tmp_done = done_p_w.with_extension("done.tmp");
+                                        if fs::write(&tmp_done, json).is_ok() {
+                                            let _ = fs::rename(&tmp_done, &*done_p_w);
+                                        }
+                                    }
+                                }
+                                ok = true;
+                                break;
+                            }
+                            _ => {
+                                abort_w.store(true, Ordering::Relaxed);
+                                *reason_w.lock().unwrap() = Some(format!("disk write failed at offset {start}"));
+                                return;
+                            }
+                        }
+                    } else {
+                        // Roll back partial progress counter for this failed attempt before retry
+                        file_done_w.fetch_sub(chunk_added, Ordering::Relaxed);
+                        sess_w.fetch_sub(chunk_added, Ordering::Relaxed);
+                        if attempt == MAX_CHUNK_ATTEMPTS {
+                            abort_w.store(true, Ordering::Relaxed);
+                            *reason_w.lock().unwrap() = Some(format!(
+                                "HF chunk {chunk_idx} incomplete ({}/{} bytes)",
+                                buf.len(),
+                                expected_len
+                            ));
+                            return;
+                        }
+                        let delay = Duration::from_secs(2u64 << (attempt - 1).min(4));
+                        tokio::select! {
+                            biased;
+                            _ = st_w.shutdown_notify.notified() => {
+                                abort_w.store(true, Ordering::Relaxed);
+                                *reason_w.lock().unwrap() = Some("download cancelled: daemon shutting down".into());
+                                return;
+                            }
+                            _ = cancel_w.notified() => {
+                                abort_w.store(true, Ordering::Relaxed);
+                                *reason_w.lock().unwrap() = Some("download cancelled by user".into());
+                                return;
+                            }
+                            _ = tokio::time::sleep(delay) => {}
+                        }
+                        attempt += 1;
+                    }
+                }
+                if !ok {
+                    return;
+                }
+            }
+        }));
+    }
+
+    // Monitor progress + live free-space watchdog every 500ms / 5s until all workers complete
+    let mut last_sse_emit = Instant::now();
+    let mut last_sse_pct = -10.0_f64;
+    let mut last_disk_check = Instant::now();
+    loop {
+        if handles.iter().all(|h| h.is_finished()) {
+            break;
+        }
+        let done_now = file_base_offset + file_done_bytes.load(Ordering::Relaxed);
+        let elapsed = started.elapsed().as_secs_f64().max(0.001);
+        let bps = session_bytes.load(Ordering::Relaxed) as f64 / elapsed;
+        emit_download_progress(
+            st,
+            art,
+            basename,
+            done_now,
+            bps,
+            mode,
+            &mut last_sse_emit,
+            &mut last_sse_pct,
+        );
+
+        // Live free-space watchdog: protect unrelated apps if disk drops below reserve mid-download!
+        if last_disk_check.elapsed().as_secs() >= 5 {
+            if let Some(free_now) = hw::fs_free_bytes(&st.cfg.data_root)
+                && free_now < min_free_bytes
+            {
+                warn!(
+                    free_gib = format!("{:.1}", free_now as f64 / GIB as f64),
+                    reserve_gib = format!("{:.1}", min_free_bytes as f64 / GIB as f64),
+                    ?mode,
+                    "free disk space dropped below safety reserve mid-download; aborting and cleaning .part"
+                );
+                abort_flag.store(true, Ordering::Relaxed);
+                *abort_reason.lock().unwrap() = Some(format!(
+                    "skipped:insufficient_disk (live free {:.1} GiB < reserve {:.1} GiB)",
+                    free_now as f64 / GIB as f64,
+                    min_free_bytes as f64 / GIB as f64
+                ));
+                break;
+            }
+            last_disk_check = Instant::now();
+        }
+        tokio::time::sleep(Duration::from_millis(500)).await;
+    }
+
+    for h in handles {
+        let _ = h.await;
+    }
+
+    if abort_flag.load(Ordering::Relaxed) {
+        drop(file);
+        let msg = abort_reason
+            .lock()
+            .unwrap()
+            .clone()
+            .unwrap_or_else(|| "parallel download aborted".to_string());
+        // Always remove .part on cancel, shutdown, or low-disk safety abort
+        let _ = fs::remove_file(part_path);
+        let _ = fs::remove_file(done_path);
+        bail!("{msg}");
+    }
+
+    file.sync_all()?;
+    drop(file);
+
+    Ok(total_len)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn download_file_single_stream(
+    st: &Arc<DaemonState>,
+    client: &reqwest::Client,
+    token: &Option<String>,
+    url: &str,
+    art: &ArtifactRecord,
+    rel_file: &str,
+    basename: &str,
+    part_path: &Path,
+    file_base_offset: u64,
+    min_free_bytes: u64,
+    mode: DownloadMode,
+) -> Result<u64> {
+    const MAX_ATTEMPTS: u32 = 5;
+    const FADVISE_STRIDE: u64 = 64 * 1024 * 1024;
+    let started = Instant::now();
+    let mut last_snap_update = Instant::now();
+    let mut last_sse_emit = Instant::now();
+    let mut last_sse_pct = -10.0_f64;
+    let mut last_disk_check = Instant::now();
+    let mut session_downloaded: u64 = 0;
+    let cancel_notify = match mode {
+        DownloadMode::Foreground => st.active_cancel.clone(),
+        DownloadMode::Prefetch => st.prefetch_cancel.clone(),
+    };
+
+    let mut attempt = 1u32;
+    let final_file_len: u64;
+    loop {
+        if st.shutting_down.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(part_path);
+            bail!("download cancelled: daemon shutting down");
+        }
+        let resume_from = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
+        if attempt == 1 {
+            info!(
+                artifact_id = %art.id,
+                file = %rel_file,
+                resume_from,
+                ?mode,
+                "downloading model artifact"
+            );
+        } else {
+            warn!(
+                artifact_id = %art.id,
+                file = %rel_file,
+                attempt,
+                resume_from,
+                "retrying model artifact download with HTTP Range resume"
+            );
+        }
+
+        let mut req = apply_auth(client.get(url), token);
+        if resume_from > 0 {
+            req = req.header("Range", format!("bytes={resume_from}-"));
+        }
+        let send_res = tokio::select! {
+            biased;
+            _ = st.shutdown_notify.notified() => {
+                let _ = fs::remove_file(part_path);
+                bail!("download cancelled: daemon shutting down");
+            }
+            _ = cancel_notify.notified() => {
+                let _ = fs::remove_file(part_path);
+                bail!("download cancelled by user");
+            }
+            r = req.send() => r,
+        };
+
+        let resp = match send_res {
+            Ok(r) => r,
+            Err(e) if attempt < MAX_ATTEMPTS => {
+                warn!(file = %rel_file, attempt, error = %e, "transient HF request error; backing off");
+                let delay = Duration::from_secs(2u64 << (attempt - 1).min(4));
+                tokio::select! {
+                    biased;
+                    _ = st.shutdown_notify.notified() => {
+                        let _ = fs::remove_file(part_path);
+                        bail!("download cancelled: daemon shutting down");
+                    }
+                    _ = cancel_notify.notified() => {
+                        let _ = fs::remove_file(part_path);
+                        bail!("download cancelled by user");
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                attempt += 1;
+                continue;
+            }
+            Err(e) => {
+                let _ = fs::remove_file(part_path);
+                return Err(e).with_context(|| format!("requesting {url}"));
+            }
+        };
+
+        if resp.status() == reqwest::StatusCode::RANGE_NOT_SATISFIABLE && resume_from > 0 {
+            final_file_len = resume_from;
+            break;
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            if attempt < MAX_ATTEMPTS && (status.is_server_error() || status.as_u16() == 429) {
+                warn!(file = %rel_file, attempt, %status, "retryable HF status; backing off");
+                let delay = Duration::from_secs(2u64 << (attempt - 1).min(4));
+                tokio::select! {
+                    biased;
+                    _ = st.shutdown_notify.notified() => {
+                        let _ = fs::remove_file(part_path);
+                        bail!("download cancelled: daemon shutting down");
+                    }
+                    _ = cancel_notify.notified() => {
+                        let _ = fs::remove_file(part_path);
+                        bail!("download cancelled by user");
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                attempt += 1;
+                continue;
+            }
+            let _ = fs::remove_file(part_path);
+            bail!("HF download {} failed with {}", url, status);
+        }
+
+        let (mut file, mut file_written) =
+            if resp.status() == reqwest::StatusCode::PARTIAL_CONTENT && resume_from > 0 {
+                let f = OpenOptions::new().append(true).open(part_path)?;
+                (f, resume_from)
+            } else {
+                let f = File::create(part_path)?;
+                (f, 0u64)
+            };
+        let mut last_fadvise_offset = file_written;
+
+        let mut stream = resp.bytes_stream();
+        let mut stream_err: Option<anyhow::Error> = None;
+        loop {
+            if st.shutting_down.load(Ordering::Relaxed) {
+                drop(file);
+                let _ = fs::remove_file(part_path);
+                bail!("download cancelled: daemon shutting down");
+            }
+            let next_item = tokio::select! {
+                biased;
+                _ = st.shutdown_notify.notified() => {
+                    drop(file);
+                    let _ = fs::remove_file(part_path);
+                    bail!("download cancelled: daemon shutting down");
+                }
+                _ = cancel_notify.notified() => {
+                    drop(file);
+                    let _ = fs::remove_file(part_path);
+                    bail!("download cancelled by user");
+                }
+                item = stream.next() => item,
+            };
+            let Some(chunk) = next_item else {
+                break;
+            };
+            let bytes = match chunk {
+                Ok(b) => b,
+                Err(e) => {
+                    stream_err = Some(anyhow::Error::new(e).context(format!("streaming {rel_file}")));
+                    break;
+                }
+            };
+            file.write_all(&bytes)?;
+            file_written += bytes.len() as u64;
+            session_downloaded += bytes.len() as u64;
+
+            if file_written.saturating_sub(last_fadvise_offset) >= FADVISE_STRIDE {
+                let _ = file.flush();
+                fadvise_dontneed(&file, last_fadvise_offset, file_written - last_fadvise_offset);
+                last_fadvise_offset = file_written;
+            }
+
+            if last_disk_check.elapsed().as_secs() >= 5 {
+                if let Some(free_now) = hw::fs_free_bytes(&st.cfg.data_root)
+                    && free_now < min_free_bytes
+                {
+                    drop(file);
+                    let _ = fs::remove_file(part_path);
+                    bail!(
+                        "skipped:insufficient_disk (live free {:.1} GiB < reserve {:.1} GiB)",
+                        free_now as f64 / GIB as f64,
+                        min_free_bytes as f64 / GIB as f64
+                    );
+                }
+                last_disk_check = Instant::now();
+            }
+
+            if last_snap_update.elapsed().as_millis() >= 500 {
+                let elapsed = started.elapsed().as_secs_f64().max(0.001);
+                emit_download_progress(
+                    st,
+                    art,
+                    basename,
+                    file_base_offset + file_written,
+                    session_downloaded as f64 / elapsed,
+                    mode,
+                    &mut last_sse_emit,
+                    &mut last_sse_pct,
+                );
+                last_snap_update = Instant::now();
+            }
+        }
+        file.flush()?;
+        file.sync_all()?;
+        fadvise_dontneed(&file, last_fadvise_offset, file_written.saturating_sub(last_fadvise_offset));
+        drop(file);
+
+        if let Some(err) = stream_err {
+            if attempt < MAX_ATTEMPTS {
+                warn!(
+                    file = %rel_file,
+                    attempt,
+                    bytes_saved = file_written,
+                    error = %err,
+                    "transient stream interruption; will resume from saved .part offset"
+                );
+                let delay = Duration::from_secs(2u64 << (attempt - 1).min(4));
+                tokio::select! {
+                    biased;
+                    _ = st.shutdown_notify.notified() => {
+                        let _ = fs::remove_file(part_path);
+                        bail!("download cancelled: daemon shutting down");
+                    }
+                    _ = cancel_notify.notified() => {
+                        let _ = fs::remove_file(part_path);
+                        bail!("download cancelled by user");
+                    }
+                    _ = tokio::time::sleep(delay) => {}
+                }
+                attempt += 1;
+                continue;
+            }
+            let _ = fs::remove_file(part_path);
+            return Err(err);
+        }
+        final_file_len = file_written;
+        break;
+    }
+    Ok(final_file_len)
+}
+
 async fn ensure_disk_budget_for_download(
     st: &Arc<DaemonState>,
     next_bytes: u64,
     protected_artifact_id: Option<&str>,
-) -> Result<()> {
-    let max_cache = st.cfg.max_model_cache_gb * GIB;
-    let min_free = st.cfg.min_free_disk_gb * GIB;
-
+    mode: DownloadMode,
+) -> Result<hw::StorageBudget> {
     let mut cache_used = dir_size_bytes(&st.cfg.models_cache_dir());
-    let mut free_disk = hw::fs_free_bytes(&st.cfg.data_root).unwrap_or(u64::MAX);
+    let (fs_total, mut free_disk) =
+        hw::fs_space_bytes(&st.cfg.data_root).unwrap_or((u64::MAX, u64::MAX));
+    let mut budget = hw::compute_storage_budget(fs_total, free_disk, cache_used, &st.cfg);
 
-    if cache_used + next_bytes <= max_cache && free_disk.saturating_sub(next_bytes) >= min_free {
-        return Ok(());
+    if cache_used + next_bytes <= budget.max_cache_bytes
+        && free_disk.saturating_sub(next_bytes) >= budget.min_free_bytes
+    {
+        return Ok(budget);
     }
 
-    // Evict inactive cached artifacts (unreferenced first, then lowest priority)
+    // First always reap any refcount=0 unreferenced finished models (keeping #1 champion).
+    let active_art = st.active_artifact_id.read().await.clone();
+    let _ = reap_unreferenced_models(st, protected_artifact_id.or(active_art.as_deref())).await;
+    cache_used = dir_size_bytes(&st.cfg.models_cache_dir());
+    free_disk = hw::fs_free_bytes(&st.cfg.data_root).unwrap_or(u64::MAX);
+    budget = hw::compute_storage_budget(fs_total, free_disk, cache_used, &st.cfg);
+
+    if cache_used + next_bytes <= budget.max_cache_bytes
+        && free_disk.saturating_sub(next_bytes) >= budget.min_free_bytes
+    {
+        return Ok(budget);
+    }
+
+    // In Prefetch mode, NEVER evict active models or the #1 champion — simply defer prefetch!
+    if mode == DownloadMode::Prefetch {
+        bail!(
+            "prefetch deferred: storage budget full (cache {:.1} + {:.1} > {:.1} GiB, or free {:.1} - {:.1} < {:.1} GiB reserve)",
+            cache_used as f64 / GIB as f64,
+            next_bytes as f64 / GIB as f64,
+            budget.max_cache_bytes as f64 / GIB as f64,
+            free_disk as f64 / GIB as f64,
+            next_bytes as f64 / GIB as f64,
+            budget.min_free_bytes as f64 / GIB as f64,
+        );
+    }
+
+    // Foreground mode: evict inactive cached artifacts (unreferenced first, oldest first)
     let candidates = st
         .db
         .read(|conn| {
@@ -1141,29 +1863,35 @@ async fn ensure_disk_budget_for_download(
 
     let mut evictable: Vec<(usize, ArtifactRecord)> = candidates
         .into_iter()
-        .filter(|(_, a)| protected_artifact_id != Some(a.id.as_str()))
+        .filter(|(_, a)| {
+            protected_artifact_id != Some(a.id.as_str())
+                && active_art.as_deref() != Some(a.id.as_str())
+        })
         .collect();
     evictable.sort_by_key(|(rc, a)| (*rc, a.fetched_at.clone().unwrap_or_default()));
 
     for (_rc, art) in evictable {
-        if cache_used + next_bytes <= max_cache && free_disk.saturating_sub(next_bytes) >= min_free {
+        if cache_used + next_bytes <= budget.max_cache_bytes
+            && free_disk.saturating_sub(next_bytes) >= budget.min_free_bytes
+        {
             break;
         }
         let freed = delete_cached_artifact(&st.cfg, &st.db, &art.id).await?;
         info!(artifact_id = %art.id, freed_mb = freed / (1024 * 1024), "evicted cached model artifact to satisfy disk budget");
         cache_used = dir_size_bytes(&st.cfg.models_cache_dir());
         free_disk = hw::fs_free_bytes(&st.cfg.data_root).unwrap_or(u64::MAX);
+        budget = hw::compute_storage_budget(fs_total, free_disk, cache_used, &st.cfg);
     }
 
-    if free_disk.saturating_sub(next_bytes) < min_free {
+    if free_disk.saturating_sub(next_bytes) < budget.min_free_bytes {
         bail!(
-            "skipped:insufficient_disk (need {:.1} GiB + {} GiB reserve, have {:.1} GiB free)",
+            "skipped:insufficient_disk (need {:.1} GiB + {:.1} GiB reserve, have {:.1} GiB free)",
             next_bytes as f64 / GIB as f64,
-            st.cfg.min_free_disk_gb,
+            budget.min_free_bytes as f64 / GIB as f64,
             free_disk as f64 / GIB as f64
         );
     }
-    Ok(())
+    Ok(budget)
 }
 
 pub async fn delete_cached_artifact(cfg: &MsConfig, db: &Db, artifact_id: &str) -> Result<u64> {
@@ -1233,10 +1961,14 @@ pub async fn reap_unreferenced_models(
         })
         .await?;
 
+    let active_art = st.active_artifact_id.read().await.clone();
     let mut deleted = 0;
     let mut freed_total = 0;
     for aid in unreferenced {
-        if pinned.contains(&aid) || protected_artifact_id == Some(aid.as_str()) {
+        if pinned.contains(&aid)
+            || protected_artifact_id == Some(aid.as_str())
+            || active_art.as_deref() == Some(aid.as_str())
+        {
             continue;
         }
         let freed = delete_cached_artifact(&st.cfg, &st.db, &aid).await?;
@@ -1262,7 +1994,11 @@ pub fn sweep_partial_downloads(cfg: &MsConfig) {
                 && let Ok(sub) = fs::read_dir(&p) {
                     for f in sub.flatten() {
                         let fp = f.path();
-                        if fp.extension().and_then(|x| x.to_str()) == Some("part") {
+                        let fname = fp.file_name().and_then(|x| x.to_str()).unwrap_or("");
+                        if fname.ends_with(".part")
+                            || fname.ends_with(".part.done")
+                            || fname.ends_with(".done.tmp")
+                        {
                             let _ = fs::remove_file(&fp);
                         }
                     }
@@ -1525,5 +2261,187 @@ mod tests {
         assert_eq!(m2.n_layers, Some(47));
         assert_eq!(m2.kv_latent_dim, Some(576));
         assert_eq!(m2.context_length, Some(202_752));
+    }
+
+    #[test]
+    fn parses_content_range_total_length() {
+        assert_eq!(
+            parse_content_range_total("bytes 0-0/18070000000"),
+            Some(18_070_000_000)
+        );
+        assert_eq!(parse_content_range_total("bytes 0-1023/1024"), Some(1024));
+        assert_eq!(parse_content_range_total("bytes 0-0/*"), None);
+        assert_eq!(parse_content_range_total("invalid"), None);
+    }
+
+    #[test]
+    fn fadvise_dontneed_handles_zero_and_normal_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sample.bin");
+        let mut f = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(true)
+            .open(&path)
+            .unwrap();
+        f.write_all(&[42u8; 4096]).unwrap();
+        fadvise_dontneed(&f, 0, 0);
+        fadvise_dontneed(&f, 0, 4096);
+    }
+
+    #[tokio::test]
+    async fn parallel_range_download_and_resume_end_to_end() {
+        use axum::{Router, http::HeaderMap, http::StatusCode, routing::get};
+
+        // 300 KiB deterministic payload split across 5 x 64 KiB Range chunks
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..(300 * 1024))
+                .map(|i| ((i * 31 + 17) & 0xff) as u8)
+                .collect(),
+        );
+        let req_count = Arc::new(AtomicUsize::new(0));
+
+        let p_clone = payload.clone();
+        let rc_clone = req_count.clone();
+        let app = Router::new().route(
+            "/model.gguf",
+            get(move |headers: HeaderMap| {
+                let data = p_clone.clone();
+                let rc = rc_clone.clone();
+                async move {
+                    rc.fetch_add(1, Ordering::Relaxed);
+                    let total = data.len();
+                    if let Some(range) = headers.get("range").and_then(|v| v.to_str().ok())
+                        && let Some(spec) = range.strip_prefix("bytes=")
+                        && let Some((s, e)) = spec.split_once('-')
+                        && let (Ok(start), Ok(end)) = (s.parse::<usize>(), e.parse::<usize>())
+                        && start <= end
+                        && end < total
+                    {
+                        let slice = data[start..=end].to_vec();
+                        let mut resp_headers = HeaderMap::new();
+                        resp_headers.insert(
+                            "content-range",
+                            format!("bytes {start}-{end}/{total}").parse().unwrap(),
+                        );
+                        return (StatusCode::PARTIAL_CONTENT, resp_headers, slice);
+                    }
+                    (StatusCode::OK, HeaderMap::new(), (*data).clone())
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let url = format!("http://{addr}/model.gguf");
+        let client = reqwest::Client::new();
+        assert_eq!(
+            probe_range_support(&client, &None, &url).await,
+            Some(payload.len() as u64)
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MsConfig {
+            data_root: dir.path().to_path_buf(),
+            runtime_dir: dir.path().join("run"),
+            ..Default::default()
+        };
+        let db = Db::open(cfg.db_path()).unwrap();
+        let hw = ms_core::types::HardwareProfile {
+            id: "hw-test".into(),
+            hostname: "localhost".into(),
+            detected_at: "2026-01-01T00:00:00Z".into(),
+            cpu_model: "test".into(),
+            cpu_cores: 8,
+            ram_bytes: 64 * GIB,
+            rapl_readable: false,
+            docker_root_dir: None,
+            docker_root_free_bytes: None,
+            docker_root_on_root_fs: false,
+            data_root_free_bytes: Some(500 * GIB),
+            devices: vec![],
+        };
+        let st = Arc::new(DaemonState::new(cfg, db, hw, vec![]));
+        let art = ArtifactRecord {
+            id: "art-range-test".into(),
+            model_id: "org/test".into(),
+            hf_repo: "org/test".into(),
+            hf_commit_sha: "deadbeef".into(),
+            filename: "model.gguf".into(),
+            shard_files: vec![],
+            quantization: "Q4_K_M".into(),
+            format: ArtifactFormat::Gguf,
+            size_bytes: payload.len() as u64,
+            sha256: None,
+            local_path: None,
+            gguf_meta: None,
+            fetched_at: None,
+        };
+
+        // 1. Fresh 4-way parallel download of all 5 chunks
+        let part_path = dir.path().join("model.gguf.part");
+        let done_path = dir.path().join("model.gguf.part.done");
+        let fetched = download_file_parallel_chunks(
+            &st,
+            &client,
+            &None,
+            &url,
+            &art,
+            "model.gguf",
+            &part_path,
+            &done_path,
+            payload.len() as u64,
+            64 * 1024,
+            0,
+            4,
+            0,
+            DownloadMode::Prefetch,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fetched, payload.len() as u64);
+        let got = fs::read(&part_path).unwrap();
+        assert_eq!(got, *payload);
+
+        // 2. Resume test: corrupt chunk 2 in .part and mark chunks {0,1,3,4} done in .part.done;
+        //    only 1 HTTP Range request should be made to repair chunk 2!
+        let f = OpenOptions::new().write(true).open(&part_path).unwrap();
+        f.write_all_at(&vec![0u8; 64 * 1024], 2 * 64 * 1024).unwrap();
+        drop(f);
+        let partial_state = ChunkDoneState {
+            total_len: payload.len() as u64,
+            chunk_size: 64 * 1024,
+            completed: vec![0, 1, 3, 4],
+        };
+        fs::write(&done_path, serde_json::to_string(&partial_state).unwrap()).unwrap();
+        let before_reqs = req_count.load(Ordering::Relaxed);
+
+        download_file_parallel_chunks(
+            &st,
+            &client,
+            &None,
+            &url,
+            &art,
+            "model.gguf",
+            &part_path,
+            &done_path,
+            payload.len() as u64,
+            64 * 1024,
+            0,
+            4,
+            0,
+            DownloadMode::Foreground,
+        )
+        .await
+        .unwrap();
+        assert_eq!(req_count.load(Ordering::Relaxed) - before_reqs, 1);
+        assert_eq!(fs::read(&part_path).unwrap(), *payload);
+
+        server_handle.abort();
     }
 }

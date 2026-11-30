@@ -27,10 +27,59 @@ pub enum Feasibility {
     },
 }
 
-pub fn fs_free_bytes(path: &Path) -> Option<u64> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StorageBudget {
+    pub min_free_bytes: u64,
+    pub max_cache_bytes: u64,
+}
+
+/// Returns `(total_bytes, available_bytes)` for the filesystem hosting `path`.
+pub fn fs_space_bytes(path: &Path) -> Option<(u64, u64)> {
     let target = existing_ancestor(path)?;
     let st = statvfs(target).ok()?;
-    Some((st.blocks_available() as u64).saturating_mul(st.fragment_size() as u64))
+    let frag = st.fragment_size() as u64;
+    let total = (st.blocks() as u64).saturating_mul(frag);
+    let avail = (st.blocks_available() as u64).saturating_mul(frag);
+    Some((total, avail))
+}
+
+pub fn fs_free_bytes(path: &Path) -> Option<u64> {
+    fs_space_bytes(path).map(|(_, avail)| avail)
+}
+
+/// Compute adaptive storage limits protecting unrelated apps from ever running out of disk:
+/// - `min_free_bytes = max(cfg.min_free_disk_gb, cfg.min_free_disk_pct% of fs_total, 15 GiB)`
+/// - `max_cache_bytes`: explicit `cfg.max_model_cache_gb` when `> 0`, otherwise
+///   `min(50% of (fs_avail_above_floor + current_cache), 200 GiB)`.
+pub fn compute_storage_budget(
+    fs_total_bytes: u64,
+    fs_avail_bytes: u64,
+    current_cache_bytes: u64,
+    cfg: &MsConfig,
+) -> StorageBudget {
+    const HARD_MIN_RESERVE: u64 = 15 * GIB;
+    const AUTO_CACHE_CAP: u64 = 200 * GIB;
+
+    let pct_floor = ((fs_total_bytes as u128)
+        .saturating_mul(cfg.min_free_disk_pct.min(50) as u128)
+        / 100) as u64;
+    let min_free_bytes = pct_floor
+        .max(cfg.min_free_disk_gb.saturating_mul(GIB))
+        .max(HARD_MIN_RESERVE);
+
+    let max_cache_bytes = if cfg.max_model_cache_gb > 0 {
+        cfg.max_model_cache_gb.saturating_mul(GIB)
+    } else {
+        let headroom = fs_avail_bytes
+            .saturating_sub(min_free_bytes)
+            .saturating_add(current_cache_bytes);
+        (headroom / 2).min(AUTO_CACHE_CAP)
+    };
+
+    StorageBudget {
+        min_free_bytes,
+        max_cache_bytes,
+    }
 }
 
 pub fn is_on_root_fs(path: &Path) -> Option<bool> {
@@ -763,5 +812,30 @@ mod tests {
             matches!(f_hyb, Feasibility::Feasible { context_size: 262_144, .. }),
             "expected 256K hybrid offload fit, got {f_hyb:?}"
         );
+    }
+
+    #[test]
+    fn adaptive_storage_budget_protects_disk_headroom() {
+        let mut cfg = MsConfig::default();
+        // Large 1 TiB drive with 780 GiB free, 20 GiB cached -> 10% floor (~102 GiB), auto cache capped at 200 GiB
+        let b_large = compute_storage_budget(1024 * GIB, 780 * GIB, 20 * GIB, &cfg);
+        assert_eq!(b_large.min_free_bytes, (1024 * GIB * 10) / 100);
+        assert_eq!(b_large.max_cache_bytes, 200 * GIB);
+
+        // Tight 200 GiB drive with 50 GiB free, 0 GiB cached -> 20 GiB floor, auto cache = 50% of 30 GiB = 15 GiB
+        let b_tight = compute_storage_budget(200 * GIB, 50 * GIB, 0, &cfg);
+        assert_eq!(b_tight.min_free_bytes, 20 * GIB);
+        assert_eq!(b_tight.max_cache_bytes, 15 * GIB);
+
+        // Hard 15 GiB floor even if user misconfigures min_free_disk_gb = 0, min_free_disk_pct = 0
+        cfg.min_free_disk_gb = 0;
+        cfg.min_free_disk_pct = 0;
+        let b_floor = compute_storage_budget(100 * GIB, 40 * GIB, 0, &cfg);
+        assert_eq!(b_floor.min_free_bytes, 15 * GIB);
+
+        // Explicit max_model_cache_gb override respected
+        cfg.max_model_cache_gb = 90;
+        let b_explicit = compute_storage_budget(1024 * GIB, 780 * GIB, 0, &cfg);
+        assert_eq!(b_explicit.max_cache_bytes, 90 * GIB);
     }
 }

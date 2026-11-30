@@ -552,6 +552,15 @@ pub async fn patch_model(
                 )
                 .await?;
             st.active_cancel.notify_waiters();
+            if st
+                .current_snapshot()
+                .prefetch
+                .as_ref()
+                .map(|p| p.model_id.as_str())
+                == Some(model_id)
+            {
+                st.prefetch_cancel.notify_waiters();
+            }
             let _ = artifacts::reap_unreferenced_models(st, None).await;
         }
         "prioritize" => {
@@ -625,9 +634,12 @@ pub fn select_next_work_unit(
         return Some(wu);
     }
 
-    // 2. Rank runnable configs: Stage ASC (Stage-1-First!), Priority DESC,
-    //    Artifact locality (same as last_artifact_id, then already cached),
-    //    Device order (gpu:nvidia -> gpu:intel -> cpu), Created ASC.
+    // 2. Cache-aware Stage-1-First ranking:
+    //    Priority DESC (explicit --priority high always preempts),
+    //    then already-cached Stage 1/2 artifacts (finish a downloaded GGUF's Stage 2
+    //    before evicting/re-downloading, preferring same artifact as warm container),
+    //    then Stage ASC (Stage-1-First for uncached peers),
+    //    then device order (gpu:nvidia -> gpu:intel -> cpu), then created_at ASC.
     let mut sorted = runnable;
     sorted.sort_by(|a, b| {
         let a_stage = active_stage(a);
@@ -636,15 +648,18 @@ pub fn select_next_work_unit(
         let b_same_art = last_artifact_id == Some(b.artifact_id.as_str());
         let a_cached = cached_artifact_ids.contains(&a.artifact_id);
         let b_cached = cached_artifact_ids.contains(&b.artifact_id);
+        let a_cached_s12 = a_cached && a_stage <= 2;
+        let b_cached_s12 = b_cached && b_stage <= 2;
 
-        a_stage
-            .cmp(&b_stage)
-            .then_with(|| b.priority.cmp(&a.priority))
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| b_cached_s12.cmp(&a_cached_s12))
             .then_with(|| b_same_art.cmp(&a_same_art))
+            .then_with(|| a_stage.cmp(&b_stage))
             .then_with(|| b_cached.cmp(&a_cached))
-            .then_with(|| a.artifact_id.cmp(&b.artifact_id))
-            .then_with(|| a.device.cmp(&b.device))
             .then_with(|| a.created_at.cmp(&b.created_at))
+            .then_with(|| a.device.cmp(&b.device))
+            .then_with(|| a.artifact_id.cmp(&b.artifact_id))
     });
 
     for cfg in sorted {
@@ -1069,6 +1084,7 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
             Ok(Some(wu)) => wu,
             Ok(None) => {
                 // No pending work: tear down warm container cleanly so VRAM/RAM is released
+                *st.active_artifact_id.write().await = None;
                 if let Some(inf) = warm_inf.take() {
                     st.set_phase(ActivePhase::TearingDown {
                         config_id: inf.config_id.clone(),
@@ -1105,6 +1121,15 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
                 continue;
             }
         };
+
+        // Record active artifact so background prefetcher protects it and wakes for X+1
+        *st.active_artifact_id.write().await = Some(cfg_rec.artifact_id.clone());
+        if !st.cfg.prefetch_during_cpu_runs
+            && matches!(cfg_rec.device, HardwareTarget::Cpu | HardwareTarget::GpuIntel)
+        {
+            st.prefetch_cancel.notify_waiters();
+        }
+        st.schedule_notify.notify_waiters();
 
         // Switch inference container if needed
         let need_start = warm_inf
@@ -1173,6 +1198,8 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
                 device: cfg_rec.device,
                 elapsed_s: 0.0,
             });
+            // Wake background prefetcher immediately once foreground download finishes
+            st.schedule_notify.notify_waiters();
 
             let hw_profile = st.hw_profile.read().await.clone();
             match RunningInference::start(&docker, &st.cfg, &hw_profile, &cfg_rec, &model_path).await {
@@ -1252,8 +1279,202 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
     }
 
     // Final cleanup on daemon shutdown
+    *st.active_artifact_id.write().await = None;
     if let Some(inf) = warm_inf.take() {
         inf.stop(&docker, false).await;
+    }
+}
+
+/// Select the next upcoming uncached `artifact_id` to prefetch in background while the
+/// active model is qualifying, honoring `max_prefetch_models` lookahead cap.
+pub fn select_next_prefetch_artifact(
+    configs: &[ConfigRecord],
+    cached_artifact_ids: &HashSet<String>,
+    active_artifact_id: Option<&str>,
+    max_prefetch_models: usize,
+) -> Option<String> {
+    if max_prefetch_models == 0 {
+        return None;
+    }
+    let mut runnable: Vec<&ConfigRecord> = configs
+        .iter()
+        .filter(|c| c.status.is_runnable())
+        .collect();
+    runnable.sort_by(|a, b| {
+        let a_stage = active_stage(a);
+        let b_stage = active_stage(b);
+        let a_cached = cached_artifact_ids.contains(&a.artifact_id);
+        let b_cached = cached_artifact_ids.contains(&b.artifact_id);
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| (b_cached && b_stage <= 2).cmp(&(a_cached && a_stage <= 2)))
+            .then_with(|| a_stage.cmp(&b_stage))
+            .then_with(|| a.created_at.cmp(&b.created_at))
+    });
+
+    let mut seen_upcoming = HashSet::new();
+    let mut already_prefetched = 0usize;
+    for cfg in runnable {
+        if active_artifact_id == Some(cfg.artifact_id.as_str()) {
+            continue;
+        }
+        if !seen_upcoming.insert(cfg.artifact_id.clone()) {
+            continue;
+        }
+        if cached_artifact_ids.contains(&cfg.artifact_id) {
+            already_prefetched += 1;
+            if already_prefetched >= max_prefetch_models {
+                return None;
+            }
+        } else {
+            return Some(cfg.artifact_id.clone());
+        }
+    }
+    None
+}
+
+/// Background prefetch worker: downloads upcoming `X+1` (and up to `max_prefetch_models`)
+/// in scheduled order while `X` is qualifying, strictly respecting adaptive disk reserves
+/// and never evicting active or champion weights.
+pub async fn run_prefetch_worker(st: Arc<DaemonState>) {
+    let mut deferred_backoff_until: Option<Instant> = None;
+
+    loop {
+        if st.shutting_down.load(Ordering::Relaxed) {
+            break;
+        }
+        if st.cfg.max_prefetch_models == 0 || st.paused.load(Ordering::Relaxed) {
+            tokio::select! {
+                _ = st.schedule_notify.notified() => {},
+                _ = st.shutdown_notify.notified() => break,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+            }
+            continue;
+        }
+
+        // Respect CPU/iGPU RAM-bandwidth isolation unless explicitly enabled
+        let active_phase = st.current_snapshot().phase;
+        let pause_for_cpu = !st.cfg.prefetch_during_cpu_runs
+            && matches!(
+                active_phase,
+                ActivePhase::RunningSandbox {
+                    device: HardwareTarget::Cpu | HardwareTarget::GpuIntel,
+                    ..
+                } | ActivePhase::LoadingModel {
+                    device: HardwareTarget::Cpu | HardwareTarget::GpuIntel,
+                    ..
+                }
+            );
+        // Only prefetch once an active model is loaded/running/evaluating (don't compete with
+        // foreground download of the current model X on the same network link!)
+        let foreground_downloading = matches!(active_phase, ActivePhase::Downloading { .. });
+        let idle = matches!(active_phase, ActivePhase::Idle { .. } | ActivePhase::Paused { .. });
+
+        if pause_for_cpu || foreground_downloading || idle {
+            tokio::select! {
+                _ = st.schedule_notify.notified() => {},
+                _ = st.shutdown_notify.notified() => break,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+            }
+            continue;
+        }
+
+        if let Some(until) = deferred_backoff_until
+            && Instant::now() < until
+        {
+            tokio::select! {
+                _ = st.schedule_notify.notified() => { deferred_backoff_until = None; },
+                _ = st.shutdown_notify.notified() => break,
+                _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+            }
+            continue;
+        }
+
+        let active_aid = st.active_artifact_id.read().await.clone();
+        let max_pf = st.cfg.max_prefetch_models;
+        let next_art_res = st
+            .db
+            .read(move |conn| {
+                let configs = db_ro::list_configs(conn)?;
+                let arts = db_ro::list_artifacts(conn)?;
+                let cached: HashSet<String> = arts
+                    .iter()
+                    .filter(|a| {
+                        a.local_path
+                            .as_deref()
+                            .map(|p| std::path::Path::new(p).exists())
+                            .unwrap_or(false)
+                    })
+                    .map(|a| a.id.clone())
+                    .collect();
+                let Some(next_id) = select_next_prefetch_artifact(
+                    &configs,
+                    &cached,
+                    active_aid.as_deref(),
+                    max_pf,
+                ) else {
+                    return Ok(None);
+                };
+                Ok(arts.into_iter().find(|a| a.id == next_id))
+            })
+            .await;
+
+        let next_art = match next_art_res {
+            Ok(Some(a)) => a,
+            _ => {
+                tokio::select! {
+                    _ = st.schedule_notify.notified() => {},
+                    _ = st.shutdown_notify.notified() => break,
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {},
+                }
+                continue;
+            }
+        };
+
+        let active_aid_now = st.active_artifact_id.read().await.clone();
+        info!(
+            model_id = %next_art.model_id,
+            artifact_id = %next_art.id,
+            quant = %next_art.quantization,
+            size_gib = format!("{:.1}", next_art.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
+            "starting background prefetch for upcoming model"
+        );
+        match artifacts::ensure_artifact_cached_with_mode(
+            &st,
+            &next_art,
+            active_aid_now.as_deref(),
+            artifacts::DownloadMode::Prefetch,
+        )
+        .await
+        {
+            Ok(path) => {
+                info!(
+                    model_id = %next_art.model_id,
+                    artifact_id = %next_art.id,
+                    path = %path.display(),
+                    "completed background prefetch"
+                );
+                deferred_backoff_until = None;
+                st.schedule_notify.notify_waiters();
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.starts_with("download cancelled") {
+                    if st.shutting_down.load(Ordering::Relaxed) {
+                        break;
+                    }
+                } else if msg.starts_with("prefetch deferred")
+                    || msg.starts_with("prefetch skipped")
+                    || msg.starts_with("skipped:insufficient_disk")
+                {
+                    info!(artifact_id = %next_art.id, reason = %msg, "background prefetch deferred");
+                    deferred_backoff_until = Some(Instant::now() + Duration::from_secs(30));
+                } else {
+                    warn!(artifact_id = %next_art.id, error = %msg, "background prefetch failed; will retry later");
+                    deferred_backoff_until = Some(Instant::now() + Duration::from_secs(60));
+                }
+            }
+        }
     }
 }
 
@@ -1756,5 +1977,66 @@ mod tests {
         ];
         let wu_art = select_next_work_unit(&cfgs2, &tasks, &[], &HashSet::new(), None, Some("art1"), 3).unwrap();
         assert_eq!(wu_art.config_id, "c_art1_intel");
+
+        // Cache-aware scheduling: when old_s2's artifact IS already cached on disk and new_s1 is NOT,
+        // finish old_s2 Stage 2 before evicting/downloading new_s1 (at equal priority)
+        let mut cached = HashSet::new();
+        cached.insert("art1".to_string());
+        let wu_cached = select_next_work_unit(&cfgs, &tasks, &[], &cached, None, None, 3).unwrap();
+        assert_eq!(wu_cached.config_id, "old_s2", "cached Stage-2 config should finish before uncached equal-prio peer");
+
+        // Explicit high priority (--priority high) still preempts cached Stage-2 work!
+        let cfgs_prio = vec![
+            mk_cfg("old_s2", "art1", HardwareTarget::GpuNvidia, 2, ConfigStatus::PassedL1, 100),
+            mk_cfg("urgent_s1", "art2", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 200),
+        ];
+        let wu_urgent = select_next_work_unit(&cfgs_prio, &tasks, &[], &cached, None, None, 3).unwrap();
+        assert_eq!(wu_urgent.config_id, "urgent_s1", "explicit high priority must preempt cached Stage-2");
+    }
+
+    #[test]
+    fn prefetch_selector_respects_order_and_lookahead_cap() {
+        let cfgs = vec![
+            mk_cfg("c1", "art1", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 100),
+            mk_cfg("c2", "art2", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 100),
+            mk_cfg("c3", "art3", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 100),
+            mk_cfg("c4", "art4", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 100),
+        ];
+        let mut cached = HashSet::new();
+        cached.insert("art1".to_string());
+
+        // While art1 is active, prefetch art2 (X+1)
+        assert_eq!(
+            select_next_prefetch_artifact(&cfgs, &cached, Some("art1"), 2).as_deref(),
+            Some("art2")
+        );
+
+        // Once art2 is cached, prefetch art3 (X+2)
+        cached.insert("art2".to_string());
+        assert_eq!(
+            select_next_prefetch_artifact(&cfgs, &cached, Some("art1"), 2).as_deref(),
+            Some("art3")
+        );
+
+        // Once art2 and art3 are both cached, hit max_prefetch_models=2 cap -> None!
+        cached.insert("art3".to_string());
+        assert_eq!(
+            select_next_prefetch_artifact(&cfgs, &cached, Some("art1"), 2),
+            None
+        );
+
+        // Verify execution order and prefetch order agree on FIFO created_at even when artifact_id hashes sort oppositely
+        let mut c_early = mk_cfg("c_early", "zzz-early", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 100);
+        c_early.created_at = "2026-01-01T00:00:01Z".into();
+        let mut c_late = mk_cfg("c_late", "aaa-late", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 100);
+        c_late.created_at = "2026-01-01T00:00:02Z".into();
+        let tasks = vec![mk_task("A01", TaskLevel::L1)];
+        let fifo_cfgs = vec![c_late, c_early];
+        let wu = select_next_work_unit(&fifo_cfgs, &tasks, &[], &HashSet::new(), None, None, 3).unwrap();
+        assert_eq!(wu.config_id, "c_early");
+        assert_eq!(
+            select_next_prefetch_artifact(&fifo_cfgs, &HashSet::new(), None, 2).as_deref(),
+            Some("zzz-early")
+        );
     }
 }

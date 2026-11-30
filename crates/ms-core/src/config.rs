@@ -21,8 +21,18 @@ pub struct MsConfig {
     pub allow_root_fs: bool,
 
     // Storage caps & automatic disk hygiene
+    /// Maximum model cache size in GiB (`0` = adaptive: min(50% of headroom above reserve, 200 GiB)).
     pub max_model_cache_gb: u64,
+    /// Minimum free disk reserve in GiB (combined with `min_free_disk_pct` via max(), floor 15 GiB).
     pub min_free_disk_gb: u64,
+    /// Minimum free disk reserve as a percentage of total filesystem size (default: 10%).
+    pub min_free_disk_pct: u8,
+    /// Maximum number of upcoming models to prefetch in background while the current model qualifies.
+    pub max_prefetch_models: usize,
+    /// Whether background prefetch is allowed while a pure-CPU or iGPU run is active.
+    pub prefetch_during_cpu_runs: bool,
+    /// Parallel HTTP Range chunk streams per large (>= 64 MiB) model download.
+    pub download_concurrency: usize,
     pub max_runs_storage_gb: u64,
     pub min_docker_free_gb: u64,
     pub max_log_bytes: u64,
@@ -76,8 +86,12 @@ impl Default for MsConfig {
             idle_timeout_secs: 4 * 3600,
             allow_root_fs: false,
 
-            max_model_cache_gb: 100,
-            min_free_disk_gb: 40,
+            max_model_cache_gb: 0,
+            min_free_disk_gb: 20,
+            min_free_disk_pct: 10,
+            max_prefetch_models: 2,
+            prefetch_during_cpu_runs: false,
+            download_concurrency: 4,
             max_runs_storage_gb: 10,
             min_docker_free_gb: 3,
             max_log_bytes: 64 * 1024 * 1024,
