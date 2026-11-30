@@ -626,8 +626,10 @@ mod tests {
             let _ = axum::serve(listener, mock_app).await;
         });
 
-        // Create temporary fixture & data root on /home (outside /)
-        let tmp = tempfile::tempdir_in(ms_core::config::home_dir().join(".cache")).unwrap();
+        // Create temporary fixture & data root under $HOME/.cache (ensuring dir exists on clean runners)
+        let cache_dir = ms_core::config::home_dir().join(".cache");
+        fs::create_dir_all(&cache_dir).unwrap();
+        let tmp = tempfile::tempdir_in(&cache_dir).unwrap();
         let fixture_dir = tmp.path().join("fixture");
         fs::create_dir_all(fixture_dir.join("repo/src")).unwrap();
         fs::create_dir_all(fixture_dir.join("hidden")).unwrap();
