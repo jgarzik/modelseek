@@ -109,6 +109,7 @@ struct ProxyState {
     acc: Mutex<ProxyAccumulator>,
     loop_aborted: AtomicBool,
     loop_abort_notify: Arc<Notify>,
+    cancel_notify: Arc<Notify>,
     on_turn: Option<TurnCallback>,
 }
 
@@ -157,6 +158,7 @@ impl RunProxyHandle {
             .build()?;
 
         let loop_abort_notify = Arc::new(Notify::new());
+        let cancel_notify = Arc::new(Notify::new());
         let state = Arc::new(ProxyState {
             run_id,
             upstream_base: upstream_base.trim_end_matches('/').to_string(),
@@ -169,6 +171,7 @@ impl RunProxyHandle {
             acc: Mutex::new(ProxyAccumulator::default()),
             loop_aborted: AtomicBool::new(false),
             loop_abort_notify: loop_abort_notify.clone(),
+            cancel_notify,
             on_turn,
         });
 
@@ -200,11 +203,12 @@ impl RunProxyHandle {
     }
 
     pub async fn stop_and_summarize(mut self) -> ProxySummary {
+        self.state.cancel_notify.notify_waiters();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
         if let Some(jh) = self.join_handle.take() {
-            let _ = jh.await;
+            let _ = tokio::time::timeout(std::time::Duration::from_millis(500), jh).await;
         }
         let _ = fs::remove_file(&self.sock_path);
         let acc = self.state.acc.lock().unwrap();
@@ -227,10 +231,91 @@ impl RunProxyHandle {
 
 impl Drop for RunProxyHandle {
     fn drop(&mut self) {
+        self.state.cancel_notify.notify_waiters();
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(());
         }
         let _ = fs::remove_file(&self.sock_path);
+    }
+}
+
+/// Detect OpenCode's background UI session-title generator request (no tools, system prompt
+/// asking to generate a short title). Short-circuiting this in the proxy prevents reasoning
+/// models from burning slot 0 on a 40K-token title thinking loop and starving the real
+/// coding turn.
+fn is_title_generator_request(val: &serde_json::Value, has_tools: bool) -> bool {
+    if has_tools {
+        return false;
+    }
+    let Some(msgs) = val.get("messages").and_then(|m| m.as_array()) else {
+        return false;
+    };
+    for m in msgs {
+        let role = m.get("role").and_then(|r| r.as_str()).unwrap_or("");
+        if role != "system" && role != "developer" {
+            continue;
+        }
+        let mut text = String::new();
+        if let Some(s) = m.get("content").and_then(|c| c.as_str()) {
+            text.push_str(s);
+        } else if let Some(parts) = m.get("content").and_then(|c| c.as_array()) {
+            for p in parts {
+                if let Some(s) = p.get("text").and_then(|t| t.as_str()) {
+                    text.push_str(s);
+                    text.push(' ');
+                }
+            }
+        }
+        let low = text.to_ascii_lowercase();
+        if low.contains("title generator") || low.contains("generate a title") {
+            return true;
+        }
+    }
+    false
+}
+
+fn synthetic_title_response(is_stream: bool, model: &str) -> Response {
+    if is_stream {
+        let c1 = serde_json::json!({
+            "id": "chatcmpl-ms-title",
+            "object": "chat.completion.chunk",
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": {"role": "assistant", "content": "Coding task"},
+                "finish_reason": serde_json::Value::Null
+            }]
+        });
+        let c2 = serde_json::json!({
+            "id": "chatcmpl-ms-title",
+            "object": "chat.completion.chunk",
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "delta": {},
+                "finish_reason": "stop"
+            }]
+        });
+        let body = format!("data: {c1}\n\ndata: {c2}\n\ndata: [DONE]\n\n");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static("content-type"),
+            HeaderValue::from_static("text/event-stream"),
+        );
+        (StatusCode::OK, headers, body).into_response()
+    } else {
+        let body = serde_json::json!({
+            "id": "chatcmpl-ms-title",
+            "object": "chat.completion",
+            "model": model,
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "Coding task"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 0, "completion_tokens": 2, "total_tokens": 2}
+        });
+        (StatusCode::OK, axum::Json(body)).into_response()
     }
 }
 
@@ -428,19 +513,27 @@ async fn handle_chat_completion(
     path_and_q: &str,
     body_bytes: Bytes,
 ) -> Response {
-    let seq_idx = st.seq_counter.fetch_add(1, Ordering::Relaxed);
-    let started_at_ms = Utc::now().timestamp_millis();
-    let t_start = Instant::now();
-
     let mut known_tools = HashSet::new();
     let mut is_stream = false;
     let outbound_body: Vec<u8> = match serde_json::from_slice::<serde_json::Value>(&body_bytes) {
         Ok(mut val) => {
+            let has_tools = val
+                .get("tools")
+                .and_then(|v| v.as_array())
+                .map(|a| !a.is_empty())
+                .unwrap_or(false);
+            is_stream = val
+                .get("stream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            if is_title_generator_request(&val, has_tools) {
+                let model = val
+                    .get("model")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("modelseek");
+                return synthetic_title_response(is_stream, model);
+            }
             if let Some(obj) = val.as_object_mut() {
-                is_stream = obj
-                    .get("stream")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
                 if let Some(tools) = obj.get("tools").and_then(|v| v.as_array()) {
                     for t in tools {
                         if let Some(name) = t
@@ -461,6 +554,11 @@ async fn handle_chat_completion(
                 if let Some(seed) = st.sampling.seed {
                     obj.insert("seed".to_string(), serde_json::json!(seed));
                 }
+                // Cap omitted max_tokens (matching opencode.json output limit) so a single
+                // runaway thinking loop cannot stall a run for hundreds of thousands of tokens.
+                if !obj.contains_key("max_tokens") && !obj.contains_key("max_completion_tokens") {
+                    obj.insert("max_tokens".to_string(), serde_json::json!(16_384));
+                }
                 if is_stream {
                     obj.entry("stream_options")
                         .or_insert_with(|| serde_json::json!({"include_usage": true}));
@@ -471,35 +569,44 @@ async fn handle_chat_completion(
         Err(_) => body_bytes.to_vec(),
     };
 
+    let seq_idx = st.seq_counter.fetch_add(1, Ordering::Relaxed);
+    let started_at_ms = Utc::now().timestamp_millis();
+    let t_start = Instant::now();
+
     let url = format!("{}{}", st.upstream_base, path_and_q);
-    let resp = match st
+    let send_fut = st
         .client
         .post(&url)
         .header("content-type", "application/json")
         .body(outbound_body)
-        .send()
-        .await
-    {
-        Ok(r) => r,
-        Err(e) => {
-            record_turn(
-                &st,
-                seq_idx,
-                started_at_ms,
-                502,
-                None,
-                t_start.elapsed().as_secs_f64() * 1000.0,
-                None,
-                None,
-                None,
-                None,
-                None,
-                &[],
-                "",
-                &known_tools,
-            )
-            .await;
-            return (StatusCode::BAD_GATEWAY, format!("upstream error: {e}")).into_response();
+        .send();
+    let resp = tokio::select! {
+        biased;
+        _ = st.cancel_notify.notified() => {
+            return (StatusCode::SERVICE_UNAVAILABLE, "proxy cancelled").into_response();
+        }
+        res = send_fut => match res {
+            Ok(r) => r,
+            Err(e) => {
+                record_turn(
+                    &st,
+                    seq_idx,
+                    started_at_ms,
+                    502,
+                    None,
+                    t_start.elapsed().as_secs_f64() * 1000.0,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    &[],
+                    "",
+                    &known_tools,
+                )
+                .await;
+                return (StatusCode::BAD_GATEWAY, format!("upstream error: {e}")).into_response();
+            }
         }
     };
 
@@ -519,7 +626,15 @@ async fn handle_chat_completion(
 
         tokio::spawn(async move {
             let mut parser = StreamParseState::default();
-            while let Some(item) = upstream_stream.next().await {
+            loop {
+                let next_item = tokio::select! {
+                    biased;
+                    _ = st_bg.cancel_notify.notified() => break,
+                    item = upstream_stream.next() => item,
+                };
+                let Some(item) = next_item else {
+                    break;
+                };
                 match item {
                     Ok(chunk) => {
                         parser.feed_bytes(&chunk);
@@ -1053,5 +1168,114 @@ mod tests {
         assert!(proxy.is_loop_aborted(), "3 consecutive reworded execute calls should abort");
         let sum = proxy.stop_and_summarize().await;
         assert!(sum.loop_aborted);
+    }
+
+    #[tokio::test]
+    async fn proxy_short_circuits_title_generator_and_caps_missing_max_tokens() {
+        let upstream_hits = Arc::new(AtomicU32::new(0));
+        let seen_max_tokens = Arc::new(Mutex::new(None::<u64>));
+        let hits_bg = upstream_hits.clone();
+        let max_bg = seen_max_tokens.clone();
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: Bytes| {
+                let hits = hits_bg.clone();
+                let max_t = max_bg.clone();
+                async move {
+                    hits.fetch_add(1, Ordering::Relaxed);
+                    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&body) {
+                        *max_t.lock().unwrap() = v.get("max_tokens").and_then(|x| x.as_u64());
+                    }
+                    let resp = serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": "done"}}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 5}
+                    });
+                    (StatusCode::OK, axum::Json(resp)).into_response()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { let _ = axum::serve(listener, mock_app).await; });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("proxy3.sock");
+        let proxy = RunProxyHandle::start(
+            "run-title".into(),
+            sock.clone(),
+            format!("http://{addr}"),
+            dir.path().join("trace3.jsonl"),
+            SamplingOverrides { temperature: None, top_p: None, seed: None },
+            LoopLimits::default(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 1. OpenCode title-generator request (no tools, system prompt mentions title generator)
+        let title_payload = serde_json::json!({
+            "model": "test",
+            "stream": true,
+            "messages": [
+                {"role": "system", "content": "You are a title generator. Output a short title."},
+                {"role": "user", "content": "Fix the bug in src/lib.rs"}
+            ]
+        });
+        {
+            let stream = UnixStream::connect(&sock).await.unwrap();
+            let io = TokioIo::new(stream);
+            let (mut sender, conn) = http1::handshake(io).await.unwrap();
+            tokio::spawn(async move { let _ = conn.await; });
+            let req = hyper::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(serde_json::to_vec(&title_payload).unwrap())))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let text = String::from_utf8_lossy(&body);
+            assert!(text.contains("data:") && text.contains("[DONE]"), "expected SSE response, got: {text}");
+        }
+        assert_eq!(
+            upstream_hits.load(Ordering::Relaxed),
+            0,
+            "OpenCode title-generator request must NOT hit upstream inference slot"
+        );
+
+        // 2. Real coding request with tools and omitted max_tokens -> hits upstream with default max_tokens cap
+        let coding_payload = serde_json::json!({
+            "model": "test",
+            "stream": false,
+            "tools": [{"type":"function","function":{"name":"shell"}}],
+            "messages": [{"role":"user","content":"Solve the task"}]
+        });
+        {
+            let stream = UnixStream::connect(&sock).await.unwrap();
+            let io = TokioIo::new(stream);
+            let (mut sender, conn) = http1::handshake(io).await.unwrap();
+            tokio::spawn(async move { let _ = conn.await; });
+            let req = hyper::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(serde_json::to_vec(&coding_payload).unwrap())))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            let _ = resp.into_body().collect().await.unwrap();
+        }
+        assert_eq!(upstream_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *seen_max_tokens.lock().unwrap(),
+            Some(16_384),
+            "omitted max_tokens should be capped to 16384 to prevent infinite thinking loops"
+        );
+
+        let sum = proxy.stop_and_summarize().await;
+        assert_eq!(sum.total_requests, 1, "title-gen must not pollute coding request count");
     }
 }
