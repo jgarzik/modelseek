@@ -1,4 +1,5 @@
 mod client;
+mod export;
 mod render;
 
 use anyhow::{Result, bail};
@@ -69,6 +70,44 @@ enum Cmd {
         /// Minimum seconds between repeated progress updates (e.g. downloads)
         #[arg(long, default_value_t = 5)]
         interval: u64,
+        /// Stay attached after all queued work finishes instead of exiting with the winner summary
+        #[arg(long)]
+        stay: bool,
+        /// Start/attach to msd even if it is currently stopped and idle
+        #[arg(long)]
+        wait: bool,
+    },
+    /// Show the winning (#1 ★) model, Pareto frontier, and next-step serving command (works offline)
+    Winner {
+        #[arg(long, default_value = "accuracy")]
+        sort: SortMode,
+        #[arg(long)]
+        hw: Option<HardwareTarget>,
+        #[arg(long, default_value = "text")]
+        format: String,
+    },
+    /// Output a standalone, portable Dockerfile to serve the winning (or specified) model (works offline)
+    Export {
+        /// Optional config ID (omit to export the #1 ★ winning configuration)
+        config_id: Option<String>,
+        /// Ranking mode used when selecting the default winner (accuracy|productivity|speed)
+        #[arg(long, default_value = "accuracy")]
+        sort: SortMode,
+        /// Optional hardware target filter when selecting the default winner
+        #[arg(long)]
+        hw: Option<HardwareTarget>,
+        /// HTTP port exposed by llama-server inside the container
+        #[arg(long, default_value_t = 8080)]
+        port: u16,
+        /// Concurrent inference slots (--parallel; default 1 matches qualified VRAM budget)
+        #[arg(long, default_value_t = 1)]
+        parallel: u32,
+        /// Custom OpenAI API model alias (defaults to the qualified model ID)
+        #[arg(long)]
+        alias: Option<String>,
+        /// Image tag used in header `docker build` / `docker run` comments
+        #[arg(long, default_value = "modelseek-serve")]
+        tag: String,
     },
     /// Inspect or manipulate the qualification queue
     Queue {
@@ -90,6 +129,9 @@ enum Cmd {
         level: Option<TaskLevel>,
         #[arg(long, default_value_t = true)]
         show_disqualified: bool,
+        /// Include the CONFIG ID column (useful for `msc export <config_id>`)
+        #[arg(long)]
+        ids: bool,
         #[arg(long, default_value = "table")]
         format: String,
     },
@@ -306,36 +348,236 @@ async fn main() -> Result<()> {
             println!("Run `msc watch` or `msc status` to follow progress.");
         }
         Cmd::Status => {
+            let winner = load_winner_summary(&cfg, SortMode::Accuracy, None).ok().flatten();
             if client.is_daemon_running().await {
                 let st: StatusResponse = client.get_json("/v1/status").await?;
-                render::print_status(&st);
+                render::print_status(&st, winner.as_ref());
             } else {
                 let st = offline_status(&cfg)?;
-                render::print_status(&st);
+                render::print_status(&st, winner.as_ref());
             }
         }
-        Cmd::Watch { interval } => {
-            client.ensure_daemon().await?;
-            println!("Watching msd live events (Ctrl+C to detach)...");
+        Cmd::Winner { sort, hw, format } => {
+            let Some(winner) = load_winner_summary(&cfg, sort, hw)? else {
+                println!("No qualified winner yet. Run `msc leaderboard` to inspect runs.");
+                return Ok(());
+            };
+            render::print_winner(&winner, &format);
+        }
+        Cmd::Export {
+            config_id,
+            sort,
+            hw,
+            port,
+            parallel,
+            alias,
+            tag,
+        } => {
+            if !cfg.db_path().exists() {
+                bail!(
+                    "no modelseek database found at {}; qualify at least one model first",
+                    cfg.db_path().display()
+                );
+            }
+            let conn = db_ro::open_readonly(&cfg.db_path())?;
+            let all_cfgs = db_ro::list_configs(&conn)?;
+            let tasks = db_ro::list_tasks(&conn)?;
+            let runs = db_ro::list_runs(
+                &conn,
+                &RunsQuery {
+                    model_id: None,
+                    config_id: None,
+                    status: None,
+                    level: None,
+                    limit: None,
+                },
+            )?;
+            let mut filtered_cfgs = all_cfgs.clone();
+            if let Some(h) = hw {
+                filtered_cfgs.retain(|c| c.device == h);
+            }
+            let (_, qualified, disqualified) = score_configs(
+                &filtered_cfgs,
+                &tasks,
+                &runs,
+                cfg.l1_min_pass_rate,
+                sort,
+            );
+
+            let (target_cfg, scored_opt) = if let Some(ref cid) = config_id {
+                let found = all_cfgs
+                    .iter()
+                    .find(|c| c.id == *cid || c.id.starts_with(cid.as_str()))
+                    .cloned()
+                    .ok_or_else(|| anyhow::anyhow!("config '{cid}' not found (run `msc leaderboard --ids` to list IDs)"))?;
+                let sc = qualified
+                    .iter()
+                    .chain(disqualified.iter())
+                    .find(|s| s.config_id == found.id)
+                    .cloned();
+                (found, sc)
+            } else {
+                let champ = qualified.first().cloned().ok_or_else(|| {
+                    anyhow::anyhow!(
+                        "no qualified winning configuration found (pass an explicit config_id from `msc leaderboard --ids` to export anyway)"
+                    )
+                })?;
+                let found = all_cfgs
+                    .into_iter()
+                    .find(|c| c.id == champ.config_id)
+                    .ok_or_else(|| anyhow::anyhow!("winning config {} missing from DB", champ.config_id))?;
+                (found, Some(champ))
+            };
+
+            let artifact = db_ro::get_artifact(&conn, &target_cfg.artifact_id)?
+                .ok_or_else(|| anyhow::anyhow!("artifact {} missing from DB", target_cfg.artifact_id))?;
+            let hw_profile = db_ro::get_latest_hw_profile(&conn)?;
+            let opts = export::ExportOptions {
+                port,
+                parallel,
+                alias,
+                image_tag: tag,
+            };
+            let dockerfile = export::render_dockerfile(
+                &cfg,
+                &target_cfg,
+                &artifact,
+                scored_opt.as_ref(),
+                hw_profile.as_ref(),
+                &opts,
+            )?;
+            print!("{dockerfile}");
+        }
+        Cmd::Watch {
+            interval,
+            stay,
+            wait,
+        } => {
+            if !client.is_daemon_running().await {
+                if !wait {
+                    let st = offline_status(&cfg)?;
+                    let winner = load_winner_summary(&cfg, SortMode::Accuracy, None).ok().flatten();
+                    render::print_status(&st, winner.as_ref());
+                    if winner.is_some() {
+                        render::print_completion_banner(winner.as_ref());
+                    }
+                    return Ok(());
+                }
+                client.ensure_daemon().await?;
+            }
+
+            let stay_attached = stay || wait;
             let mut fmt = render::WatchFormatter::new(interval);
-            client
-                .stream_sse("/v1/events", |ev_name, data| {
-                    if ev_name == "snapshot" {
-                        if let Ok(snap) = serde_json::from_str::<LiveSnapshot>(data) {
-                            fmt.record_snapshot(snap.last_activity_ms, &snap.phase);
-                            println!(
-                                "[snapshot] pid={} phase={}",
-                                snap.daemon_pid,
-                                render::format_phase(&snap.phase)
-                            );
+
+            loop {
+                let mut saw_idle_transition = false;
+                let mut saw_snapshot_idle = false;
+                if stay_attached {
+                    println!("Watching msd live events (Ctrl+C to detach)...");
+                } else {
+                    println!("Watching msd live events (Ctrl+C to detach; exits automatically when queue drains)...");
+                }
+
+                let sse_res = client
+                    .stream_sse("/v1/events", |ev_name, data| {
+                        if ev_name == "snapshot" {
+                            if let Ok(snap) = serde_json::from_str::<LiveSnapshot>(data) {
+                                fmt.record_snapshot(snap.last_activity_ms, &snap.phase);
+                                println!(
+                                    "[snapshot] pid={} phase={}",
+                                    snap.daemon_pid,
+                                    render::format_phase(&snap.phase)
+                                );
+                                if let Some(ref pf) = snap.prefetch {
+                                    let pct = if pf.bytes_total > 0 {
+                                        (pf.bytes_done as f64 / pf.bytes_total as f64) * 100.0
+                                    } else {
+                                        0.0
+                                    };
+                                    println!(
+                                        "[prefetch] {} {:.1}% ({:.2}/{:.2} GiB @ {:.1} MiB/s)",
+                                        pf.filename,
+                                        pct,
+                                        pf.bytes_done as f64 / (1024.0 * 1024.0 * 1024.0),
+                                        pf.bytes_total as f64 / (1024.0 * 1024.0 * 1024.0),
+                                        pf.bytes_per_sec / (1024.0 * 1024.0)
+                                    );
+                                }
+                                if matches!(snap.phase, ms_core::ActivePhase::Idle { .. })
+                                    && !stay_attached
+                                {
+                                    saw_snapshot_idle = true;
+                                    return false;
+                                }
+                            }
+                        } else if let Ok(dev) = serde_json::from_str::<DaemonEvent>(data) {
+                            if let Some(line) = fmt.format_event(&dev) {
+                                println!("{line}");
+                            }
+                            if matches!(
+                                dev,
+                                DaemonEvent::PhaseChanged {
+                                    phase: ms_core::ActivePhase::Idle { .. },
+                                    ..
+                                }
+                            ) {
+                                saw_idle_transition = true;
+                                if !stay_attached {
+                                    return false;
+                                }
+                                if let Ok(st_ro) = offline_status(&cfg)
+                                    && st_ro.queue.resolving_models == 0
+                                    && st_ro.queue.queued_configs == 0
+                                    && st_ro.queue.active_configs == 0
+                                {
+                                    let w = load_winner_summary(&cfg, SortMode::Accuracy, None)
+                                        .ok()
+                                        .flatten();
+                                    render::print_completion_banner(w.as_ref());
+                                }
+                            }
                         }
-                    } else if let Ok(dev) = serde_json::from_str::<DaemonEvent>(data)
-                        && let Some(line) = fmt.format_event(&dev) {
-                            println!("{line}");
-                        }
-                    true
-                })
-                .await?;
+                        true
+                    })
+                    .await;
+
+                // Check whether the queue is actually drained
+                let st_now = if client.is_daemon_running().await {
+                    client.get_json::<StatusResponse>("/v1/status").await.ok()
+                } else {
+                    offline_status(&cfg).ok()
+                };
+                let drained = st_now
+                    .as_ref()
+                    .map(|s| {
+                        s.queue.resolving_models == 0
+                            && s.queue.queued_configs == 0
+                            && s.queue.active_configs == 0
+                    })
+                    .unwrap_or(true);
+
+                if (saw_idle_transition || saw_snapshot_idle) && drained {
+                    let winner = load_winner_summary(&cfg, SortMode::Accuracy, None).ok().flatten();
+                    render::print_completion_banner(winner.as_ref());
+                    if !stay_attached {
+                        return Ok(());
+                    }
+                } else if !client.is_daemon_running().await {
+                    // Clean SSE EOF because daemon idled out and shut down
+                    let winner = load_winner_summary(&cfg, SortMode::Accuracy, None).ok().flatten();
+                    render::print_completion_banner(winner.as_ref());
+                    return Ok(());
+                } else if !stay_attached && (saw_idle_transition || saw_snapshot_idle) && !drained {
+                    // Transient idle while a model is still resolving; re-attach briefly
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    continue;
+                }
+
+                sse_res?;
+                if !stay_attached {
+                    return Ok(());
+                }
+            }
         }
         Cmd::Queue { action } => match action {
             None | Some(QueueCmd::List { .. }) => {
@@ -431,6 +673,7 @@ async fn main() -> Result<()> {
             hw,
             level,
             show_disqualified,
+            ids,
             format,
         } => {
             let lb: LeaderboardResponse = if client.is_daemon_running().await {
@@ -483,7 +726,7 @@ async fn main() -> Result<()> {
                     disqualified: vec![],
                 }
             };
-            render::print_leaderboard(&lb, &format);
+            render::print_leaderboard(&lb, &format, ids);
         }
         Cmd::Runs {
             model,
@@ -838,4 +1081,57 @@ fn offline_status(cfg: &MsConfig) -> Result<StatusResponse> {
         champion: qualified.into_iter().next(),
         active_run_id: None,
     })
+}
+
+fn load_winner_summary(
+    cfg: &MsConfig,
+    sort: SortMode,
+    hw: Option<HardwareTarget>,
+) -> Result<Option<render::WinnerSummary>> {
+    if !cfg.db_path().exists() {
+        return Ok(None);
+    }
+    let conn = db_ro::open_readonly(&cfg.db_path())?;
+    let mut cfgs = db_ro::list_configs(&conn)?;
+    if let Some(h) = hw {
+        cfgs.retain(|c| c.device == h);
+    }
+    let tasks = db_ro::list_tasks(&conn)?;
+    let runs = db_ro::list_runs(
+        &conn,
+        &RunsQuery {
+            model_id: None,
+            config_id: None,
+            status: None,
+            level: None,
+            limit: None,
+        },
+    )?;
+    let (_, qualified, _) = score_configs(&cfgs, &tasks, &runs, cfg.l1_min_pass_rate, sort);
+    let mut iter = qualified.into_iter();
+    let Some(champion) = iter.next() else {
+        return Ok(None);
+    };
+    let pareto_other: Vec<_> = iter.filter(|s| s.is_pareto).collect();
+    let mut hf_repo = None;
+    let mut filename = None;
+    let mut cached_path = None;
+    if let Some(cfg_rec) = cfgs.iter().find(|c| c.id == champion.config_id)
+        && let Ok(Some(art)) = db_ro::get_artifact(&conn, &cfg_rec.artifact_id)
+    {
+        hf_repo = Some(art.hf_repo);
+        filename = Some(art.filename);
+        if let Some(lp) = art.local_path
+            && std::path::Path::new(&lp).exists()
+        {
+            cached_path = Some(lp);
+        }
+    }
+    Ok(Some(render::WinnerSummary {
+        champion,
+        pareto_other,
+        hf_repo,
+        filename,
+        cached_path,
+    }))
 }

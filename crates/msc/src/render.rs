@@ -3,9 +3,20 @@ use ms_core::ipc::{
     HwResponse, InspectRunResponse, LeaderboardResponse, QuantCliffResponse, QueueResponse,
     StatusResponse,
 };
+use ms_core::scoring::ConfigScore;
 use ms_core::types::{ActivePhase, DaemonEvent, LogEvent, RunRecord};
+use serde::Serialize;
 
 const GIB: f64 = (1024 * 1024 * 1024) as f64;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WinnerSummary {
+    pub champion: ConfigScore,
+    pub pareto_other: Vec<ConfigScore>,
+    pub hf_repo: Option<String>,
+    pub filename: Option<String>,
+    pub cached_path: Option<String>,
+}
 
 pub fn print_hw(resp: &HwResponse) {
     let p = &resp.profile;
@@ -110,7 +121,7 @@ pub fn format_phase(phase: &ActivePhase) -> String {
     }
 }
 
-pub fn print_status(st: &StatusResponse) {
+pub fn print_status(st: &StatusResponse, winner: Option<&WinnerSummary>) {
     if st.daemon_running {
         if let Some(ref snap) = st.snapshot {
             println!(
@@ -157,15 +168,123 @@ pub fn print_status(st: &StatusResponse) {
     );
     if let Some(ref c) = st.champion {
         println!(
-            "champion: {} {} {} | ctx={}K | w-score={:.1}% | dec={:.1} t/s | pts/hr={:.1}",
+            "champion: {} {} {} | id={} | ctx={}K | w-score={:.1}% | dec={:.1} t/s | pts/hr={:.1}",
             c.display_name,
             c.quantization,
             c.device,
+            c.config_id,
             c.context_size / 1024,
             c.weighted_score_norm * 100.0,
             c.decode_tok_s,
             c.weighted_pts_per_hr
         );
+        if let Some(w) = winner {
+            if !w.pareto_other.is_empty() {
+                let others: Vec<String> = w
+                    .pareto_other
+                    .iter()
+                    .map(|p| {
+                        format!(
+                            "{} {} ({:.1}%, {:.1} t/s, id={})",
+                            p.display_name,
+                            p.quantization,
+                            p.weighted_score_norm * 100.0,
+                            p.decode_tok_s,
+                            p.config_id
+                        )
+                    })
+                    .collect();
+                println!("pareto: {}", others.join(" | "));
+            }
+            let queue_drained =
+                q.resolving_models == 0 && q.queued_configs == 0 && q.active_configs == 0;
+            if queue_drained {
+                if let Some(ref p) = w.cached_path {
+                    println!("cached: {p}");
+                }
+                println!("next: run `msc export > Dockerfile` to serve the winning model");
+            }
+        }
+    }
+}
+
+pub fn print_winner(w: &WinnerSummary, format: &str) {
+    if format == "json" {
+        println!("{}", serde_json::to_string_pretty(w).unwrap_or_default());
+        return;
+    }
+    let c = &w.champion;
+    let mem = c
+        .peak_vram_gib
+        .map(|v| format!("{v:.1} GiB VRAM"))
+        .or_else(|| c.peak_ram_gib.map(|v| format!("{v:.1} GiB RAM")))
+        .unwrap_or_else(|| "-".into());
+    let mut stages = vec![format!("L1 {}/{}", c.l1_passed, c.l1_total)];
+    if c.l2_attempted > 0 {
+        stages.push(format!("L2 {}/{}", c.l2_passed, c.l2_total));
+    }
+    if c.l3_attempted > 0 {
+        stages.push(format!("L3 {}/{}", c.l3_passed, c.l3_total));
+    }
+    println!(
+        "Winner (#1 ★): {} {} @ {} ({}K ctx)",
+        c.display_name,
+        c.quantization,
+        c.device,
+        c.context_size / 1024
+    );
+    println!("  config: {}", c.config_id);
+    println!(
+        "  score:  {:.1}%{} W-Score ({}) | dec {:.1} t/s | pre {:.0} t/s | {:.1} pts/hr | {}",
+        c.weighted_score_norm * 100.0,
+        if c.in_progress { "*" } else { "" },
+        stages.join(", "),
+        c.decode_tok_s,
+        c.prefill_tok_s,
+        c.weighted_pts_per_hr,
+        mem
+    );
+    if let (Some(repo), Some(file)) = (&w.hf_repo, &w.filename) {
+        if repo == "local" {
+            println!("  source: local ({file})");
+        } else {
+            println!("  source: {repo} ({file})");
+        }
+    }
+    if let Some(ref path) = w.cached_path {
+        println!("  cached: {path}");
+    }
+    if !w.pareto_other.is_empty() {
+        println!("Pareto frontier (also optimal):");
+        for p in &w.pareto_other {
+            println!(
+                "  ★ {} {} @ {} ({}K ctx) | {:.1}% | {:.1} t/s | id={}",
+                p.display_name,
+                p.quantization,
+                p.device,
+                p.context_size / 1024,
+                p.weighted_score_norm * 100.0,
+                p.decode_tok_s,
+                p.config_id
+            );
+        }
+    }
+    println!("Next:");
+    println!("  msc export > Dockerfile                  # export #1 winner");
+    if let Some(alt) = w.pareto_other.first() {
+        println!(
+            "  msc export {} > Dockerfile   # export Pareto alt ({})",
+            alt.config_id, alt.display_name
+        );
+    }
+}
+
+pub fn print_completion_banner(winner: Option<&WinnerSummary>) {
+    println!();
+    println!("=== Qualification Complete ===");
+    match winner {
+        Some(w) => print_winner(w, "text"),
+        None => println!("All queued work finished, but no configurations passed the L1 gate. Run `msc leaderboard` to inspect results."),
     }
 }
 
@@ -226,7 +345,7 @@ pub fn print_queue(q: &QueueResponse, show_all: bool) {
     }
 }
 
-pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str) {
+pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool) {
     match format {
         "json" => {
             println!("{}", serde_json::to_string_pretty(lb).unwrap_or_default());
@@ -323,10 +442,14 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str) {
     }
     let mut t = Table::new();
     t.load_preset(UTF8_FULL_CONDENSED);
-    t.set_header(vec![
-        "RANK", "PARETO", "CONFIG", "CTX", "L1", "L2", "L3", "W-SCORE", "DEC t/s", "PRE t/s",
-        "PTS/HR", "MEM",
+    let mut header = vec!["RANK", "PARETO"];
+    if show_ids {
+        header.push("ID");
+    }
+    header.extend([
+        "CONFIG", "CTX", "L1", "L2", "L3", "W-SCORE", "DEC t/s", "PRE t/s", "PTS/HR", "MEM",
     ]);
+    t.set_header(header);
     for (idx, s) in lb.qualified.iter().enumerate() {
         let star = if s.is_pareto { "★" } else { "" };
         let mem = s
@@ -339,9 +462,11 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str) {
             s.weighted_score_norm * 100.0,
             if s.in_progress { "*" } else { "" }
         );
-        t.add_row(vec![
-            (idx + 1).to_string(),
-            star.to_string(),
+        let mut row = vec![(idx + 1).to_string(), star.to_string()];
+        if show_ids {
+            row.push(s.config_id.clone());
+        }
+        row.extend([
             format!("{} {} {}", s.display_name, s.quantization, s.device),
             format!("{}K", s.context_size / 1024),
             format!("{}/{}", s.l1_passed, s.l1_total),
@@ -361,6 +486,7 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str) {
             format!("{:.1}", s.weighted_pts_per_hr),
             mem,
         ]);
+        t.add_row(row);
     }
     println!("{t}");
     if !lb.disqualified.is_empty() {
