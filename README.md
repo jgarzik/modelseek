@@ -95,11 +95,15 @@ docker build -f docker/llama-vulkan.Dockerfile -t modelseek/llama-vulkan:v1 .
 # Auto-pick the highest-resolution quant & max context that fits your hardware
 ./target/release/msc add Qwen/Qwen3-Coder-30B-A3B-Instruct --quant best
 
-# Stream live progress (downloads, turns, TTFT/tok/s, pass/fail)
+# Stream live progress (exits automatically with the winner summary when done)
 ./target/release/msc watch
 
-# Inspect the ranked leaderboard anytime (even mid-run or offline)
+# Inspect the winner or full ranked leaderboard anytime (works offline too)
+./target/release/msc winner
 ./target/release/msc leaderboard
+
+# Export a ready-to-run Dockerfile to serve your winning model continuously
+./target/release/msc export > Dockerfile
 ```
 
 ---
@@ -125,8 +129,14 @@ msc inspect <run_id>
 msc logs <run_id> --stream proxy
 msc logs --active -f
 
-# Export leaderboard as Markdown, JSON, or CSV
+# Export leaderboard as Markdown, JSON, or CSV (add --ids to show config IDs)
 msc leaderboard --sort productivity --format md
+msc leaderboard --ids
+
+# Show #1 winner + Pareto frontier, or export a portable serving Dockerfile
+msc winner
+msc export > Dockerfile
+msc export <config_id> --port 8080 --parallel 1 > Dockerfile
 
 # Reclaim cached model weights or old raw traces
 msc gc --models
