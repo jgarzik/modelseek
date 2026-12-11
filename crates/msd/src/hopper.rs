@@ -765,6 +765,17 @@ fn work_order(
         .then_with(|| a.artifact_id.cmp(&b.artifact_id))
 }
 
+/// Wait after `consecutive` failed run attempts in a row before the next: 5 s doubling to 5
+/// min. A run that fails before it starts (e.g. a DB error) is picked again at once otherwise,
+/// and the worker spins.
+fn run_error_backoff(consecutive: u32) -> Duration {
+    if consecutive == 0 {
+        return Duration::ZERO;
+    }
+    let secs = 5u64.saturating_mul(1u64 << (consecutive - 1).min(10));
+    Duration::from_secs(secs.min(300))
+}
+
 fn active_stage(c: &ConfigRecord) -> u32 {
     match c.status {
         ConfigStatus::PassedL1 => 2,
@@ -1446,6 +1457,7 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
     let mut warm_inf: Option<RunningInference> = None;
     let mut warm_stage: Option<u32> = None;
     let mut last_artifact_id: Option<String> = None;
+    let mut consecutive_run_errors: u32 = 0;
 
     loop {
         if st.shutting_down.load(Ordering::Relaxed) {
@@ -1714,16 +1726,25 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
             st.request_shutdown();
             break;
         }
-        if let Some(ref inf) = warm_inf
-            && let Err(e) =
-                execute_single_run(&st, &docker, inf, &cfg_rec, &task_rec, next_wu.repeat_idx).await
-        {
-            error!(
-                config_id = %cfg_rec.id,
-                task_id = %task_rec.id,
-                error = %e,
-                "run execution error"
-            );
+        let mut backoff = Duration::ZERO;
+        if let Some(ref inf) = warm_inf {
+            match execute_single_run(&st, &docker, inf, &cfg_rec, &task_rec, next_wu.repeat_idx)
+                .await
+            {
+                Ok(()) => consecutive_run_errors = 0,
+                Err(e) => {
+                    consecutive_run_errors = consecutive_run_errors.saturating_add(1);
+                    backoff = run_error_backoff(consecutive_run_errors);
+                    error!(
+                        config_id = %cfg_rec.id,
+                        task_id = %task_rec.id,
+                        error = %e,
+                        consecutive = consecutive_run_errors,
+                        retry_in_secs = backoff.as_secs(),
+                        "run execution error"
+                    );
+                }
+            }
         }
 
         st.run_in_progress.store(false, Ordering::SeqCst);
@@ -1766,6 +1787,14 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
             info!("drain requested; in-flight run finished, shutting down");
             st.request_shutdown();
             break;
+        }
+
+        // After a failed run attempt, wait before trying again (shutdown still wakes it).
+        if !backoff.is_zero() {
+            tokio::select! {
+                _ = st.shutdown_notify.notified() => break,
+                _ = tokio::time::sleep(backoff) => {},
+            }
         }
     }
 
@@ -2874,6 +2903,16 @@ mod tests {
             top_k: 1,
             margin: 0.15,
         }
+    }
+
+    #[test]
+    fn repeated_run_errors_back_off() {
+        assert_eq!(run_error_backoff(0), Duration::ZERO);
+        assert_eq!(run_error_backoff(1), Duration::from_secs(5));
+        assert_eq!(run_error_backoff(2), Duration::from_secs(10));
+        assert_eq!(run_error_backoff(4), Duration::from_secs(40));
+        assert_eq!(run_error_backoff(10), Duration::from_secs(300));
+        assert_eq!(run_error_backoff(u32::MAX), Duration::from_secs(300));
     }
 
     #[test]
