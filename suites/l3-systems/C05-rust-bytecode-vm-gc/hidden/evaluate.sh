@@ -6,7 +6,7 @@ H=$(cd "$(dirname "$0")" && pwd)
 # The code under test runs inside this grader, so never trust its exit code alone.
 # 1) Restore build control from canonical copies (no build scripts / cargo config).
 cp "$H/Cargo.toml" Cargo.toml
-rm -rf build.rs .cargo
+rm -rf build.rs .cargo rust-toolchain rust-toolchain.toml
 # 2) Hidden tests live in a separate integration-test crate using only the public API,
 #    so crate-local macro_rules! cannot shadow assert!/assert_eq!.
 mkdir -p tests
