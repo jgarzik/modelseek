@@ -945,8 +945,9 @@ pub struct TimeoutRerun {
     pub reopen_stage: u32,
 }
 
-/// Failed runs that timed out under the old plain wall clock (`budget_policy` unset), per
-/// config, where re-running them on the normalized clock could change the outcome:
+/// Failed runs that timed out under an older time rule (`budget_policy` unset = the plain wall
+/// clock, or an earlier normalized-clock version than [`crate::budget::POLICY`]), per config,
+/// where re-running them on the normalized clock could change the outcome:
 /// - configs still in progress, or Completed at Stage 3: their score can change;
 /// - Pruned, or Completed at Stage 2: only if counting those timeouts as passes would clear
 ///   the Stage-2 gate (top-K or within the margin of the leader);
@@ -982,7 +983,7 @@ pub fn timed_out_reruns(
             .filter(|r| {
                 r.config_id == c.id
                     && r.status == RunStatus::Timeout
-                    && r.budget_policy.is_none()
+                    && r.budget_policy.as_deref() != Some(crate::budget::POLICY)
                     && r.passed != Some(true)
                     && level.contains_key(r.task_id.as_str())
             })
@@ -1070,7 +1071,7 @@ pub fn timed_out_reruns(
     out
 }
 
-/// Re-run failed runs that timed out under the old wall clock where the outcome could change
+/// Re-run failed runs that timed out under an older time rule where the outcome could change
 /// (see [`timed_out_reruns`]): archive them as superseded and re-open their configs. Run at
 /// startup after suite sync and retro-promotion. Idempotent: re-runs record the new policy.
 pub async fn rerun_old_clock_timeouts(
@@ -1120,7 +1121,10 @@ pub async fn rerun_old_clock_timeouts(
         let n = db
             .supersede_runs(
                 r.run_ids.clone(),
-                "timed out under the old wall clock; re-run on the normalized clock".into(),
+                format!(
+                    "timed out under an older time rule; re-run under {}",
+                    crate::budget::POLICY
+                ),
                 Some(crate::db::Reopen {
                     config_id: r.config_id.clone(),
                     model_id: r.model_id.clone(),
@@ -1133,7 +1137,7 @@ pub async fn rerun_old_clock_timeouts(
             config_id = %r.config_id,
             runs = n,
             stage = r.reopen_stage,
-            "re-running runs that timed out under the old wall clock"
+            "re-running runs that timed out under an older time rule"
         );
         total += n;
     }
@@ -2979,7 +2983,7 @@ mod tests {
         runs.push(old_timeout("run3", "C01"));
         // A timeout under the new clock, and an old timeout that still passed: not re-run.
         let mut new_clock = old_timeout("best", "C01");
-        new_clock.budget_policy = Some("normalized-v1".into());
+        new_clock.budget_policy = Some(crate::budget::POLICY.into());
         runs.push(new_clock);
         let mut passed_anyway = old_timeout("best", "B03");
         passed_anyway.passed = Some(true);
@@ -3023,6 +3027,27 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn timeouts_under_an_older_clock_policy_rerun_too() {
+        // normalized-v1 overcharged queued calls: its timeouts are stale like the old clock's.
+        let tasks = suite(true);
+        let cfgs = vec![mk_cfg(
+            "v1",
+            "a1",
+            HardwareTarget::GpuNvidia,
+            3,
+            ConfigStatus::PassedL2,
+            100,
+        )];
+        let mut runs = runs_for("v1", 4);
+        let mut t = old_timeout("v1", "C01");
+        t.budget_policy = Some("normalized-v1".into());
+        runs.push(t);
+        let got = timed_out_reruns(&cfgs, &tasks, &runs, &no_holds(), &[], &rerun_rules());
+        assert_eq!(got.len(), 1, "{got:?}");
+        assert_eq!(got[0].run_ids, vec!["run-v1-C01".to_string()]);
     }
 
     #[test]
