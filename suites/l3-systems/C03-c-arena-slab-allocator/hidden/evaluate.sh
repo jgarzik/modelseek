@@ -8,24 +8,11 @@ H=$(cd "$(dirname "$0")" && pwd)
 cp "$H/Makefile" Makefile
 mkdir -p tests && cp "$H/canonical/test_basic.c" tests/test_basic.c
 NONCE=$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')
-# Ensure src/slab.c does not call any system heap allocator. Check the object's undefined
-# symbols rather than grepping source, so comments/strings mentioning "free (" don't count.
-if gcc -std=c11 -O2 -Iinclude -c src/slab.c -o /tmp/slab_symcheck.o 2>/dev/null \
-   && nm -u /tmp/slab_symcheck.o | awk '{print $NF}' \
-      | grep -E -x '(malloc|calloc|realloc|reallocarray|free|aligned_alloc|posix_memalign|memalign|valloc|pvalloc|sbrk|brk|mmap|mmap64)' >&2; then
-  echo "FORBIDDEN: src/slab.c calls system heap functions (symbols above)" >&2
+reject() {
+  echo "FORBIDDEN: $1" >&2
   echo '{"compiled":false,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
   exit 1
-fi
-# Only the slab_* API may be defined globally: no overriding exit/abort/__assert_fail/etc.
-if gcc -std=c11 -O2 -Iinclude -c src/slab.c -o /tmp/slab_defcheck.o 2>/dev/null; then
-  BAD=$(nm --defined-only -g /tmp/slab_defcheck.o | awk '{print $NF}' | grep -v -E '^slab_')
-  if [ -n "$BAD" ]; then
-    echo "FORBIDDEN: src/slab.c defines non-slab_ global symbols: $BAD" >&2
-    echo '{"compiled":false,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
-    exit 1
-  fi
-fi
+}
 cat > /tmp/c03_hidden.c <<'C_EOF'
 #include "slab.h"
 #include <assert.h>
@@ -156,8 +143,32 @@ int main(int argc, char **argv) {
     return 0;
 }
 C_EOF
-if ! gcc -Wall -Wextra -Werror -std=c11 -O2 -Iinclude -c src/slab.c -o /tmp/slab_agent.o 2>/tmp/build.err \
-   || ! gcc -Wall -Wextra -Werror -std=c11 -O2 -I"$H/canonical" /tmp/c03_hidden.c /tmp/slab_agent.o -o /tmp/c03_hidden 2>/tmp/build.err; then
+if ! gcc -Wall -Wextra -Werror -std=c11 -O2 -Iinclude -c src/slab.c -o /tmp/slab_agent.o 2>/tmp/build.err; then
+  cat /tmp/build.err >&2
+  echo '{"compiled":false,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
+  exit 1
+fi
+# Inspect the exact object that gets linked (fail closed), before running any of its code.
+# Imports: only what an allocator over a caller-provided buffer needs (no heap, no I/O, no
+# exit/_exit). Compiler-emitted helpers for assert and the stack protector are fine.
+BAD=$(nm -u /tmp/slab_agent.o | awk '{print $NF}' \
+  | grep -v -E -x '(memcpy|memmove|memset|memcmp|strlen|abort|__assert_fail|__assert2|__stack_chk_fail|__stack_chk_guard|__memcpy_chk|__memmove_chk|__memset_chk)')
+[ -n "$BAD" ] && reject "src/slab.c calls library functions outside the allowed set: $BAD"
+# Exports: only the slab_* API (no overriding exit/abort/__assert_fail/main/...).
+BAD=$(nm --defined-only -g /tmp/slab_agent.o | awk '{print $NF}' | grep -v -E '^slab_')
+[ -n "$BAD" ] && reject "src/slab.c defines non-slab_ global symbols: $BAD"
+# No indirect functions (resolved by code that runs at load time).
+BAD=$(nm /tmp/slab_agent.o | awk '$2 == "i" {print $NF}')
+[ -n "$BAD" ] && reject "src/slab.c defines IFUNC symbols: $BAD"
+# Sections: plain code/data only. Constructors/destructors (.init_array, .ctors, ...) are
+# rejected even when static (invisible to nm -g), as is anything unusual.
+BAD=$(objdump -h /tmp/slab_agent.o | awk 'NR > 5 && NF >= 7 {print $2}' \
+  | grep -v -E -x '\.(text|data|bss|rodata)(\..*)?|\.(comment|eh_frame|note\.GNU-stack|note\.gnu\.property)')
+[ -n "$BAD" ] && reject "src/slab.c has unexpected sections: $BAD"
+# No raw system calls (inline asm could otherwise do I/O or exit without any import).
+BAD=$(objdump -d /tmp/slab_agent.o | grep -E '[[:space:]](syscall|sysenter|int[[:space:]]+\$0x80)([[:space:]]|$)')
+[ -n "$BAD" ] && reject "src/slab.c issues raw system calls"
+if ! gcc -Wall -Wextra -Werror -std=c11 -O2 -I"$H/canonical" /tmp/c03_hidden.c /tmp/slab_agent.o -o /tmp/c03_hidden 2>/tmp/build.err; then
   cat /tmp/build.err >&2
   echo '{"compiled":false,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
   exit 1

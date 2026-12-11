@@ -450,7 +450,7 @@ async fn post_add_suite(
     Json(req): Json<ms_core::AddSuiteRequest>,
 ) -> Result<Json<SuitesResponse>, ApiError> {
     st.touch_activity();
-    let tasks = suites::add_external_suite(std::path::Path::new(&req.path), &st.db)
+    let tasks = suites::add_external_suite(&st.cfg, std::path::Path::new(&req.path), &st.db)
         .await
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
     Ok(Json(SuitesResponse {

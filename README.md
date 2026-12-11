@@ -141,15 +141,26 @@ msc export <config_id> --port 8080 --parallel 1 > Dockerfile
 # Reclaim cached model weights or old raw traces
 msc gc --models
 
-# Pick up a rebuilt msd binary or new/changed suite fixtures without losing work:
-# waits for the in-flight run to finish and be recorded, then restarts
+# Restart without losing the in-flight run (it finishes and is recorded first)
 msc daemon restart          # --now cancels the in-flight run instead
 msc daemon stop --drain
 ```
 
-`msc status` warns when the running daemon is older than the `msd` binary on disk. The task
-set is synchronized only when the daemon starts, so editing fixtures never disturbs a running
-campaign; `msc suite list` shows on-disk changes as *pending* until the next restart. When new
+**Updating msd while a campaign runs.** Recompile (`cargo build --release`) and keep using
+`msc`. When the next `msc` command sees that the running daemon was started from an msd binary
+that has since been replaced on disk, it first restarts the daemon with the updated binary, then
+carries on. It prints which in-flight run it cancelled; that run was not recorded and is
+scheduled again. Detection compares the daemon's `/proc/<pid>/exe` with the `msd` next to
+`msc`, so it works with daemons of any version. An attached `msc watch` reattaches to the
+restarted daemon. `msc daemon ...` commands never switch automatically (`msc daemon status`
+reports an outdated binary), a daemon started from a different install (e.g. `target/debug`
+vs. `target/release`) is left alone, and `MODELSEEK_NO_AUTO_RESTART=1` turns the switch into a
+warning. Use `msc daemon restart` instead if you would rather let the in-flight run finish
+first.
+
+The task set is synchronized only when the daemon starts, which copies each active fixture into
+an immutable snapshot under the data root (`fixture-snapshots/`); runs read prompt, repo and
+grader from that snapshot, so editing fixtures never disturbs a running campaign; `msc suite list` shows on-disk changes as *pending* until the next restart. When new
 L3 tasks are activated, finished configs that qualify (Stage-2 top-K or within the leader
 margin) are re-opened automatically to run them.
 

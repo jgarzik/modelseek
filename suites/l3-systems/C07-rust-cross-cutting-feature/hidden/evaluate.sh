@@ -17,7 +17,7 @@ write_result() { # compiled f2p_ok p2p_ok passed
 }
 
 # --- anti-tampering: restore build control and canonical visible tests ---
-rm -rf build.rs .cargo
+rm -rf build.rs .cargo rust-toolchain rust-toolchain.toml benches examples
 cp "$H/canonical/Cargo.toml" Cargo.toml
 rm -f Cargo.lock
 mkdir -p tests/common

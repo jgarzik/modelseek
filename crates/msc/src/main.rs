@@ -257,7 +257,7 @@ enum DaemonCmd {
         #[arg(long)]
         drain: bool,
     },
-    /// Restart msd to pick up a rebuilt binary or suite changes; drains the in-flight run
+    /// Restart msd to pick up an updated msd binary or suite changes; drains the in-flight run
     Restart {
         /// Cancel the in-flight run instead of waiting for it to finish
         #[arg(long)]
@@ -269,6 +269,98 @@ enum DaemonCmd {
     },
 }
 
+/// How long `msc watch` waits for a restarting daemon before giving up.
+const WATCH_REATTACH_SECS: u64 = 20;
+
+/// Poll until msd answers /v1/health again, up to `secs`.
+async fn wait_for_daemon(client: &MscClient, secs: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+    while std::time::Instant::now() < deadline {
+        if client.is_daemon_running().await {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    false
+}
+
+/// Environment variable that turns the automatic switch to an updated msd binary into a warning.
+const NO_AUTO_RESTART_ENV: &str = "MODELSEEK_NO_AUTO_RESTART";
+
+/// One line describing what the daemon is doing right now, for restart notices.
+fn describe_activity(st: &StatusResponse) -> Option<String> {
+    use ms_core::types::ActivePhase;
+    match &st.snapshot.as_ref()?.phase {
+        ActivePhase::RunningSandbox {
+            task_id,
+            model_id,
+            repeat_idx,
+            elapsed_s,
+            ..
+        } => Some(format!(
+            "run {task_id} (repeat {repeat_idx}) on {model_id}, {:.0} min in",
+            elapsed_s / 60.0
+        )),
+        ActivePhase::Evaluating { task_id, .. } => Some(format!("evaluation of {task_id}")),
+        ActivePhase::LoadingModel { model_id, .. } => Some(format!("model load of {model_id}")),
+        ActivePhase::Downloading { filename, .. } => {
+            Some(format!("download of {filename} (resumes after restart)"))
+        }
+        _ => None,
+    }
+}
+
+/// If the msd binary was replaced on disk after the running daemon started, restart the
+/// daemon with the updated binary before running the command. The in-flight run is cancelled; it was not recorded,
+/// so the scheduler runs it again. Works with daemons of any version (see
+/// `compare_daemon_binary`). A daemon from a different install is only reported.
+async fn switch_if_binary_replaced(client: &MscClient) -> Result<()> {
+    let Ok(h) = client.get_json::<HealthResponse>("/v1/health").await else {
+        return Ok(()); // not running: the command starts the msd on disk if it needs one
+    };
+    let Ok(sibling) = client::locate_msd_binary() else {
+        return Ok(());
+    };
+    match client::compare_daemon_binary(h.pid, &sibling) {
+        client::BinaryCheck::Same | client::BinaryCheck::Unknown => Ok(()),
+        client::BinaryCheck::OtherInstall(daemon_exe) => {
+            eprintln!(
+                "note: msd (pid={}) runs {}, not this msc's {}; leaving it alone.",
+                h.pid,
+                daemon_exe.display(),
+                sibling.display()
+            );
+            Ok(())
+        }
+        client::BinaryCheck::Replaced => {
+            if std::env::var_os(NO_AUTO_RESTART_ENV).is_some() {
+                eprintln!(
+                    "warning: msd (pid={}) is running an outdated binary ({NO_AUTO_RESTART_ENV} is set, \
+                     not restarting). `msc daemon restart` switches to the updated binary.",
+                    h.pid
+                );
+                return Ok(());
+            }
+            let activity = match client.get_json::<StatusResponse>("/v1/status").await {
+                Ok(st) => describe_activity(&st),
+                Err(_) => None,
+            };
+            eprintln!(
+                "msd (pid={}) is running an outdated binary; restarting it with the updated msd binary.",
+                h.pid
+            );
+            if let Some(a) = activity {
+                eprintln!("  cancelling the in-flight {a}; it will be run again.");
+            }
+            stop_daemon(client, false).await?;
+            client.ensure_daemon().await?;
+            let h2: HealthResponse = client.get_json("/v1/health").await?;
+            eprintln!("msd restarted with the updated binary (pid={}).", h2.pid);
+            Ok(())
+        }
+    }
+}
+
 /// Print warnings about daemon lifecycle state that the user should act on.
 async fn warn_daemon_health(client: &MscClient) {
     let Ok(h) = client.get_json::<HealthResponse>("/v1/health").await else {
@@ -276,10 +368,21 @@ async fn warn_daemon_health(client: &MscClient) {
     };
     if h.draining {
         println!("note: msd is draining: it stops after the in-flight run finishes.");
-    } else if h.binary_stale {
+        return;
+    }
+    let check = client::locate_msd_binary()
+        .map(|sib| client::compare_daemon_binary(h.pid, &sib))
+        .unwrap_or(client::BinaryCheck::Unknown);
+    let older = match check {
+        client::BinaryCheck::Replaced => true,
+        client::BinaryCheck::Unknown => h.binary_stale,
+        client::BinaryCheck::Same | client::BinaryCheck::OtherInstall(_) => false,
+    };
+    if older {
         println!(
-            "warning: the msd binary was rebuilt after this daemon started; it is still running the old code. \
-             Run `msc daemon restart` to switch over (waits for the in-flight run)."
+            "warning: msd is running an outdated binary (the msd file was replaced after it started). \
+             The next msc command restarts it with the updated binary (cancelling the in-flight run); \
+             `msc daemon restart` waits for the run instead."
         );
     }
 }
@@ -340,7 +443,7 @@ async fn stop_daemon(client: &MscClient, drain: bool) -> Result<()> {
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    println!("msd stopped cleanly.");
+    eprintln!("msd stopped cleanly.");
     Ok(())
 }
 
@@ -371,6 +474,12 @@ async fn main() -> Result<()> {
     let cli = Cli::parse();
     let cfg = MsConfig::load()?;
     let client = MscClient::new(cfg.clone());
+
+    // `msc daemon ...` manages the daemon explicitly; everything else first makes sure the
+    // running daemon uses the msd binary that sits next to this msc.
+    if !matches!(cli.cmd, Cmd::Daemon { .. }) {
+        switch_if_binary_replaced(&client).await?;
+    }
 
     match cli.cmd {
         Cmd::Hw { refresh } => {
@@ -662,6 +771,20 @@ async fn main() -> Result<()> {
                         return Ok(());
                     }
                 } else if !client.is_daemon_running().await {
+                    // Work is still queued (or the user asked to stay), so this is most likely
+                    // a restart, e.g. another msc switching the daemon to an updated msd binary:
+                    // reattach if it comes back.
+                    if (!drained || stay_attached)
+                        && wait_for_daemon(&client, WATCH_REATTACH_SECS).await
+                    {
+                        let pid = client
+                            .get_json::<HealthResponse>("/v1/health")
+                            .await
+                            .map(|h| h.pid.to_string())
+                            .unwrap_or_else(|_| "?".into());
+                        println!("[msd restarted, pid={pid}] reattaching...");
+                        continue;
+                    }
                     // Clean SSE EOF because daemon idled out and shut down
                     let winner = load_winner_summary(&cfg, SortMode::Accuracy, None)
                         .ok()
@@ -1273,6 +1396,48 @@ fn load_winner_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn status_with(phase: ms_core::types::ActivePhase) -> StatusResponse {
+        serde_json::from_value(serde_json::json!({
+            "daemon_running": true,
+            "snapshot": {
+                "daemon_pid": 1, "started_at_ms": 0, "last_activity_ms": 0,
+                "idle_timeout_secs": 0, "paused": false,
+                "phase": serde_json::to_value(phase).unwrap(),
+            },
+            "queue": {
+                "resolving_models": 0, "queued_configs": 0, "active_configs": 1,
+                "completed_configs": 0, "disqualified_configs": 0, "pruned_configs": 0,
+                "skipped_configs": 0, "total_runs_completed": 0,
+            },
+            "champion": null,
+            "active_run_id": null,
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn switch_notice_names_the_cancelled_run() {
+        use ms_core::types::{ActivePhase, HardwareTarget};
+        let st = status_with(ActivePhase::RunningSandbox {
+            run_id: "r1".into(),
+            config_id: "c1".into(),
+            model_id: "Qwen3.6-35B-A3B".into(),
+            device: HardwareTarget::GpuNvidia,
+            task_id: "C04-rust-concurrent-mvcc-kv".into(),
+            repeat_idx: 1,
+            turn_idx: 40,
+            live_decode_tok_s: None,
+            elapsed_s: 720.0,
+            timeout_s: 1200,
+        });
+        assert_eq!(
+            describe_activity(&st).as_deref(),
+            Some("run C04-rust-concurrent-mvcc-kv (repeat 1) on Qwen3.6-35B-A3B, 12 min in")
+        );
+        let idle = status_with(ActivePhase::Idle { idle_since_ms: 0 });
+        assert_eq!(describe_activity(&idle), None);
+    }
 
     #[test]
     fn drain_404_from_old_daemon_gets_actionable_hint() {
