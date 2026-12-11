@@ -25,6 +25,8 @@ pub struct SandboxOutcome {
     pub unrelated_files: u32,
     pub failed_edits: u64,
     pub context_compactions: u64,
+    /// Seconds charged against the budget on the normalized clock (None without a clock).
+    pub charged_secs: Option<f64>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -42,6 +44,8 @@ pub async fn run_sandbox(
     sandbox_image: Option<&str>,
     allowed_paths: &[String],
     timeout_secs: u64,
+    clock: Option<Arc<crate::budget::RunClock>>,
+    wall_cap_factor: f64,
     loop_abort_notify: Arc<Notify>,
     cancel_notify: Option<Arc<Notify>>,
     log_writer: Option<Arc<RunLogWriter>>,
@@ -248,6 +252,35 @@ pub async fn run_sandbox(
         }
     };
 
+    // Enforce the task's budget: on the run's normalized clock when there is one (charged time
+    // counted from here, so container setup is free), else plain wall time; plus the hard
+    // real-time cap.
+    let budget = timeout_secs as f64;
+    let sand_t0 = std::time::Instant::now();
+    let charged_at_start = clock.as_ref().map(|c| c.charged_secs()).unwrap_or(0.0);
+    let charged_now = || match clock {
+        Some(ref c) => (c.charged_secs() - charged_at_start).max(0.0),
+        None => sand_t0.elapsed().as_secs_f64(),
+    };
+    let budget_fut = async {
+        loop {
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            let cap = if clock.is_some() {
+                wall_cap_factor
+            } else {
+                1.0
+            };
+            if let Some(why) = crate::budget::clock_verdict(
+                charged_now(),
+                sand_t0.elapsed().as_secs_f64(),
+                budget,
+                cap,
+            ) {
+                return why;
+            }
+        }
+    };
+
     let (status, exit_code) = tokio::select! {
         res = docker.wait_exit_code(&cid) => {
             match res {
@@ -255,9 +288,16 @@ pub async fn run_sandbox(
                 Err(_) => (RunStatus::Error, -1),
             }
         }
-        _ = tokio::time::sleep(Duration::from_secs(timeout_secs)) => {
+        why = budget_fut => {
             if let Some(ref lw) = log_writer {
-                lw.append(LogStream::Msd, format!("[msd] sandbox timed out after {timeout_secs}s; terminating"));
+                lw.append(
+                    LogStream::Msd,
+                    format!(
+                        "[msd] sandbox stopped: {why} (budget {timeout_secs}s, charged {:.0}s, real {:.0}s); terminating",
+                        charged_now(),
+                        sand_t0.elapsed().as_secs_f64()
+                    ),
+                );
             }
             docker.stop_and_remove_container(&cid, 15).await;
             (RunStatus::Timeout, -1)
@@ -292,8 +332,10 @@ pub async fn run_sandbox(
     let unrelated_files = count_unrelated_files(&files_changed, allowed_paths);
 
     // `sand_work` drops here -> cleans up repo, tmp, home, cfg, vols automatically.
+    let charged_secs = clock.as_ref().map(|_| charged_now());
     Ok(SandboxOutcome {
         status,
+        charged_secs,
         exit_code,
         patch_diff,
         files_changed,
@@ -713,6 +755,7 @@ mod tests {
             LoopLimits::default(),
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -736,6 +779,8 @@ mod tests {
             None,
             &["src/**".to_string()],
             90,
+            None,
+            4.0,
             proxy.loop_abort_notify.clone(),
             None,
             Some(lw.clone()),

@@ -111,6 +111,7 @@ struct ProxyState {
     loop_abort_notify: Arc<Notify>,
     cancel_notify: Arc<Notify>,
     on_turn: Option<TurnCallback>,
+    clock: Option<Arc<crate::budget::RunClock>>,
 }
 
 pub struct RunProxyHandle {
@@ -132,6 +133,7 @@ impl RunProxyHandle {
         loop_limits: LoopLimits,
         db: Option<Db>,
         on_turn: Option<TurnCallback>,
+        clock: Option<Arc<crate::budget::RunClock>>,
     ) -> Result<Self> {
         if let Some(p) = sock_path.parent() {
             fs::create_dir_all(p)?;
@@ -171,6 +173,7 @@ impl RunProxyHandle {
             loop_abort_notify: loop_abort_notify.clone(),
             cancel_notify,
             on_turn,
+            clock,
         });
 
         let app = Router::new()
@@ -583,6 +586,9 @@ async fn handle_chat_completion(
     let seq_idx = st.seq_counter.fetch_add(1, Ordering::Relaxed);
     let started_at_ms = Utc::now().timestamp_millis();
     let t_start = Instant::now();
+    // Charged on the run's normalized clock; a call that ends early (error, cancel) is charged
+    // at real time when the guard drops.
+    let llm_call = st.clock.as_ref().map(|c| c.begin(seq_idx));
 
     let url = format!("{}{}", st.upstream_base, path_and_q);
     let send_fut = st
@@ -684,6 +690,9 @@ async fn handle_chat_completion(
             tcs.sort_by_key(|(idx, _)| *idx);
             let calls: Vec<(String, String)> = tcs.into_iter().map(|(_, v)| v).collect();
 
+            if let Some(call) = llm_call {
+                call.finish(total_ms, ttft_ms, parser.prefill_tok_s, decode_tok_s);
+            }
             record_turn(
                 &st_bg,
                 seq_idx,
@@ -727,8 +736,10 @@ async fn handle_chat_completion(
     let mut decode_tok_s = None;
     let mut calls = Vec::new();
     let mut content = String::new();
+    let mut prompt_ms = None;
 
     if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        prompt_ms = crate::budget::prompt_ms_from_timings(&val);
         extract_usage_and_timings(
             &val,
             &mut prompt_tokens,
@@ -766,6 +777,9 @@ async fn handle_chat_completion(
         }
     }
 
+    if let Some(call) = llm_call {
+        call.finish(total_ms, prompt_ms, prefill_tok_s, decode_tok_s);
+    }
     record_turn(
         &st,
         seq_idx,
@@ -1087,6 +1101,7 @@ mod tests {
             },
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -1162,6 +1177,7 @@ mod tests {
                 max_same_tool_repeats: 3,
                 max_turns: 40,
             },
+            None,
             None,
             None,
         )
@@ -1244,6 +1260,7 @@ mod tests {
                 seed: None,
             },
             LoopLimits::default(),
+            None,
             None,
             None,
         )

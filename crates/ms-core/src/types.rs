@@ -555,6 +555,13 @@ pub struct RunRecord {
     pub logs_compressed: bool,
     pub artifact_bytes: Option<u64>,
     pub artifact_dir: Option<String>,
+    /// How the run's time limit was measured ("normalized-v1"); None = the old plain wall
+    /// clock (runs from before schema version 2).
+    #[serde(default)]
+    pub budget_policy: Option<String>,
+    /// Time charged against the task's limit under `budget_policy`.
+    #[serde(default)]
+    pub charged_secs: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -628,6 +635,10 @@ pub enum ActivePhase {
         live_decode_tok_s: Option<f64>,
         elapsed_s: f64,
         timeout_s: u64,
+        /// Seconds charged against `timeout_s` on the normalized clock (None from a daemon
+        /// without it).
+        #[serde(default)]
+        charged_s: Option<f64>,
     },
     Evaluating {
         run_id: String,

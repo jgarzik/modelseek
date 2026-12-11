@@ -5,9 +5,18 @@ use ms_core::types::{
     ArtifactRecord, ConfigRecord, ConfigStatus, HardwareProfile, LlmRequestRecord, ModelRecord,
     ModelStatus, RunRecord, TaskRecord,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use tokio::sync::{mpsc, oneshot};
+
+/// Where a config goes back to when its runs are superseded (see [`Db::supersede_runs`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reopen {
+    pub config_id: String,
+    pub model_id: String,
+    pub status: ConfigStatus,
+    pub stage: u32,
+}
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) -> Result<()> + Send + 'static>;
 
@@ -15,6 +24,33 @@ type WriteJob = Box<dyn FnOnce(&mut Connection) -> Result<()> + Send + 'static>;
 pub struct Db {
     path: PathBuf,
     writer_tx: mpsc::Sender<WriteJob>,
+}
+
+/// Move one run and its LLM request records into `superseded_runs` (as JSON) and delete them.
+/// Returns false if there is no such run.
+fn archive_run(conn: &Connection, id: &str, reason: &str, now: &str) -> Result<bool> {
+    let Some(run) = db_ro::get_run(conn, id)? else {
+        return Ok(false);
+    };
+    let reqs = db_ro::list_llm_requests(conn, id)?;
+    conn.execute(
+        "INSERT INTO superseded_runs (run_id, config_id, task_id, repeat_idx,
+             superseded_at, reason, run_json, llm_requests_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            run.id,
+            run.config_id,
+            run.task_id,
+            run.repeat_idx as i64,
+            now,
+            reason,
+            serde_json::to_string(&run)?,
+            serde_json::to_string(&reqs)?,
+        ],
+    )?;
+    conn.execute("DELETE FROM llm_requests WHERE run_id = ?1", params![id])?;
+    conn.execute("DELETE FROM runs WHERE id = ?1", params![id])?;
+    Ok(true)
 }
 
 impl Db {
@@ -33,8 +69,16 @@ impl Db {
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
-        conn.execute_batch(db_ro::SCHEMA_SQL)
-            .context("applying modelseek sqlite schema")?;
+        let report = ms_core::schema::migrate(&mut conn, Some(&path))
+            .context("upgrading the modelseek database schema")?;
+        if report.from != report.to {
+            tracing::info!(
+                from = report.from,
+                to = report.to,
+                backup = ?report.backup,
+                "upgraded database schema"
+            );
+        }
 
         let (tx, mut rx) = mpsc::channel::<WriteJob>(256);
         std::thread::Builder::new()
@@ -402,9 +446,29 @@ impl Db {
         .await
     }
 
+    /// Insert or update a run. A different run already in its (config, task, repeat) slot (a
+    /// re-run after a cancel, interrupt or error) is archived in `superseded_runs` first, with
+    /// its LLM request records: changing the slot's run id in place would orphan those rows
+    /// (FOREIGN KEY constraint failed).
     pub async fn upsert_run(&self, run: RunRecord) -> Result<()> {
         self.write(move |conn| {
-            conn.execute(
+            let tx = conn.transaction()?;
+            let previous: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM runs WHERE config_id = ?1 AND task_id = ?2 AND repeat_idx = ?3",
+                    params![run.config_id, run.task_id, run.repeat_idx as i64],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(prev) = previous.filter(|p| *p != run.id) {
+                archive_run(
+                    &tx,
+                    &prev,
+                    &format!("replaced by re-run {}", run.id),
+                    &Utc::now().to_rfc3339(),
+                )?;
+            }
+            tx.execute(
                 "INSERT INTO runs (
                     id, config_id, task_id, repeat_idx, opencode_version, opencode_sha256,
                     status, started_at, finished_at, wall_secs, model_load_secs, npu_compile_secs,
@@ -415,7 +479,7 @@ impl Db {
                     patch_apply_ok, compiled, fail_to_pass_ok, fail_to_pass_total,
                     pass_to_pass_ok, pass_to_pass_total, unrelated_files, passed,
                     inf_log_start_offset, inf_log_end_offset, logs_compressed,
-                    artifact_bytes, artifact_dir
+                    artifact_bytes, artifact_dir, budget_policy, charged_secs
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8, ?9, ?10, ?11, ?12,
@@ -426,7 +490,7 @@ impl Db {
                     ?31, ?32, ?33, ?34,
                     ?35, ?36, ?37, ?38,
                     ?39, ?40, ?41,
-                    ?42, ?43
+                    ?42, ?43, ?44, ?45
                  )
                  ON CONFLICT(config_id, task_id, repeat_idx) DO UPDATE SET
                     id = excluded.id,
@@ -466,7 +530,9 @@ impl Db {
                     inf_log_end_offset = excluded.inf_log_end_offset,
                     logs_compressed = excluded.logs_compressed,
                     artifact_bytes = excluded.artifact_bytes,
-                    artifact_dir = excluded.artifact_dir",
+                    artifact_dir = excluded.artifact_dir,
+                    budget_policy = excluded.budget_policy,
+                    charged_secs = excluded.charged_secs",
                 params![
                     run.id,
                     run.config_id,
@@ -511,8 +577,11 @@ impl Db {
                     run.logs_compressed as i64,
                     run.artifact_bytes.map(|v| v as i64),
                     run.artifact_dir,
+                    run.budget_policy,
+                    run.charged_secs,
                 ],
             )?;
+            tx.commit()?;
             Ok(())
         })
         .await
@@ -525,6 +594,43 @@ impl Db {
                 params![artifact_bytes as i64, run_id],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    /// Move runs into `superseded_runs` (with their LLM request records, as JSON) so their
+    /// tasks count as not run and are scheduled again, and re-open the config (`reopen`, if
+    /// any run moved) with its model set Active. One transaction, so a crash can't leave runs
+    /// archived but their config closed; unknown ids are skipped. Returns how many runs moved.
+    pub async fn supersede_runs(
+        &self,
+        run_ids: Vec<String>,
+        reason: String,
+        reopen: Option<Reopen>,
+    ) -> Result<usize> {
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            let now = Utc::now().to_rfc3339();
+            let mut moved = 0;
+            for id in &run_ids {
+                if archive_run(&tx, id, &reason, &now)? {
+                    moved += 1;
+                }
+            }
+            if moved > 0
+                && let Some(ro) = &reopen
+            {
+                tx.execute(
+                    "UPDATE configs SET status = ?1, stage = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![ro.status.as_str(), ro.stage as i64, now, ro.config_id],
+                )?;
+                tx.execute(
+                    "UPDATE models SET status = ?1, error_message = NULL WHERE id = ?2",
+                    params![ModelStatus::Active.as_str(), ro.model_id],
+                )?;
+            }
+            tx.commit()?;
+            Ok(moved)
         })
         .await
     }
@@ -567,11 +673,8 @@ mod tests {
         ArtifactFormat, ExecMode, HardwareTarget, RunStatus, RuntimeParams, TaskLevel,
     };
 
-    #[tokio::test]
-    async fn wal_read_write_and_crash_recovery() {
-        let dir = tempfile::tempdir().unwrap();
-        let db = Db::open(dir.path().join("modelseek.db")).unwrap();
-
+    /// Hardware profile, model m1, artifact a1, config c1 (running) and task A01.
+    async fn seed_c1(db: &Db) {
         let hw = HardwareProfile {
             id: "hw-test".into(),
             hostname: "workstation".into(),
@@ -663,15 +766,17 @@ mod tests {
         })
         .await
         .unwrap();
+    }
 
-        db.upsert_run(RunRecord {
-            id: "r1".into(),
+    fn test_run(id: &str, status: RunStatus) -> RunRecord {
+        RunRecord {
+            id: id.into(),
             config_id: "c1".into(),
             task_id: "A01".into(),
             repeat_idx: 0,
             opencode_version: "2.4.3".into(),
             opencode_sha256: "sha".into(),
-            status: RunStatus::Running,
+            status,
             started_at: Some(Utc::now().to_rfc3339()),
             finished_at: None,
             wall_secs: None,
@@ -708,9 +813,220 @@ mod tests {
             logs_compressed: false,
             artifact_bytes: None,
             artifact_dir: None,
+            budget_policy: None,
+            charged_secs: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn superseded_runs_are_archived_and_can_run_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("modelseek.db")).unwrap();
+        seed_c1(&db).await;
+        let mut old = test_run("r-old", RunStatus::Timeout);
+        old.passed = Some(false);
+        db.upsert_run(old).await.unwrap();
+        db.insert_llm_request(LlmRequestRecord {
+            id: 0,
+            run_id: "r-old".into(),
+            seq_idx: 0,
+            started_at_ms: 0,
+            ttft_ms: None,
+            duration_ms: Some(1.0),
+            http_status: Some(200),
+            prompt_tokens: Some(10),
+            completion_tokens: Some(5),
+            reasoning_tokens: None,
+            prefill_tok_s: None,
+            decode_tok_s: None,
+            tool_calls_count: None,
+            malformed_tool_call: false,
         })
         .await
         .unwrap();
+
+        let n = db
+            .supersede_runs(
+                vec!["r-old".into()],
+                "timeout under the old wall clock".into(),
+                Some(Reopen {
+                    config_id: "c1".into(),
+                    model_id: "m1".into(),
+                    status: ConfigStatus::PassedL1,
+                    stage: 2,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(n, 1);
+        // The config is re-opened in the same transaction as the archive.
+        let (c1, m1) = db
+            .read(|conn| {
+                Ok((
+                    db_ro::get_config(conn, "c1")?.unwrap(),
+                    db_ro::list_models(conn)?
+                        .into_iter()
+                        .find(|m| m.id == "m1")
+                        .unwrap(),
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!((c1.status, c1.stage), (ConfigStatus::PassedL1, 2));
+        assert_eq!(m1.status, ModelStatus::Active);
+        let (runs, reqs, archived): (Vec<RunRecord>, Vec<LlmRequestRecord>, (String, String, String)) = db
+            .read(|conn| {
+                Ok((
+                    db_ro::list_runs(conn, &RunsQuery { model_id: None, config_id: None, status: None, level: None, limit: None })?,
+                    db_ro::list_llm_requests(conn, "r-old")?,
+                    conn.query_row(
+                        "SELECT reason, run_json, llm_requests_json FROM superseded_runs WHERE run_id = 'r-old'",
+                        [],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert!(runs.is_empty(), "the task counts as not run again");
+        assert!(reqs.is_empty());
+        assert_eq!(archived.0, "timeout under the old wall clock");
+        let kept: RunRecord = serde_json::from_str(&archived.1).unwrap();
+        assert_eq!(kept.status, RunStatus::Timeout);
+        assert!(
+            archived.2.contains("\"completion_tokens\":5"),
+            "{}",
+            archived.2
+        );
+
+        // The re-run takes the same (config, task, repeat) slot.
+        let mut rerun = test_run("r-new", RunStatus::Completed);
+        rerun.budget_policy = Some("normalized-v1".into());
+        rerun.charged_secs = Some(12.5);
+        db.upsert_run(rerun).await.unwrap();
+        let runs = db
+            .read(|conn| {
+                db_ro::list_runs(
+                    conn,
+                    &RunsQuery {
+                        model_id: None,
+                        config_id: None,
+                        status: None,
+                        level: None,
+                        limit: None,
+                    },
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].budget_policy.as_deref(), Some("normalized-v1"));
+        assert_eq!(runs[0].charged_secs, Some(12.5));
+        // Unknown ids are ignored, and with nothing moved the config is left as it is.
+        assert_eq!(
+            db.supersede_runs(
+                vec!["nope".into()],
+                "x".into(),
+                Some(Reopen {
+                    config_id: "c1".into(),
+                    model_id: "m1".into(),
+                    status: ConfigStatus::Queued,
+                    stage: 1,
+                }),
+            )
+            .await
+            .unwrap(),
+            0
+        );
+        let c1 = db
+            .read(|conn| Ok(db_ro::get_config(conn, "c1")?.unwrap()))
+            .await
+            .unwrap();
+        assert_eq!((c1.status, c1.stage), (ConfigStatus::PassedL1, 2));
+    }
+
+    #[tokio::test]
+    async fn rerun_of_a_slot_with_llm_requests_keeps_the_old_run() {
+        // A run cancelled mid-task (daemon restart) leaves LLM request rows; the re-run of
+        // the same (config, task, repeat) slot gets a new run id. That upsert used to change
+        // the row's id under those rows: FOREIGN KEY constraint failed, in a loop.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("modelseek.db")).unwrap();
+        seed_c1(&db).await;
+        db.upsert_run(test_run("r-cancelled", RunStatus::Cancelled))
+            .await
+            .unwrap();
+        db.insert_llm_request(LlmRequestRecord {
+            id: 0,
+            run_id: "r-cancelled".into(),
+            seq_idx: 0,
+            started_at_ms: 0,
+            ttft_ms: None,
+            duration_ms: Some(10.0),
+            http_status: Some(200),
+            prompt_tokens: None,
+            completion_tokens: Some(7),
+            reasoning_tokens: None,
+            prefill_tok_s: None,
+            decode_tok_s: None,
+            tool_calls_count: None,
+            malformed_tool_call: false,
+        })
+        .await
+        .unwrap();
+
+        db.upsert_run(test_run("r-again", RunStatus::Running))
+            .await
+            .unwrap();
+        // Later updates of the same run don't archive anything.
+        db.upsert_run(test_run("r-again", RunStatus::Completed))
+            .await
+            .unwrap();
+
+        let (runs, archived): (Vec<RunRecord>, Vec<(String, String)>) = db
+            .read(|conn| {
+                let mut st = conn.prepare(
+                    "SELECT run_id, llm_requests_json FROM superseded_runs ORDER BY run_id",
+                )?;
+                let archived = st
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok((
+                    db_ro::list_runs(
+                        conn,
+                        &RunsQuery {
+                            model_id: None,
+                            config_id: None,
+                            status: None,
+                            level: None,
+                            limit: None,
+                        },
+                    )?,
+                    archived,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            (runs[0].id.as_str(), runs[0].status),
+            ("r-again", RunStatus::Completed)
+        );
+        assert_eq!(archived.len(), 1, "{archived:?}");
+        assert_eq!(archived[0].0, "r-cancelled");
+        assert!(archived[0].1.contains("\"completion_tokens\":7"));
+    }
+
+    #[tokio::test]
+    async fn wal_read_write_and_crash_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("modelseek.db")).unwrap();
+
+        seed_c1(&db).await;
+
+        db.upsert_run(test_run("r1", RunStatus::Running))
+            .await
+            .unwrap();
 
         // Simulate daemon restart recovery
         let (rec_runs, rec_cfgs) = db.recover_crashed_state().await.unwrap();

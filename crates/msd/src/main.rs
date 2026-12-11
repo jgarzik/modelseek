@@ -1,5 +1,6 @@
 mod artifacts;
 mod backend;
+mod budget;
 mod db;
 mod docker;
 mod evaluator;
@@ -205,6 +206,11 @@ async fn run_daemon(cfg: MsConfig, start_paused: bool) -> Result<()> {
             "re-opened Stage-2 finishers for newly registered L3 tasks"
         ),
         Err(e) => warn!(error = %e, "failed to evaluate Stage-3 retro-promotion"),
+    }
+    match hopper::rerun_old_clock_timeouts(&db, &cfg).await {
+        Ok(0) => {}
+        Ok(n) => info!(runs = n, "queued old-clock timeouts to run again"),
+        Err(e) => warn!(error = %e, "failed to queue old-clock timeouts for re-running"),
     }
 
     let st = state::DaemonState::new(cfg.clone(), db, hw_profile, hw_warnings);
