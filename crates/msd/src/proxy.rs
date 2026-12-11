@@ -397,6 +397,8 @@ struct StreamParseState {
     decode_tok_s: Option<f64>,
     sse_buffer: String,
     chunk_count: u64,
+    prompt_ms: Option<f64>,
+    predicted_ms: Option<f64>,
 }
 
 impl StreamParseState {
@@ -473,6 +475,9 @@ impl StreamParseState {
             &mut self.prefill_tok_s,
             &mut self.decode_tok_s,
         );
+        let (p, g) = crate::budget::llama_service_ms(&val);
+        self.prompt_ms = p.or(self.prompt_ms);
+        self.predicted_ms = g.or(self.predicted_ms);
     }
 }
 
@@ -691,7 +696,14 @@ async fn handle_chat_completion(
             let calls: Vec<(String, String)> = tcs.into_iter().map(|(_, v)| v).collect();
 
             if let Some(call) = llm_call {
-                call.finish(total_ms, ttft_ms, parser.prefill_tok_s, decode_tok_s);
+                call.finish(&crate::budget::CallTiming {
+                    total_ms,
+                    ttft_ms,
+                    prompt_ms: parser.prompt_ms,
+                    predicted_ms: parser.predicted_ms,
+                    prefill_tok_s: parser.prefill_tok_s,
+                    decode_tok_s,
+                });
             }
             record_turn(
                 &st_bg,
@@ -736,10 +748,10 @@ async fn handle_chat_completion(
     let mut decode_tok_s = None;
     let mut calls = Vec::new();
     let mut content = String::new();
-    let mut prompt_ms = None;
+    let mut service_ms = (None, None);
 
     if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-        prompt_ms = crate::budget::prompt_ms_from_timings(&val);
+        service_ms = crate::budget::llama_service_ms(&val);
         extract_usage_and_timings(
             &val,
             &mut prompt_tokens,
@@ -778,7 +790,14 @@ async fn handle_chat_completion(
     }
 
     if let Some(call) = llm_call {
-        call.finish(total_ms, prompt_ms, prefill_tok_s, decode_tok_s);
+        call.finish(&crate::budget::CallTiming {
+            total_ms,
+            ttft_ms: None,
+            prompt_ms: service_ms.0,
+            predicted_ms: service_ms.1,
+            prefill_tok_s,
+            decode_tok_s,
+        });
     }
     record_turn(
         &st,
@@ -1344,6 +1363,20 @@ mod tests {
         assert_eq!(
             sum.total_requests, 1,
             "title-gen must not pollute coding request count"
+        );
+    }
+
+    #[test]
+    fn stream_parser_keeps_llama_service_times() {
+        let mut p = StreamParseState::default();
+        p.feed_bytes(b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}\n\n");
+        p.feed_bytes(
+            b"data: {\"choices\":[{\"delta\":{}}],\"timings\":{\"prompt_ms\":202.07,\"predicted_ms\":246286.65,\"prompt_per_second\":2914.9,\"predicted_per_second\":133.0}}\n\n",
+        );
+        p.feed_bytes(b"data: [DONE]\n\n");
+        assert_eq!(
+            (p.prompt_ms, p.predicted_ms),
+            (Some(202.07), Some(246_286.65))
         );
     }
 }

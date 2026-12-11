@@ -270,51 +270,53 @@ pub async fn run_sandbox(
             } else {
                 1.0
             };
-            if let Some(why) = crate::budget::clock_verdict(
-                charged_now(),
-                sand_t0.elapsed().as_secs_f64(),
-                budget,
-                cap,
-            ) {
-                return why;
+            let charged = charged_now();
+            if let Some(why) =
+                crate::budget::clock_verdict(charged, sand_t0.elapsed().as_secs_f64(), budget, cap)
+            {
+                return (why, charged);
             }
         }
     };
 
-    let (status, exit_code) = tokio::select! {
+    // Charged time is taken when the run ends (its verdict), not after the container shutdown
+    // that follows.
+    let (status, exit_code, charged_at_end) = tokio::select! {
         res = docker.wait_exit_code(&cid) => {
+            let charged = charged_now();
             match res {
-                Ok(code) => (RunStatus::Completed, code),
-                Err(_) => (RunStatus::Error, -1),
+                Ok(code) => (RunStatus::Completed, code, charged),
+                Err(_) => (RunStatus::Error, -1, charged),
             }
         }
-        why = budget_fut => {
+        (why, charged) = budget_fut => {
             if let Some(ref lw) = log_writer {
                 lw.append(
                     LogStream::Msd,
                     format!(
-                        "[msd] sandbox stopped: {why} (budget {timeout_secs}s, charged {:.0}s, real {:.0}s); terminating",
-                        charged_now(),
+                        "[msd] sandbox stopped: {why} (budget {timeout_secs}s, charged {charged:.0}s, real {:.0}s); terminating",
                         sand_t0.elapsed().as_secs_f64()
                     ),
                 );
             }
             docker.stop_and_remove_container(&cid, 15).await;
-            (RunStatus::Timeout, -1)
+            (RunStatus::Timeout, -1, charged)
         }
         _ = loop_abort_notify.notified() => {
+            let charged = charged_now();
             if let Some(ref lw) = log_writer {
                 lw.append(LogStream::Msd, "[msd] consecutive tool-call loop detected; aborting sandbox");
             }
             docker.kill_and_remove_container(&cid).await;
-            (RunStatus::LoopAbort, -1)
+            (RunStatus::LoopAbort, -1, charged)
         }
         _ = cancel_fut => {
+            let charged = charged_now();
             if let Some(ref lw) = log_writer {
                 lw.append(LogStream::Msd, "[msd] run cancelled; terminating sandbox");
             }
             docker.kill_and_remove_container(&cid).await;
-            (RunStatus::Cancelled, -1)
+            (RunStatus::Cancelled, -1, charged)
         }
     };
 
@@ -332,7 +334,7 @@ pub async fn run_sandbox(
     let unrelated_files = count_unrelated_files(&files_changed, allowed_paths);
 
     // `sand_work` drops here -> cleans up repo, tmp, home, cfg, vols automatically.
-    let charged_secs = clock.as_ref().map(|_| charged_now());
+    let charged_secs = clock.as_ref().map(|_| charged_at_end);
     Ok(SandboxOutcome {
         status,
         charged_secs,
