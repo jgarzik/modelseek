@@ -1,7 +1,7 @@
 use crate::scoring::{ConfigScore, QuantCliffReport, SortMode};
 use crate::types::{
-    ConfigRecord, ExecMode, HardwareProfile, HardwareTarget, LiveSnapshot, LlmRequestRecord,
-    ModelRecord, RunRecord, TaskLevel, TaskRecord,
+    ConfigRecord, ConfigStatus, ExecMode, HardwareProfile, HardwareTarget, LiveSnapshot,
+    LlmRequestRecord, ModelRecord, RunRecord, TaskLevel, TaskRecord,
 };
 use serde::{Deserialize, Serialize};
 
@@ -150,6 +150,35 @@ pub struct FixtureValidationResult {
 pub struct ValidateSuitesResponse {
     pub results: Vec<FixtureValidationResult>,
     pub all_ok: bool,
+}
+
+/// Re-run finished runs that did not pass (`msc rerun`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RerunRequest {
+    /// Only runs of this task level (None: every level).
+    pub level: Option<TaskLevel>,
+    /// Only runs of this model (None: every model).
+    pub model_id: Option<String>,
+    /// Report what would be re-run without changing anything.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RerunConfigPlan {
+    pub config_id: String,
+    pub model_id: String,
+    pub run_ids: Vec<String>,
+    pub reopen_status: ConfigStatus,
+    pub reopen_stage: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RerunResponse {
+    pub dry_run: bool,
+    /// The plan as of the request. Unless a dry run, the scheduler applies the request between
+    /// runs (re-planned then, so it reflects any run that finished in between).
+    pub configs: Vec<RerunConfigPlan>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

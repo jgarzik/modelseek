@@ -40,6 +40,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/v1/hopper/models/{*id}", patch(patch_hopper_model))
         .route("/v1/hopper/queue", get(get_queue))
         .route("/v1/runs/control", post(post_run_control))
+        .route("/v1/runs/rerun", post(post_rerun))
         .route("/v1/leaderboard", get(get_leaderboard))
         .route("/v1/runs", get(get_runs))
         .route("/v1/runs/{id}", get(inspect_run))
@@ -533,6 +534,36 @@ fn event_stream(st: Arc<DaemonState>) -> impl Stream<Item = Result<Event, Infall
 
     let stop = async move { st.shutdown_signaled().await };
     futures_util::StreamExt::take_until(init_ev.chain(live), stop)
+}
+
+/// Plan re-running finished runs that did not pass (see `hopper::failed_run_reruns`) and, unless
+/// `dry_run`, queue it for the scheduler worker, which archives them and re-opens their configs
+/// between runs.
+async fn post_rerun(
+    State(st): State<Arc<DaemonState>>,
+    Json(req): Json<ms_core::RerunRequest>,
+) -> Result<Json<ms_core::RerunResponse>, ApiError> {
+    st.touch_activity();
+    let plan = hopper::plan_rerun_request(&st, &req)
+        .await
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let dry_run = req.dry_run;
+    if !dry_run && !plan.is_empty() {
+        st.queue_rerun(req);
+    }
+    Ok(Json(ms_core::RerunResponse {
+        dry_run,
+        configs: plan
+            .into_iter()
+            .map(|p| ms_core::RerunConfigPlan {
+                config_id: p.config_id,
+                model_id: p.model_id,
+                run_ids: p.run_ids,
+                reopen_status: p.reopen_status,
+                reopen_stage: p.reopen_stage,
+            })
+            .collect(),
+    }))
 }
 
 async fn post_gc(

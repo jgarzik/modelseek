@@ -399,6 +399,7 @@ struct StreamParseState {
     chunk_count: u64,
     prompt_ms: Option<f64>,
     predicted_ms: Option<f64>,
+    finish_reason: Option<String>,
 }
 
 impl StreamParseState {
@@ -423,6 +424,15 @@ impl StreamParseState {
             return;
         };
 
+        if let Some(fr) = val
+            .get("choices")
+            .and_then(|c| c.as_array())
+            .and_then(|a| a.first())
+            .and_then(|c| c.get("finish_reason"))
+            .and_then(|v| v.as_str())
+        {
+            self.finish_reason = Some(fr.to_string());
+        }
         if let Some(choices) = val.get("choices").and_then(|c| c.as_array())
             && let Some(delta) = choices.first().and_then(|c| c.get("delta"))
         {
@@ -573,8 +583,9 @@ async fn handle_chat_completion(
                 if let Some(seed) = st.sampling.seed {
                     obj.insert("seed".to_string(), serde_json::json!(seed));
                 }
-                // Cap omitted max_tokens (matching opencode.json output limit) so a single
-                // runaway thinking loop cannot stall a run for hundreds of thousands of tokens.
+                // Cap max_tokens when a request sets no limit at all, so a single runaway
+                // thinking loop cannot stall a run for hundreds of thousands of tokens.
+                // opencode sends its own (max_completion_tokens = opencode.json limit.output).
                 if !obj.contains_key("max_tokens") && !obj.contains_key("max_completion_tokens") {
                     obj.insert("max_tokens".to_string(), serde_json::json!(16_384));
                 }
@@ -625,6 +636,7 @@ async fn handle_chat_completion(
                     &[],
                     "",
                     &known_tools,
+                    serde_json::Map::new(),
                 )
                 .await;
                 return (StatusCode::BAD_GATEWAY, format!("upstream error: {e}")).into_response();
@@ -720,6 +732,12 @@ async fn handle_chat_completion(
                 &calls,
                 &parser.content,
                 &known_tools,
+                turn_end_fields(
+                    parser.finish_reason.as_deref(),
+                    &parser.content,
+                    &parser.reasoning,
+                    &calls,
+                ),
             )
             .await;
         });
@@ -748,6 +766,8 @@ async fn handle_chat_completion(
     let mut decode_tok_s = None;
     let mut calls = Vec::new();
     let mut content = String::new();
+    let mut reasoning = String::new();
+    let mut finish_reason: Option<String> = None;
     let mut service_ms = (None, None);
 
     if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
@@ -760,14 +780,20 @@ async fn handle_chat_completion(
             &mut prefill_tok_s,
             &mut decode_tok_s,
         );
-        if let Some(msg) = val
+        let choice = val
             .get("choices")
             .and_then(|c| c.as_array())
-            .and_then(|a| a.first())
-            .and_then(|c| c.get("message"))
-        {
+            .and_then(|a| a.first());
+        finish_reason = choice
+            .and_then(|c| c.get("finish_reason"))
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        if let Some(msg) = choice.and_then(|c| c.get("message")) {
             if let Some(s) = msg.get("content").and_then(|v| v.as_str()) {
                 content = s.to_string();
+            }
+            if let Some(s) = msg.get("reasoning_content").and_then(|v| v.as_str()) {
+                reasoning = s.to_string();
             }
             if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
                 for tc in tcs {
@@ -814,6 +840,7 @@ async fn handle_chat_completion(
         &calls,
         &content,
         &known_tools,
+        turn_end_fields(finish_reason.as_deref(), &content, &reasoning, &calls),
     )
     .await;
 
@@ -824,6 +851,50 @@ async fn handle_chat_completion(
             .unwrap_or_else(|_| HeaderValue::from_static("application/json")),
     );
     (status, headers, bytes).into_response()
+}
+
+/// How many trailing characters of a cut-off response the trace keeps.
+const CUT_OFF_TAIL_CHARS: usize = 4000;
+
+fn tail_chars(s: &str, n: usize) -> String {
+    let skip = s.chars().count().saturating_sub(n);
+    s.chars().skip(skip).collect()
+}
+
+/// Trace fields describing how a response ended: always its `finish_reason`, and for a
+/// response cut off at the output limit (`length`) the tail of its text, its reasoning and its
+/// last tool call's arguments, so runaway repetition can be told from real work.
+fn turn_end_fields(
+    finish_reason: Option<&str>,
+    content: &str,
+    reasoning: &str,
+    tool_calls: &[(String, String)],
+) -> serde_json::Map<String, serde_json::Value> {
+    let mut m = serde_json::Map::new();
+    let Some(fr) = finish_reason else {
+        return m;
+    };
+    m.insert("finish_reason".into(), fr.into());
+    if fr == "length" {
+        m.insert(
+            "content_tail".into(),
+            tail_chars(content, CUT_OFF_TAIL_CHARS).into(),
+        );
+        m.insert(
+            "reasoning_tail".into(),
+            tail_chars(reasoning, CUT_OFF_TAIL_CHARS).into(),
+        );
+        if let Some((name, args)) = tool_calls.last() {
+            m.insert(
+                "tool_call_tail".into(),
+                serde_json::json!({
+                    "name": name,
+                    "args_tail": tail_chars(args, CUT_OFF_TAIL_CHARS),
+                }),
+            );
+        }
+    }
+    m
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -842,6 +913,7 @@ async fn record_turn(
     tool_calls: &[(String, String)],
     content: &str,
     known_tools: &HashSet<String>,
+    end_fields: serde_json::Map<String, serde_json::Value>,
 ) {
     let mut valid_count = 0_u64;
     let mut malformed_count = 0_u64;
@@ -968,7 +1040,7 @@ async fn record_turn(
     }
 
     // Append structured trace line to proxy_trace.jsonl
-    let trace_obj = serde_json::json!({
+    let mut trace_obj = serde_json::json!({
         "seq_idx": seq_idx,
         "started_at_ms": started_at_ms,
         "http_status": http_status,
@@ -983,6 +1055,9 @@ async fn record_turn(
         "malformed_tool_call": any_malformed,
         "loop_triggered": loop_triggered,
     });
+    if let Some(obj) = trace_obj.as_object_mut() {
+        obj.extend(end_fields);
+    }
     if let Ok(mut f) = st.trace_file.lock() {
         let _ = writeln!(f, "{trace_obj}");
         let _ = f.flush();
@@ -1378,5 +1453,42 @@ mod tests {
             (p.prompt_ms, p.predicted_ms),
             (Some(202.07), Some(246_286.65))
         );
+    }
+
+    #[test]
+    fn stream_parser_keeps_the_finish_reason() {
+        let mut p = StreamParseState::default();
+        p.feed_bytes(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"x\"},\"finish_reason\":null}]}\n\n",
+        );
+        p.feed_bytes(b"data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"length\"}]}\n\n");
+        assert_eq!(p.finish_reason.as_deref(), Some("length"));
+    }
+
+    #[test]
+    fn cut_off_responses_keep_the_tail_of_what_was_generated() {
+        // A response cut off at the output limit: keep the last 4000 chars of its text, its
+        // reasoning and its last tool call's arguments, so runaway repetition can be told
+        // from real work (e.g. one huge file write).
+        let long = "é".repeat(5000);
+        let calls = vec![("write".to_string(), format!("{{\"content\":\"{long}"))];
+        let f = turn_end_fields(Some("length"), &long, "thinking", &calls);
+        assert_eq!(f["finish_reason"], "length");
+        assert_eq!(f["content_tail"].as_str().unwrap().chars().count(), 4000);
+        assert_eq!(f["reasoning_tail"], "thinking");
+        assert_eq!(f["tool_call_tail"]["name"], "write");
+        assert_eq!(
+            f["tool_call_tail"]["args_tail"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count(),
+            4000
+        );
+        // A normal response records only why it ended.
+        let f = turn_end_fields(Some("tool_calls"), "ok", "", &[]);
+        assert_eq!(f.len(), 1);
+        assert_eq!(f["finish_reason"], "tool_calls");
+        assert!(turn_end_fields(None, "", "", &[]).is_empty());
     }
 }
