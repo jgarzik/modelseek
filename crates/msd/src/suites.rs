@@ -266,6 +266,8 @@ fn snapshot_fixture(cfg: &MsConfig, f: &LoadedFixture) -> Result<TaskRecord> {
 /// activated (a damaged or edited snapshot).
 pub fn load_active_fixture(task: &TaskRecord) -> Result<LoadedFixture> {
     let loaded = load_fixture(Path::new(&task.fixture_path), &task.suite_name)?;
+    // Also re-checked here: snapshots taken before links were checked keep their hash.
+    reject_escaping_symlinks(&loaded.dir).with_context(|| format!("fixture for {}", task.id))?;
     anyhow::ensure!(
         loaded.record.fixture_hash == task.fixture_hash,
         "fixture snapshot for {} no longer matches what was activated (hash {} != {}); \
@@ -299,7 +301,8 @@ fn path_component(s: &str) -> String {
 }
 
 /// Fixtures are copied (snapshots, sandbox workspaces) with symlinks preserved, so every
-/// link must resolve inside the fixture, the same way in the source and in every copy.
+/// link must resolve inside the part of the fixture that is copied with it (repo/ alone
+/// becomes the sandbox workspace), the same way in the source and in every copy.
 /// Each link is resolved one component at a time from its directory: going above the
 /// fixture root, absolute targets, passing through another symlink (whose own target
 /// would change the meaning of later `..`), and dangling targets are all rejected, so the
@@ -355,7 +358,21 @@ fn reject_escaping_symlinks(root: &Path) -> Result<()> {
         }
         Ok(())
     }
-    walk(root, root)
+    // Each top-level directory (repo/, hidden/, ...) is copied or mounted on its own, so
+    // links inside it must resolve inside it; top-level links resolve within the fixture.
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let p = entry.path();
+        if ty.is_dir() {
+            if entry.file_name() != ".git" && entry.file_name() != "target" {
+                walk(&p, &p)?;
+            }
+        } else if ty.is_symlink() {
+            check_link(root, &p)?;
+        }
+    }
+    Ok(())
 }
 
 /// Remove snapshot directories that no active task references.
@@ -840,6 +857,42 @@ mod tests {
         fs::remove_file(fx.join("repo/dangling")).unwrap();
         std::os::unix::fs::symlink("dir/../lib.rs", fx.join("repo/ok")).unwrap();
         assert!(reject_escaping_symlinks(&fx).is_ok());
+    }
+
+    #[test]
+    fn links_must_stay_inside_the_subtree_that_is_copied() {
+        // Sandboxes and graders get a copy of repo/ only (hidden/ is mounted on its own),
+        // so a repo/ link to another part of the fixture would leave the workspace there.
+        let tmp = tempfile::tempdir().unwrap();
+        let fx = write_fixture(&tmp.path().join("suites"), "T1", "p");
+        std::os::unix::fs::symlink("../task.toml", fx.join("repo/t")).unwrap();
+        assert!(
+            reject_escaping_symlinks(&fx).is_err(),
+            "repo/ link out of repo/"
+        );
+        fs::remove_file(fx.join("repo/t")).unwrap();
+        fs::create_dir_all(fx.join("hidden")).unwrap();
+        std::os::unix::fs::symlink("../repo/lib.rs", fx.join("hidden/x")).unwrap();
+        assert!(
+            reject_escaping_symlinks(&fx).is_err(),
+            "hidden/ link out of hidden/"
+        );
+        fs::remove_file(fx.join("hidden/x")).unwrap();
+        fs::create_dir_all(fx.join("repo/sub")).unwrap();
+        std::os::unix::fs::symlink("../lib.rs", fx.join("repo/sub/l")).unwrap();
+        assert!(reject_escaping_symlinks(&fx).is_ok(), "link within repo/");
+    }
+
+    #[test]
+    fn runs_refuse_active_snapshots_with_escaping_links() {
+        // A snapshot taken before links were checked keeps its hash; loading it for a run
+        // must still refuse a link out of the fixture.
+        let tmp = tempfile::tempdir().unwrap();
+        let fx = write_fixture(&tmp.path().join("suites"), "T1", "p");
+        std::os::unix::fs::symlink("/etc/passwd", fx.join("repo/leak")).unwrap();
+        let mut rec = load_fixture(&fx, "s1").unwrap().record;
+        rec.fixture_path = fx.to_string_lossy().to_string();
+        assert!(load_active_fixture(&rec).is_err());
     }
 
     #[tokio::test]

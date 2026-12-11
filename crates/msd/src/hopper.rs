@@ -659,6 +659,14 @@ pub struct WarmContext<'a> {
     pub stage: u32,
 }
 
+/// The active tasks the scheduler may pick from (all but quarantined ones).
+fn schedulable_tasks(tasks: Vec<TaskRecord>, quarantined: &HashSet<String>) -> Vec<TaskRecord> {
+    tasks
+        .into_iter()
+        .filter(|t| !quarantined.contains(&t.id))
+        .collect()
+}
+
 /// Deterministic serial priority selector (design.md §4.3 & §4.13):
 /// 1. Config locality first within active stage (avoid tearing down a warm container).
 /// 2. Stage-1-First newcomer preemption (Stage 1 before Stage 2 before Stage 3).
@@ -1215,11 +1223,16 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
         let wstage_copy = warm_stage;
         let last_aid = last_artifact_id.clone();
         let s3_reps = st.cfg.stage3_repeats;
+        let quarantined = st
+            .quarantined_tasks
+            .lock()
+            .map(|q| q.clone())
+            .unwrap_or_default();
         let next_res = st
             .db
             .read(move |conn| {
                 let configs = db_ro::list_configs(conn)?;
-                let tasks = db_ro::list_tasks(conn)?;
+                let tasks = schedulable_tasks(db_ro::list_tasks(conn)?, &quarantined);
                 let runs = db_ro::list_runs(
                     conn,
                     &RunsQuery {
@@ -1300,13 +1313,20 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
             }
         };
         // Never start (or load a model for) a run whose fixture differs from what was
-        // activated: retrying would only fail the same way. Pause the campaign and say why.
+        // activated: retrying would only fail the same way. Take just this task out of
+        // scheduling; configs that still need it wait (stage completion still counts it, so
+        // nobody is ranked on fewer tasks) while all other work continues.
         if let Err(e) = load_active_fixture(&task_rec) {
-            error!(task_id = %task_rec.id, error = %e, "pausing: fixture check failed");
-            st.paused.store(true, Ordering::Relaxed);
-            st.set_phase(ActivePhase::Paused {
-                since_ms: Utc::now().timestamp_millis(),
-            });
+            error!(
+                task_id = %task_rec.id,
+                error = %e,
+                "task fixture failed its check; not scheduling this task until msd restarts \
+                 (restart re-snapshots built-in and discovered suites; re-run `msc suite add` \
+                 for a suite added from another directory)"
+            );
+            if let Ok(mut q) = st.quarantined_tasks.lock() {
+                q.insert(task_rec.id.clone());
+            }
             continue;
         }
 
@@ -2502,6 +2522,29 @@ mod tests {
             .find(|c| c.id == "a")
             .unwrap();
         assert_eq!((c.status, c.stage), (ConfigStatus::PassedL2, 3));
+    }
+
+    #[test]
+    fn quarantined_task_is_never_selected_other_work_continues() {
+        let cfgs = vec![mk_cfg(
+            "a",
+            "art",
+            HardwareTarget::Cpu,
+            1,
+            ConfigStatus::Queued,
+            100,
+        )];
+        let tasks = vec![mk_task("A01", TaskLevel::L1), mk_task("A02", TaskLevel::L1)];
+        let q: HashSet<String> = ["A01".to_string()].into();
+        let usable = schedulable_tasks(tasks, &q);
+        let wu = select_next_work_unit(&cfgs, &usable, &[], &HashSet::new(), None, None, 3)
+            .expect("other task still runs");
+        assert_eq!(wu.task_id, "A02");
+        let runs = vec![mk_run("a", "A02", true)];
+        assert!(
+            select_next_work_unit(&cfgs, &usable, &runs, &HashSet::new(), None, None, 3).is_none(),
+            "the quarantined task is never picked"
+        );
     }
 
     #[test]

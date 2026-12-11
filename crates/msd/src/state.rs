@@ -23,6 +23,9 @@ pub struct DaemonState {
     pub active_sse_clients: AtomicUsize,
     pub last_activity_ms: AtomicI64,
     pub paused: AtomicBool,
+    /// Tasks taken out of scheduling because their fixture failed its check at run time
+    /// (cleared by a restart, which re-activates fixtures).
+    pub quarantined_tasks: std::sync::Mutex<std::collections::HashSet<String>>,
     pub shutting_down: AtomicBool,
     pub shutdown_notify: Notify,
     /// Level-triggered shutdown signal: unlike `shutdown_notify`, tasks that start waiting
@@ -105,6 +108,7 @@ impl DaemonState {
             active_sse_clients: AtomicUsize::new(0),
             last_activity_ms: AtomicI64::new(now),
             paused: AtomicBool::new(false),
+            quarantined_tasks: std::sync::Mutex::new(std::collections::HashSet::new()),
             shutting_down: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
             shutdown_tx: watch::Sender::new(false),
