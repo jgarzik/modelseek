@@ -1039,12 +1039,16 @@ fn fadvise_dontneed(file: &File, offset: u64, len: u64) {
     );
 }
 
-fn sha256_file(path: &Path) -> Result<String> {
-    let mut f =
-        File::open(path).with_context(|| format!("opening {} for sha256", path.display()))?;
+/// SHA-256 of a file; gives up with a "download cancelled" error as soon as `stop` is set, so a
+/// multi-GB hash never holds up a shutdown or msd switch.
+fn sha256_file_stoppable(path: &Path, stop: &AtomicBool) -> Result<String> {
+    let mut f = File::open(path)?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
+        if stop.load(Ordering::Relaxed) {
+            bail!("download cancelled: daemon shutting down");
+        }
         let n = f.read(&mut buf)?;
         if n == 0 {
             break;
@@ -1052,6 +1056,201 @@ fn sha256_file(path: &Path) -> Result<String> {
         hasher.update(&buf[..n]);
     }
     Ok(hex::encode(hasher.finalize()))
+}
+
+/// Expected SHA-256 per file of an artifact (repo path -> lower-case hex), from Hugging Face's
+/// file list at the pinned commit. Saved next to the weights so later checks (and a future
+/// non-HF source) need no network.
+const MANIFEST_FILE: &str = ".sha256-manifest.json";
+/// Written only after every file of the artifact matched its manifest hash.
+const VERIFIED_MARKER: &str = ".verified";
+
+fn artifact_files(art: &ArtifactRecord) -> Vec<String> {
+    if art.shard_files.is_empty() {
+        vec![art.filename.clone()]
+    } else {
+        art.shard_files.clone()
+    }
+}
+
+fn file_basename(rel_file: &str) -> &str {
+    Path::new(rel_file)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(rel_file)
+}
+
+/// A `.part` with a `.part.done` chunk list was written by the parallel downloader: full
+/// length, with holes. A single stream resumes by appending after the file's length, so it would
+/// take such a file as finished. Start it over instead (a plain single-stream `.part` is a true
+/// prefix and is kept).
+fn drop_parallel_partial_for_single_stream(part: &Path, done: &Path) {
+    if done.exists() {
+        let _ = fs::remove_file(part);
+        let _ = fs::remove_file(done);
+    }
+}
+
+/// The expected SHA-256 of every file in `files`, from an HF tree listing. Fails closed: a file
+/// that is missing from the listing or has no 64-hex LFS SHA-256 is an error, never "skip".
+fn expected_sha256_manifest(
+    tree: Vec<HfTreeEntry>,
+    files: &[String],
+) -> Result<HashMap<String, String>> {
+    let by_path: HashMap<String, Option<String>> = tree
+        .into_iter()
+        .map(|e| (e.path, e.lfs.map(|l| l.oid)))
+        .collect();
+    let mut out = HashMap::new();
+    for f in files {
+        match by_path.get(f) {
+            Some(Some(oid)) if oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                out.insert(f.clone(), oid.to_ascii_lowercase());
+            }
+            _ => bail!(
+                "no SHA-256 for {f} in the Hugging Face file list; refusing to use it unverified"
+            ),
+        }
+    }
+    Ok(out)
+}
+
+/// The artifact's saved manifest, or a fresh one from Hugging Face (saved for next time).
+async fn load_or_fetch_manifest(
+    st: &Arc<DaemonState>,
+    art: &ArtifactRecord,
+    files: &[String],
+) -> Result<HashMap<String, String>> {
+    let art_dir = st.cfg.models_cache_dir().join(&art.id);
+    let path = art_dir.join(MANIFEST_FILE);
+    if let Ok(raw) = fs::read(&path)
+        && let Ok(saved) = serde_json::from_slice::<HashMap<String, String>>(&raw)
+        && files.iter().all(|f| saved.contains_key(f))
+    {
+        return Ok(saved);
+    }
+    let (client, token) = build_hf_client(&st.cfg)?;
+    let url = format!(
+        "https://huggingface.co/api/models/{}/tree/{}?recursive=1",
+        art.hf_repo, art.hf_commit_sha
+    );
+    // Same patience as file downloads: back off on network errors, 5xx and 429.
+    const MAX_ATTEMPTS: u32 = 5;
+    let mut attempt = 1u32;
+    let tree: Vec<HfTreeEntry> = loop {
+        let retry_reason = match apply_auth(client.get(&url), &token).send().await {
+            Ok(r) if r.status().is_success() => break r.json().await?,
+            Ok(r) if r.status().is_server_error() || r.status().as_u16() == 429 => {
+                format!("HTTP {}", r.status())
+            }
+            Ok(r) => bail!("HF file list for {} returned {}", art.hf_repo, r.status()),
+            Err(e) => e.to_string(),
+        };
+        if attempt >= MAX_ATTEMPTS {
+            bail!("HF file list for {} failed: {retry_reason}", art.hf_repo);
+        }
+        warn!(repo = %art.hf_repo, attempt, reason = %retry_reason, "retrying HF file list");
+        tokio::select! {
+            _ = st.shutdown_notify.notified() => bail!("download cancelled: daemon shutting down"),
+            _ = tokio::time::sleep(Duration::from_secs(2u64 << (attempt - 1).min(4))) => {}
+        }
+        if st.shutting_down.load(Ordering::Relaxed) {
+            bail!("download cancelled: daemon shutting down");
+        }
+        attempt += 1;
+    };
+    let manifest = expected_sha256_manifest(tree, files)?;
+    fs::create_dir_all(&art_dir)?;
+    let tmp = art_dir.join(format!("{MANIFEST_FILE}.tmp"));
+    fs::write(&tmp, serde_json::to_vec_pretty(&manifest)?)?;
+    fs::rename(&tmp, &path)?;
+    Ok(manifest)
+}
+
+/// Whole-artifact check after download: hash every file (all shards, not just the first) and
+/// compare with `expected`. Any mismatch or missing file rejects the artifact; mismatched files
+/// are deleted so the next attempt fetches them again. On success writes [`VERIFIED_MARKER`]
+/// and returns the primary (first) file's SHA-256.
+fn verify_artifact_envelope(
+    dir: &Path,
+    files: &[String],
+    expected: &HashMap<String, String>,
+    stop: &AtomicBool,
+) -> Result<String> {
+    let _ = fs::remove_file(dir.join(VERIFIED_MARKER));
+    let mut bad = Vec::new();
+    let mut primary = None;
+    for f in files {
+        if stop.load(Ordering::Relaxed) {
+            bail!("download cancelled: daemon shutting down");
+        }
+        let path = dir.join(file_basename(f));
+        let want = expected
+            .get(f)
+            .ok_or_else(|| anyhow::anyhow!("no expected SHA-256 for {f}"))?;
+        if !path.exists() {
+            bad.push(format!("{f}: missing"));
+            continue;
+        }
+        let got = match sha256_file_stoppable(&path, stop) {
+            Ok(h) => h,
+            // Deleted under us (another caller rejected it): same as missing.
+            Err(e)
+                if e.downcast_ref::<std::io::Error>().map(|io| io.kind())
+                    == Some(std::io::ErrorKind::NotFound) =>
+            {
+                bad.push(format!("{f}: missing"));
+                continue;
+            }
+            Err(e) => return Err(e),
+        };
+        if !got.eq_ignore_ascii_case(want) {
+            let _ = fs::remove_file(&path);
+            bad.push(format!("{f}: expected {want}, got {got}"));
+            continue;
+        }
+        primary.get_or_insert(got);
+    }
+    if !bad.is_empty() {
+        bail!("SHA-256 verification failed: {}", bad.join("; "));
+    }
+    fs::write(
+        dir.join(VERIFIED_MARKER),
+        b"all files match the SHA-256 manifest\n",
+    )?;
+    primary.ok_or_else(|| anyhow::anyhow!("artifact has no files"))
+}
+
+/// For an artifact already on disk: true if it is verified (or verifies now). A cached copy
+/// from before whole-artifact checks has no marker and is checked before first use. On
+/// failure the bad files are deleted and `local_path` cleared, so it is downloaded again.
+async fn cached_envelope_ok(st: &Arc<DaemonState>, art: &ArtifactRecord) -> Result<bool> {
+    if art.hf_repo == "local" {
+        return Ok(true); // imported by hand: hashed at import, no upstream manifest
+    }
+    let dir = st.cfg.models_cache_dir().join(&art.id);
+    if dir.join(VERIFIED_MARKER).exists() {
+        return Ok(true);
+    }
+    let files = artifact_files(art);
+    let expected = load_or_fetch_manifest(st, art, &files).await?;
+    info!(artifact_id = %art.id, files = files.len(), "verifying SHA-256 of every cached file");
+    let st2 = st.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        verify_artifact_envelope(&dir, &files, &expected, &st2.shutting_down)
+    })
+    .await?;
+    match res {
+        Ok(_) => Ok(true),
+        Err(e) if e.to_string().starts_with("download cancelled") => Err(e),
+        Err(e) => {
+            warn!(artifact_id = %art.id, error = %e, "cached model failed verification; re-downloading");
+            st.db
+                .set_artifact_local_path(art.id.clone(), None, None, None)
+                .await?;
+            Ok(false)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1109,7 +1308,7 @@ pub async fn ensure_artifact_cached_with_mode(
     // 1. Fast path: already cached on disk (check DB too in case prefetch just finished)
     if let Some(ref lp) = art.local_path {
         let p = PathBuf::from(lp);
-        if p.exists() {
+        if p.exists() && cached_envelope_ok(st, art).await? {
             return Ok(p);
         }
     }
@@ -1121,7 +1320,7 @@ pub async fn ensure_artifact_cached_with_mode(
         && let Some(ref lp) = fresh.local_path
     {
         let p = PathBuf::from(lp);
-        if p.exists() {
+        if p.exists() && cached_envelope_ok(st, &fresh).await? {
             return Ok(p);
         }
     }
@@ -1183,7 +1382,7 @@ pub async fn ensure_artifact_cached_with_mode(
                 && let Some(ref lp) = fresh.local_path
             {
                 let p = PathBuf::from(lp);
-                if p.exists() {
+                if p.exists() && cached_envelope_ok(st, &fresh).await? {
                     return Ok(p);
                 }
             }
@@ -1211,6 +1410,23 @@ async fn run_artifact_download(
     protected_artifact_id: Option<&str>,
     mode: DownloadMode,
 ) -> Result<PathBuf> {
+    // A file that fails the whole-artifact check is deleted; fetch it once more before giving
+    // up (a corrupted transfer), but not forever (a bad upstream file or manifest).
+    match run_artifact_download_once(st, art, protected_artifact_id, mode).await {
+        Err(e) if e.to_string().starts_with("SHA-256 verification failed") => {
+            warn!(artifact_id = %art.id, error = %e, "re-downloading files that failed verification");
+            run_artifact_download_once(st, art, protected_artifact_id, mode).await
+        }
+        other => other,
+    }
+}
+
+async fn run_artifact_download_once(
+    st: &Arc<DaemonState>,
+    art: &ArtifactRecord,
+    protected_artifact_id: Option<&str>,
+    mode: DownloadMode,
+) -> Result<PathBuf> {
     // Pre-download adaptive disk budget check (evicting inactive models only in Foreground mode).
     // Subtract any already-present partial bytes under this artifact's own directory so resumes
     // don't double-count sparse/partial `.part` files against the storage cap.
@@ -1222,15 +1438,12 @@ async fn run_artifact_download(
     let art_dir = st.cfg.models_cache_dir().join(&art.id);
     fs::create_dir_all(&art_dir)?;
 
-    let files_to_fetch: Vec<String> = if art.shard_files.is_empty() {
-        vec![art.filename.clone()]
-    } else {
-        art.shard_files.clone()
-    };
+    let files_to_fetch = artifact_files(art);
+    // Expected hashes first: an artifact we could not verify is never downloaded.
+    let expected = load_or_fetch_manifest(st, art, &files_to_fetch).await?;
 
     let (client, token) = build_hf_client(&st.cfg)?;
     let mut primary_local: Option<PathBuf> = None;
-    let mut primary_sha: Option<String> = None;
     let mut cumulative_done: u64 = 0;
 
     for rel_file in &files_to_fetch {
@@ -1279,6 +1492,7 @@ async fn run_artifact_download(
                 .await?;
                 cumulative_done += fetched;
             } else {
+                drop_parallel_partial_for_single_stream(&part_path, &done_path);
                 let fetched = download_file_single_stream(
                     st,
                     &client,
@@ -1296,27 +1510,6 @@ async fn run_artifact_download(
                 cumulative_done += fetched;
             }
 
-            // Verify SHA-256 against pinned LFS OID for primary single-file artifact
-            if rel_file == &art.filename {
-                let p_hash = part_path.clone();
-                let computed_sha =
-                    tokio::task::spawn_blocking(move || sha256_file(&p_hash)).await??;
-                if let Some(ref expected_oid) = art.sha256
-                    && expected_oid.len() == 64
-                    && !expected_oid.eq_ignore_ascii_case(&computed_sha)
-                {
-                    let _ = fs::remove_file(&part_path);
-                    let _ = fs::remove_file(&done_path);
-                    bail!(
-                        "SHA-256 mismatch for {}: expected {}, got {}",
-                        rel_file,
-                        expected_oid,
-                        computed_sha
-                    );
-                }
-                primary_sha = Some(computed_sha);
-            }
-
             let _ = fs::remove_file(&done_path);
             fs::rename(&part_path, &final_path)?;
         } else if let Ok(m) = fs::metadata(&final_path) {
@@ -1329,6 +1522,18 @@ async fn run_artifact_download(
     }
 
     let local = primary_local.ok_or_else(|| anyhow::anyhow!("no files fetched for artifact"))?;
+    info!(artifact_id = %art.id, files = files_to_fetch.len(), "verifying SHA-256 of every downloaded file");
+    let primary_sha = {
+        let dir = art_dir.clone();
+        let files = files_to_fetch.clone();
+        let st2 = st.clone();
+        Some(
+            tokio::task::spawn_blocking(move || {
+                verify_artifact_envelope(&dir, &files, &expected, &st2.shutting_down)
+            })
+            .await??,
+        )
+    };
     st.db
         .set_artifact_local_path(
             art.id.clone(),
@@ -1476,6 +1681,8 @@ async fn download_file_parallel_chunks(
     let session_bytes = Arc::new(AtomicU64::new(0));
     let abort_flag = Arc::new(AtomicBool::new(false));
     let abort_reason: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    // Set only by the low-disk watchdog: then the partial file is deleted to free space.
+    let discard_partial = AtomicBool::new(false);
     let completed_lock = Arc::new(std::sync::Mutex::new(completed_set));
     let done_path_arc = Arc::new(done_path.to_path_buf());
     let started = Instant::now();
@@ -1640,6 +1847,9 @@ async fn download_file_parallel_chunks(
                         let f_write = file_w.clone();
                         let write_res = tokio::task::spawn_blocking(move || -> Result<()> {
                             f_write.write_all_at(&buf, start)?;
+                            // On disk before the chunk is recorded as done: a kept .part.done
+                            // must never list chunks a crash or power loss lost.
+                            f_write.sync_data()?;
                             fadvise_dontneed(&f_write, start, buf.len() as u64);
                             Ok(())
                         })
@@ -1741,6 +1951,7 @@ async fn download_file_parallel_chunks(
                     ?mode,
                     "free disk space dropped below safety reserve mid-download; aborting and cleaning .part"
                 );
+                discard_partial.store(true, Ordering::Relaxed);
                 abort_flag.store(true, Ordering::Relaxed);
                 *abort_reason.lock().unwrap() = Some(format!(
                     "skipped:insufficient_disk (live free {:.1} GiB < reserve {:.1} GiB)",
@@ -1765,9 +1976,14 @@ async fn download_file_parallel_chunks(
             .unwrap()
             .clone()
             .unwrap_or_else(|| "parallel download aborted".to_string());
-        // Always remove .part on cancel, shutdown, or low-disk safety abort
-        let _ = fs::remove_file(part_path);
-        let _ = fs::remove_file(done_path);
+        // Keep .part and .part.done on shutdown or cancel, so the next attempt (e.g. after an
+        // msd switch) resumes from the finished chunks instead of starting over. Only the
+        // low-disk watchdog deletes them, because there the space itself is the problem.
+        // A partial whose artifact is no longer needed is removed by reap_unreferenced_models.
+        if discard_partial.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(part_path);
+            let _ = fs::remove_file(done_path);
+        }
         bail!("{msg}");
     }
 
@@ -1808,7 +2024,6 @@ async fn download_file_single_stream(
     let final_file_len: u64;
     loop {
         if st.shutting_down.load(Ordering::Relaxed) {
-            let _ = fs::remove_file(part_path);
             bail!("download cancelled: daemon shutting down");
         }
         let resume_from = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
@@ -1837,11 +2052,9 @@ async fn download_file_single_stream(
         let send_res = tokio::select! {
             biased;
             _ = st.shutdown_notify.notified() => {
-                let _ = fs::remove_file(part_path);
                 bail!("download cancelled: daemon shutting down");
             }
             _ = cancel_notify.notified() => {
-                let _ = fs::remove_file(part_path);
                 bail!("download cancelled by user");
             }
             r = req.send() => r,
@@ -1855,11 +2068,9 @@ async fn download_file_single_stream(
                 tokio::select! {
                     biased;
                     _ = st.shutdown_notify.notified() => {
-                        let _ = fs::remove_file(part_path);
                         bail!("download cancelled: daemon shutting down");
                     }
                     _ = cancel_notify.notified() => {
-                        let _ = fs::remove_file(part_path);
                         bail!("download cancelled by user");
                     }
                     _ = tokio::time::sleep(delay) => {}
@@ -1885,11 +2096,9 @@ async fn download_file_single_stream(
                 tokio::select! {
                     biased;
                     _ = st.shutdown_notify.notified() => {
-                        let _ = fs::remove_file(part_path);
                         bail!("download cancelled: daemon shutting down");
                     }
                     _ = cancel_notify.notified() => {
-                        let _ = fs::remove_file(part_path);
                         bail!("download cancelled by user");
                     }
                     _ = tokio::time::sleep(delay) => {}
@@ -1916,19 +2125,16 @@ async fn download_file_single_stream(
         loop {
             if st.shutting_down.load(Ordering::Relaxed) {
                 drop(file);
-                let _ = fs::remove_file(part_path);
                 bail!("download cancelled: daemon shutting down");
             }
             let next_item = tokio::select! {
                 biased;
                 _ = st.shutdown_notify.notified() => {
                     drop(file);
-                    let _ = fs::remove_file(part_path);
                     bail!("download cancelled: daemon shutting down");
                 }
                 _ = cancel_notify.notified() => {
                     drop(file);
-                    let _ = fs::remove_file(part_path);
                     bail!("download cancelled by user");
                 }
                 item = stream.next() => item,
@@ -2010,11 +2216,9 @@ async fn download_file_single_stream(
                 tokio::select! {
                     biased;
                     _ = st.shutdown_notify.notified() => {
-                        let _ = fs::remove_file(part_path);
                         bail!("download cancelled: daemon shutting down");
                     }
                     _ = cancel_notify.notified() => {
-                        let _ = fs::remove_file(part_path);
                         bail!("download cancelled by user");
                     }
                     _ = tokio::time::sleep(delay) => {}
@@ -2153,6 +2357,7 @@ pub async fn reap_unreferenced_models(
     let keep_top = st.cfg.keep_top_n_models;
     let l1_min = st.cfg.l1_min_pass_rate;
     let devices = st.cfg.enabled_devices.clone();
+    let cache_dir = st.cfg.models_cache_dir();
 
     let (unreferenced, pinned) = st
         .db
@@ -2184,7 +2389,9 @@ pub async fn reap_unreferenced_models(
 
             let mut unref = Vec::new();
             for a in arts {
-                if a.hf_repo == "local" || a.local_path.is_none() {
+                // Finished weights, or a partial download kept across a restart or cancel.
+                let on_disk = a.local_path.is_some() || cache_dir.join(&a.id).exists();
+                if a.hf_repo == "local" || !on_disk {
                     continue;
                 }
                 if db_ro::artifact_active_refcount(conn, &a.id, &devices)? == 0 {
@@ -2196,10 +2403,18 @@ pub async fn reap_unreferenced_models(
         .await?;
 
     let active_art = st.active_artifact_id.read().await.clone();
+    let in_flight: HashSet<String> = st
+        .in_flight_downloads
+        .lock()
+        .await
+        .keys()
+        .cloned()
+        .collect();
     let mut deleted = 0;
     let mut freed_total = 0;
     for aid in unreferenced {
-        if pinned.contains(&aid)
+        if in_flight.contains(&aid)
+            || pinned.contains(&aid)
             || protected_artifact_id == Some(aid.as_str())
             || active_art.as_deref() == Some(aid.as_str())
         {
@@ -2215,8 +2430,11 @@ pub async fn reap_unreferenced_models(
     Ok((deleted, freed_total))
 }
 
-/// Sweep any incomplete `*.part` files in `cache/models/` on daemon startup.
-pub fn sweep_partial_downloads(cfg: &MsConfig) {
+/// Startup sweep of `cache/models/`: keep resumable progress (`.part` + `.part.done`) for
+/// artifacts in `needed` (an unfinished config still uses them) so a restart does not throw
+/// away a half-finished download; delete partials nothing needs, and half-written chunk lists
+/// (`.done.tmp`) always.
+pub fn sweep_partial_downloads(cfg: &MsConfig, needed: &HashSet<String>) {
     let root = cfg.models_cache_dir();
     if !root.exists() {
         return;
@@ -2230,10 +2448,12 @@ pub fn sweep_partial_downloads(cfg: &MsConfig) {
                 for f in sub.flatten() {
                     let fp = f.path();
                     let fname = fp.file_name().and_then(|x| x.to_str()).unwrap_or("");
-                    if fname.ends_with(".part")
-                        || fname.ends_with(".part.done")
-                        || fname.ends_with(".done.tmp")
-                    {
+                    let needed_here = p
+                        .file_name()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|id| needed.contains(id));
+                    let partial = fname.ends_with(".part") || fname.ends_with(".part.done");
+                    if fname.ends_with(".done.tmp") || (partial && !needed_here) {
                         let _ = fs::remove_file(&fp);
                     }
                 }
@@ -2776,6 +2996,505 @@ mod tests {
         server_handle.abort();
     }
 
+    /// Serves `payload` with Range support. While `hang` is set, only the first 64 KiB chunk is
+    /// answered; every other request stalls (so a download can be interrupted part-way).
+    async fn hanging_range_server(
+        payload: Arc<Vec<u8>>,
+        hang: Arc<AtomicBool>,
+        req_count: Arc<AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::{Router, http::HeaderMap, http::StatusCode, routing::get};
+        let app = Router::new().route(
+            "/model.gguf",
+            get(move |headers: HeaderMap| {
+                let data = payload.clone();
+                let hang = hang.clone();
+                let rc = req_count.clone();
+                async move {
+                    rc.fetch_add(1, Ordering::Relaxed);
+                    let total = data.len();
+                    let (start, end) = headers
+                        .get("range")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|r| r.strip_prefix("bytes="))
+                        .and_then(|r| r.split_once('-'))
+                        .map(|(s, e)| {
+                            let s = s.parse::<usize>().unwrap_or(0);
+                            (s, e.parse::<usize>().unwrap_or(total - 1).min(total - 1))
+                        })
+                        .unwrap_or((0, total - 1));
+                    if start > 0 && hang.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                    let mut h = HeaderMap::new();
+                    h.insert(
+                        "content-range",
+                        format!("bytes {start}-{end}/{total}").parse().unwrap(),
+                    );
+                    (StatusCode::PARTIAL_CONTENT, h, data[start..=end].to_vec())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/model.gguf"), handle)
+    }
+
+    fn download_test_state(dir: &Path) -> Arc<DaemonState> {
+        download_test_state_with(dir, false)
+    }
+
+    fn download_test_state_with(dir: &Path, delete_models_on_complete: bool) -> Arc<DaemonState> {
+        let cfg = MsConfig {
+            data_root: dir.to_path_buf(),
+            runtime_dir: dir.join("run"),
+            delete_models_on_complete,
+            ..Default::default()
+        };
+        let db = Db::open(cfg.db_path()).unwrap();
+        let hw = ms_core::types::HardwareProfile {
+            id: "hw-test".into(),
+            hostname: "localhost".into(),
+            detected_at: "2026-01-01T00:00:00Z".into(),
+            cpu_model: "test".into(),
+            cpu_cores: 8,
+            ram_bytes: 64 * GIB,
+            rapl_readable: false,
+            docker_root_dir: None,
+            docker_root_free_bytes: None,
+            docker_root_on_root_fs: false,
+            data_root_free_bytes: Some(500 * GIB),
+            devices: vec![],
+        };
+        DaemonState::new(cfg, db, hw, vec![])
+    }
+
+    fn download_test_artifact(len: usize) -> ArtifactRecord {
+        ArtifactRecord {
+            id: "art-keep-part".into(),
+            model_id: "org/test".into(),
+            hf_repo: "org/test".into(),
+            hf_commit_sha: "deadbeef".into(),
+            filename: "model.gguf".into(),
+            shard_files: vec![],
+            quantization: "Q4_K_M".into(),
+            format: ArtifactFormat::Gguf,
+            size_bytes: len as u64,
+            sha256: None,
+            local_path: None,
+            gguf_meta: None,
+            fetched_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_mid_download_keeps_progress_for_resume() {
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..(300 * 1024))
+                .map(|i| ((i * 7 + 3) & 0xff) as u8)
+                .collect(),
+        );
+        let hang = Arc::new(AtomicBool::new(true));
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let (url, server) = hanging_range_server(payload.clone(), hang.clone(), reqs.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("model.gguf.part");
+        let done = dir.path().join("model.gguf.part.done");
+        let art = download_test_artifact(payload.len());
+        let client = reqwest::Client::new();
+
+        // 1. Chunk 0 lands, chunk 1 stalls, then the daemon shuts down (e.g. an msd switch).
+        let st = download_test_state(dir.path());
+        let task = {
+            let (st, client, url, art, part, done, len) = (
+                st.clone(),
+                client.clone(),
+                url.clone(),
+                art.clone(),
+                part.clone(),
+                done.clone(),
+                payload.len() as u64,
+            );
+            tokio::spawn(async move {
+                download_file_parallel_chunks(
+                    &st,
+                    &client,
+                    &None,
+                    &url,
+                    &art,
+                    "model.gguf",
+                    &part,
+                    &done,
+                    len,
+                    64 * 1024,
+                    0,
+                    1,
+                    0,
+                    DownloadMode::Prefetch,
+                )
+                .await
+            })
+        };
+        let t0 = Instant::now();
+        while !fs::read_to_string(&done).is_ok_and(|s| s.contains("[0]")) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "chunk 0 never completed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        st.request_shutdown();
+        assert!(
+            task.await.unwrap().is_err(),
+            "an interrupted download reports an error"
+        );
+        assert!(part.exists(), ".part must survive a shutdown");
+        assert!(done.exists(), ".part.done must survive a shutdown");
+
+        // 2. The next daemon resumes: only chunks 1..=4 are fetched.
+        hang.store(false, Ordering::Relaxed);
+        let before = reqs.load(Ordering::Relaxed);
+        let st2 = download_test_state(dir.path());
+        download_file_parallel_chunks(
+            &st2,
+            &client,
+            &None,
+            &url,
+            &art,
+            "model.gguf",
+            &part,
+            &done,
+            payload.len() as u64,
+            64 * 1024,
+            0,
+            2,
+            0,
+            DownloadMode::Foreground,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reqs.load(Ordering::Relaxed) - before,
+            4,
+            "chunk 0 must not be re-fetched"
+        );
+        assert_eq!(fs::read(&part).unwrap(), *payload);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn single_stream_shutdown_keeps_partial_file() {
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..(300 * 1024))
+                .map(|i| ((i * 5 + 1) & 0xff) as u8)
+                .collect(),
+        );
+        let hang = Arc::new(AtomicBool::new(true));
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let (url, server) = hanging_range_server(payload.clone(), hang.clone(), reqs.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("model.gguf.part");
+        // A previous session left the first 64 KiB; the resume request (start > 0) stalls.
+        fs::write(&part, &payload[..64 * 1024]).unwrap();
+        let art = download_test_artifact(payload.len());
+        let st = download_test_state(dir.path());
+        let task = {
+            let (st, url, art, part) = (st.clone(), url.clone(), art.clone(), part.clone());
+            tokio::spawn(async move {
+                download_file_single_stream(
+                    &st,
+                    &reqwest::Client::new(),
+                    &None,
+                    &url,
+                    &art,
+                    "model.gguf",
+                    "model.gguf",
+                    &part,
+                    0,
+                    0,
+                    DownloadMode::Prefetch,
+                )
+                .await
+            })
+        };
+        let t0 = Instant::now();
+        while reqs.load(Ordering::Relaxed) == 0 {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "no request was made"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        st.request_shutdown();
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(fs::metadata(&part).map(|m| m.len()).ok(), Some(64 * 1024));
+        server.abort();
+    }
+
+    #[test]
+    fn startup_sweep_keeps_partials_that_are_still_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MsConfig {
+            data_root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let mk = |art: &str, name: &str| {
+            let d = cfg.models_cache_dir().join(art);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join(name), b"x").unwrap();
+            d.join(name)
+        };
+        let needed_part = mk("needed", "m.gguf.part");
+        let needed_done = mk("needed", "m.gguf.part.done");
+        let needed_tmp = mk("needed", "m.gguf.part.done.tmp");
+        let orphan_part = mk("orphan", "m.gguf.part");
+        let finished = mk("orphan", "done.gguf");
+        sweep_partial_downloads(&cfg, &HashSet::from(["needed".to_string()]));
+        assert!(
+            needed_part.exists() && needed_done.exists(),
+            "resumable progress is kept"
+        );
+        assert!(
+            !needed_tmp.exists(),
+            "half-written chunk lists are always removed"
+        );
+        assert!(!orphan_part.exists(), "partials nothing needs are removed");
+        assert!(
+            finished.exists(),
+            "finished weights are the reaper's business"
+        );
+    }
+
+    fn sha_hex(data: &[u8]) -> String {
+        hex::encode(Sha256::digest(data))
+    }
+
+    #[test]
+    fn manifest_requires_a_sha256_for_every_file() {
+        let good = "a".repeat(64);
+        let tree = |second_lfs: Option<&str>| {
+            vec![
+                HfTreeEntry {
+                    path: "Q8/m-00001-of-00002.gguf".into(),
+                    size: 1,
+                    lfs: Some(HfLfsInfo {
+                        oid: good.clone(),
+                        size: 1,
+                    }),
+                },
+                HfTreeEntry {
+                    path: "Q8/m-00002-of-00002.gguf".into(),
+                    size: 1,
+                    lfs: second_lfs.map(|o| HfLfsInfo {
+                        oid: o.into(),
+                        size: 1,
+                    }),
+                },
+                HfTreeEntry {
+                    path: "README.md".into(),
+                    size: 1,
+                    lfs: None,
+                },
+            ]
+        };
+        let files = vec![
+            "Q8/m-00001-of-00002.gguf".to_string(),
+            "Q8/m-00002-of-00002.gguf".to_string(),
+        ];
+        // No hash, a short hash, or a file absent from the tree: refuse (fail closed).
+        assert!(expected_sha256_manifest(tree(None), &files).is_err());
+        assert!(expected_sha256_manifest(tree(Some("abc")), &files).is_err());
+        let mut missing = files.clone();
+        missing.push("Q8/extra.gguf".into());
+        assert!(expected_sha256_manifest(tree(Some(&good)), &missing).is_err());
+        let m = expected_sha256_manifest(tree(Some(&good.to_uppercase())), &files).unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["Q8/m-00002-of-00002.gguf"], good, "stored lower-case");
+    }
+
+    #[test]
+    fn envelope_check_covers_every_shard_and_deletes_bad_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = vec![
+            "Q8/m-00001-of-00002.gguf".to_string(),
+            "Q8/m-00002-of-00002.gguf".to_string(),
+        ];
+        fs::write(dir.path().join("m-00001-of-00002.gguf"), b"shard one").unwrap();
+        fs::write(
+            dir.path().join("m-00002-of-00002.gguf"),
+            b"shard two, tampered",
+        )
+        .unwrap();
+        let mut expected = HashMap::new();
+        expected.insert(files[0].clone(), sha_hex(b"shard one"));
+        expected.insert(files[1].clone(), sha_hex(b"shard two"));
+
+        // The second (non-primary) shard is wrong: the whole artifact is rejected.
+        let err = verify_artifact_envelope(dir.path(), &files, &expected, &AtomicBool::new(false))
+            .unwrap_err();
+        assert!(err.to_string().contains("m-00002-of-00002.gguf"), "{err}");
+        assert!(
+            !dir.path().join("m-00002-of-00002.gguf").exists(),
+            "bad shard deleted"
+        );
+        assert!(
+            dir.path().join("m-00001-of-00002.gguf").exists(),
+            "good shard kept"
+        );
+        assert!(!dir.path().join(VERIFIED_MARKER).exists());
+
+        // Re-fetched correctly: accepted, marker written, primary hash returned.
+        fs::write(dir.path().join("m-00002-of-00002.gguf"), b"shard two").unwrap();
+        let primary =
+            verify_artifact_envelope(dir.path(), &files, &expected, &AtomicBool::new(false))
+                .unwrap();
+        assert_eq!(primary, sha_hex(b"shard one"));
+        assert!(dir.path().join(VERIFIED_MARKER).exists());
+
+        // A missing file fails too.
+        fs::remove_file(dir.path().join("m-00001-of-00002.gguf")).unwrap();
+        assert!(
+            verify_artifact_envelope(dir.path(), &files, &expected, &AtomicBool::new(false))
+                .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn cached_artifact_without_marker_is_verified_before_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = download_test_state(dir.path());
+        let mut art = download_test_artifact(4);
+        let art_dir = st.cfg.models_cache_dir().join(&art.id);
+        fs::create_dir_all(&art_dir).unwrap();
+        let weights = art_dir.join("model.gguf");
+        fs::write(&weights, b"evil").unwrap();
+        art.local_path = Some(weights.to_string_lossy().into_owned());
+        st.db
+            .upsert_model(ms_core::types::ModelRecord {
+                id: "org/test".into(),
+                display_name: "t".into(),
+                source_spec: "org/test".into(),
+                priority: 100,
+                status: ms_core::types::ModelStatus::Active,
+                error_message: None,
+                added_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .await
+            .unwrap();
+        st.db.upsert_artifact(art.clone()).await.unwrap();
+        // Manifest saved at an earlier download says the file should be "good".
+        let manifest = HashMap::from([("model.gguf".to_string(), sha_hex(b"good"))]);
+        fs::write(
+            art_dir.join(MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        assert!(
+            !cached_envelope_ok(&st, &art).await.unwrap(),
+            "tampered cache rejected"
+        );
+        assert!(!weights.exists());
+        let fresh = st
+            .db
+            .read({
+                let id = art.id.clone();
+                move |c| db_ro::get_artifact(c, &id)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.local_path, None, "artifact must be re-downloaded");
+
+        fs::write(&weights, b"good").unwrap();
+        assert!(cached_envelope_ok(&st, &art).await.unwrap());
+        assert!(art_dir.join(VERIFIED_MARKER).exists());
+    }
+
+    #[test]
+    fn envelope_check_stops_at_shutdown_without_judging() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = vec!["m.gguf".to_string()];
+        fs::write(dir.path().join("m.gguf"), b"tampered").unwrap();
+        let expected = HashMap::from([(files[0].clone(), sha_hex(b"good"))]);
+        let err = verify_artifact_envelope(dir.path(), &files, &expected, &AtomicBool::new(true))
+            .unwrap_err();
+        assert!(err.to_string().starts_with("download cancelled"), "{err}");
+        assert!(
+            dir.path().join("m.gguf").exists(),
+            "nothing deleted when interrupted"
+        );
+        assert!(!dir.path().join(VERIFIED_MARKER).exists());
+    }
+
+    #[test]
+    fn single_stream_never_resumes_a_parallel_partial() {
+        // A kept parallel .part is full-length and sparse; a single stream would treat its
+        // length as "already downloaded" (416 -> complete). It must start over instead.
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("m.gguf.part");
+        let done = dir.path().join("m.gguf.part.done");
+        let f = File::create(&part).unwrap();
+        f.set_len(1 << 20).unwrap();
+        fs::write(&done, b"{}").unwrap();
+        drop_parallel_partial_for_single_stream(&part, &done);
+        assert!(!part.exists() && !done.exists());
+        // A single-stream partial (no chunk list) is kept: it is a true prefix.
+        fs::write(&part, b"prefix").unwrap();
+        drop_parallel_partial_for_single_stream(&part, &done);
+        assert!(part.exists());
+    }
+
+    #[test]
+    fn cache_size_counts_allocated_bytes_not_sparse_length() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = File::create(dir.path().join("big.gguf.part")).unwrap();
+        f.set_len(1 << 30).unwrap(); // 1 GiB apparent
+        f.write_all_at(&[1u8; 4096], 0).unwrap();
+        drop(f);
+        let used = crate::logs::dir_size_bytes(dir.path());
+        assert!(
+            used < 1 << 20,
+            "a 1 GiB sparse partial with 4 KiB written counts {used} bytes"
+        );
+    }
+
+    #[tokio::test]
+    async fn reap_leaves_in_flight_downloads_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = download_test_state_with(dir.path(), true);
+        let art = download_test_artifact(4);
+        let art_dir = st.cfg.models_cache_dir().join(&art.id);
+        fs::create_dir_all(&art_dir).unwrap();
+        fs::write(art_dir.join("model.gguf.part"), b"xx").unwrap();
+        st.db
+            .upsert_model(ms_core::types::ModelRecord {
+                id: "org/test".into(),
+                display_name: "t".into(),
+                source_spec: "org/test".into(),
+                priority: 100,
+                status: ms_core::types::ModelStatus::Completed,
+                error_message: None,
+                added_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .await
+            .unwrap();
+        st.db.upsert_artifact(art.clone()).await.unwrap();
+        st.in_flight_downloads
+            .lock()
+            .await
+            .insert(art.id.clone(), Arc::new(tokio::sync::Notify::new()));
+        let (deleted, _) = reap_unreferenced_models(&st, None).await.unwrap();
+        assert_eq!(deleted, 0, "a running download's directory is not reaped");
+        assert!(art_dir.join("model.gguf.part").exists());
+        st.in_flight_downloads.lock().await.clear();
+        let (deleted, _) = reap_unreferenced_models(&st, None).await.unwrap();
+        assert_eq!(deleted, 1);
+    }
+
     #[tokio::test]
     async fn reap_skips_active_artifact_until_cleared() {
         let dir = tempfile::tempdir().unwrap();
@@ -2847,6 +3566,84 @@ mod tests {
         assert!(weight_path.exists());
 
         // Once active_artifact_id is cleared on terminal transition, reap deletes it immediately
+        *st.active_artifact_id.write().await = None;
+        let (deleted_after_clear, freed) = reap_unreferenced_models(&st, None).await.unwrap();
+        assert_eq!(deleted_after_clear, 1);
+        assert_eq!(freed, 4096);
+        assert!(!weight_path.exists());
+    }
+
+    #[tokio::test]
+    async fn reap_removes_partial_downloads_nothing_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MsConfig {
+            data_root: dir.path().to_path_buf(),
+            runtime_dir: dir.path().join("run"),
+            delete_models_on_complete: true,
+            keep_top_n_models: 1,
+            ..Default::default()
+        };
+        let db = Db::open(cfg.db_path()).unwrap();
+        let hw = ms_core::types::HardwareProfile {
+            id: "hw-test".into(),
+            hostname: "localhost".into(),
+            detected_at: "2026-01-01T00:00:00Z".into(),
+            cpu_model: "test".into(),
+            cpu_cores: 8,
+            ram_bytes: 64 * GIB,
+            rapl_readable: false,
+            docker_root_dir: None,
+            docker_root_free_bytes: None,
+            docker_root_on_root_fs: false,
+            data_root_free_bytes: Some(500 * GIB),
+            devices: vec![],
+        };
+        let st = Arc::new(DaemonState::new(cfg.clone(), db, hw, vec![]));
+
+        let art_id = "art-partial-reap";
+        let art_dir = cfg.models_cache_dir().join(art_id);
+        fs::create_dir_all(&art_dir).unwrap();
+        let weight_path = art_dir.join("model.gguf.part");
+        fs::write(&weight_path, vec![1u8; 4096]).unwrap();
+
+        st.db
+            .upsert_model(ms_core::types::ModelRecord {
+                id: "org/m1".into(),
+                display_name: "m1".into(),
+                source_spec: "org/m1".into(),
+                priority: 100,
+                status: ms_core::types::ModelStatus::Completed,
+                error_message: None,
+                added_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .await
+            .unwrap();
+        st.db
+            .upsert_artifact(ArtifactRecord {
+                id: art_id.into(),
+                model_id: "org/m1".into(),
+                hf_repo: "org/m1".into(),
+                hf_commit_sha: "abc".into(),
+                filename: "model.gguf".into(),
+                shard_files: vec![],
+                quantization: "Q4_K_M".into(),
+                format: ArtifactFormat::Gguf,
+                size_bytes: 4096,
+                sha256: None,
+                local_path: None, // a download that never finished
+                gguf_meta: None,
+                fetched_at: None,
+            })
+            .await
+            .unwrap();
+
+        // A partial kept across a restart: protected while it is the active artifact,
+        *st.active_artifact_id.write().await = Some(art_id.into());
+        let (deleted_while_active, _) = reap_unreferenced_models(&st, None).await.unwrap();
+        assert_eq!(deleted_while_active, 0);
+        assert!(weight_path.exists());
+
+        // and deleted once nothing needs it (no unfinished config references it).
         *st.active_artifact_id.write().await = None;
         let (deleted_after_clear, freed) = reap_unreferenced_models(&st, None).await.unwrap();
         assert_eq!(deleted_after_clear, 1);

@@ -161,7 +161,23 @@ async fn run_daemon(cfg: MsConfig, start_paused: bool) -> Result<()> {
     }
 
     // Sweep orphaned ephemeral work directories and partial downloads from prior crash
-    artifacts::sweep_partial_downloads(&cfg);
+    let devices = cfg.enabled_devices.clone();
+    let needed: Result<std::collections::HashSet<String>> = db
+        .read(move |conn| {
+            let mut ids = std::collections::HashSet::new();
+            for a in db_ro::list_artifacts(conn)? {
+                if db_ro::artifact_active_refcount(conn, &a.id, &devices)? > 0 {
+                    ids.insert(a.id);
+                }
+            }
+            Ok(ids)
+        })
+        .await;
+    match needed {
+        Ok(needed) => artifacts::sweep_partial_downloads(&cfg, &needed),
+        // Without the list nothing can be judged an orphan: keep every partial this time.
+        Err(e) => warn!(error = %e, "skipping partial-download sweep: cannot read artifacts"),
+    }
     if let Ok(entries) = fs::read_dir(cfg.work_dir()) {
         for entry in entries.flatten() {
             let p = entry.path();
