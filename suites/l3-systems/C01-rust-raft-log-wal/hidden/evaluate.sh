@@ -192,7 +192,11 @@ fn deterministic_state_machine_oracle_200_ops() {
         let exp_last = ref_entries.last().map(|e| e.index).unwrap_or(ref_snap_idx);
         assert_eq!(log.last_index(), exp_last);
         for e in &ref_entries {
-            assert_eq!(log.get(e.index), Some(e));
+            // Compare fields (std types), never the candidate's Entry PartialEq.
+            let g = log.get(e.index).expect("entry must exist");
+            assert_eq!(g.index, e.index);
+            assert_eq!(g.term, e.term);
+            assert_eq!(g.data, e.data);
             assert_eq!(log.term_at(e.index), Some(e.term));
         }
     }

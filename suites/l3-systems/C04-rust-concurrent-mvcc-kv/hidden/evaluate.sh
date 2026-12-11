@@ -91,7 +91,7 @@ fn first_committer_wins_and_write_skew_prevention() {
     t1.put("x", "200");
     t2.put("x", "300");
     assert!(t1.commit().is_ok());
-    assert_eq!(t2.commit(), Err(TxnError::WriteConflict));
+    assert!(matches!(t2.commit(), Err(TxnError::WriteConflict)), "expected Err(TxnError::WriteConflict)");
 
     // Write-skew: both read x & y (sum=300), T3 deducts 250 from x, T4 deducts 250 from y.
     // Under serializable isolation, AT MOST ONE may commit!
@@ -104,7 +104,7 @@ fn first_committer_wins_and_write_skew_prevention() {
     t3.put("x", "-50");
     t4.put("y", "-150");
     assert!(t3.commit_serializable().is_ok());
-    assert_eq!(t4.commit_serializable(), Err(TxnError::SerializationConflict));
+    assert!(matches!(t4.commit_serializable(), Err(TxnError::SerializationConflict)), "expected Err(TxnError::SerializationConflict)");
 
     // Phantom range write-skew via scan()
     let mut r1 = store.begin();
@@ -114,7 +114,7 @@ fn first_committer_wins_and_write_skew_prevention() {
     r1.put("p1", "v1");
     r2.put("p2", "v2");
     assert!(r1.commit_serializable().is_ok());
-    assert_eq!(r2.commit_serializable(), Err(TxnError::SerializationConflict));
+    assert!(matches!(r2.commit_serializable(), Err(TxnError::SerializationConflict)), "expected Err(TxnError::SerializationConflict)");
 }
 
 #[test]

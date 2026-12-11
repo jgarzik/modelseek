@@ -13,6 +13,15 @@ mkdir -p tests
 cat > tests/ms_hidden.rs <<'RUST_EOF'
 use bytecode_vm::{Expr, Op, Value, Vm, VmError};
 
+/// Grader-owned extraction via pattern matching (never the candidate's `PartialEq`).
+#[allow(unreachable_patterns)]
+fn int_of(v: &Value) -> Option<i64> {
+    match v {
+        Value::Int(i) => Some(*i),
+        _ => None,
+    }
+}
+
 fn v(s: &str) -> Box<Expr> { Box::new(Expr::Var(s.into())) }
 fn i(n: i64) -> Box<Expr> { Box::new(Expr::Int(n)) }
 fn add(a: Box<Expr>, b: Box<Expr>) -> Box<Expr> { Box::new(Expr::BinOp { op: Op::Add, left: a, right: b }) }
@@ -70,7 +79,7 @@ fn shared_mutable_upvalues_across_returned_closures() {
             ])),
         }),
     };
-    assert_eq!(vm.eval(&prog).unwrap(), Value::Int(22));
+    assert_eq!(int_of(&vm.eval(&prog).unwrap()), Some(22));
 }
 
 #[test]
@@ -95,7 +104,7 @@ fn nested_grandparent_capture_and_recursive_closure() {
         }),
         body: Box::new(Expr::Call { callee: v("fact"), args: vec![Expr::Int(10)] }),
     };
-    assert_eq!(vm.eval(&fact).unwrap(), Value::Int(3_628_800));
+    assert_eq!(int_of(&vm.eval(&fact).unwrap()), Some(3_628_800));
 
     // 3-level nested closure capturing grandparent `a` and parent `b`
     let deep = Expr::Let {
@@ -121,7 +130,7 @@ fn nested_grandparent_capture_and_recursive_closure() {
             args: vec![Expr::Int(4)],
         }),
     };
-    assert_eq!(vm.eval(&deep).unwrap(), Value::Int(127));
+    assert_eq!(int_of(&vm.eval(&deep).unwrap()), Some(127));
     assert!(matches!(
         vm.eval(&Expr::Call { callee: i(5), args: vec![] }),
         Err(VmError::NotCallable)
@@ -165,7 +174,7 @@ fn mark_sweep_gc_reclaims_cyclic_graphs_under_tight_cap() {
             ])),
         }),
     };
-    assert_eq!(vm.eval(&prog).unwrap(), Value::Int(66));
+    assert_eq!(int_of(&vm.eval(&prog).unwrap()), Some(66));
     assert!(vm.live_objects() < 500, "GC failed to bound cyclic allocations: live={}", vm.live_objects());
     let freed = vm.collect_garbage();
     assert!(vm.live_objects() == 0, "expected 0 live objects after full GC, got {} (freed={})", vm.live_objects(), freed);

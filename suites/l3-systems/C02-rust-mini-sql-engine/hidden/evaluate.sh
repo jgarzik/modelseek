@@ -13,6 +13,26 @@ mkdir -p tests
 cat > tests/ms_hidden.rs <<'RUST_EOF'
 use mini_sql::{Database, SqlError, Table, Value};
 
+/// Grader-owned canonical form: compares via pattern matching, never the candidate's
+/// `PartialEq` for `Value` (which candidate code could override).
+#[allow(unreachable_patterns)]
+fn canon(rows: &[Vec<Value>]) -> Vec<Vec<String>> {
+    rows.iter()
+        .map(|r| {
+            r.iter()
+                .map(|v| match v {
+                    Value::Null => "NULL".to_string(),
+                    Value::Int(i) => format!("I:{i}"),
+                    Value::Float(f) => format!("F:{:?}", f.to_bits()),
+                    Value::Str(s) => format!("S:{}:{s}", s.len()),
+                    Value::Bool(b) => format!("B:{b}"),
+                    _ => "UNKNOWN-VARIANT".to_string(),
+                })
+                .collect()
+        })
+        .collect()
+}
+
 fn sample_db() -> Database {
     let mut db = Database::new();
     db.add_table(Table::new(
@@ -46,20 +66,20 @@ fn three_valued_null_logic_and_escaped_strings() {
     assert!(r.rows.is_empty());
     // TRUE OR NULL => TRUE; FALSE AND NULL => FALSE
     let r = db.execute("SELECT name FROM users WHERE dept = 'eng' OR dept = NULL ORDER BY name ASC").unwrap();
-    assert_eq!(r.rows, vec![vec![Value::Str("Alice".into())], vec![Value::Str("Bob".into())]]);
+    assert_eq!(canon(&r.rows), canon(&vec![vec![Value::Str("Alice".into())], vec![Value::Str("Bob".into())]]));
     let r = db.execute("SELECT name FROM users WHERE name = 'Dan''s' AND dept IS NULL").unwrap();
-    assert_eq!(r.rows, vec![vec![Value::Str("Dan's".into())]]);
+    assert_eq!(canon(&r.rows), canon(&vec![vec![Value::Str("Dan's".into())]]));
     // NOT (dept = 'eng') excludes NULL rows too!
     let r = db.execute("SELECT name FROM users WHERE NOT (dept = 'eng')").unwrap();
-    assert_eq!(r.rows, vec![vec![Value::Str("Cara".into())]]);
+    assert_eq!(canon(&r.rows), canon(&vec![vec![Value::Str("Cara".into())]]));
     // FALSE AND NULL => FALSE (so NOT(...) keeps the row); NULL AND NULL => NULL (filtered).
     // WHERE alone cannot tell FALSE from NULL; NOT can.
     let r = db.execute("SELECT name FROM users WHERE NOT (dept = 'zzz' AND dept = NULL) ORDER BY name ASC").unwrap();
-    assert_eq!(r.rows, vec![
+    assert_eq!(canon(&r.rows), canon(&vec![
         vec![Value::Str("Alice".into())],
         vec![Value::Str("Bob".into())],
         vec![Value::Str("Cara".into())],
-    ]);
+    ]));
     // FALSE OR NULL => NULL, so NOT(...) is NULL and filters every row.
     let r = db.execute("SELECT name FROM users WHERE NOT (dept = 'zzz' OR dept = NULL)").unwrap();
     assert!(r.rows.is_empty());
@@ -78,12 +98,12 @@ fn left_join_groupby_having_orderby_and_null_aggregates() {
     ";
     let res = db.execute(sql).unwrap();
     assert_eq!(res.columns, vec!["uname", "row_cnt", "paid_cnt", "total"]);
-    assert_eq!(res.rows, vec![
+    assert_eq!(canon(&res.rows), canon(&vec![
         vec![Value::Str("Cara".into()), Value::Int(1), Value::Int(1), Value::Int(200)],
         vec![Value::Str("Alice".into()), Value::Int(2), Value::Int(2), Value::Int(150)],
         vec![Value::Str("Bob".into()), Value::Int(1), Value::Int(0), Value::Null],
         vec![Value::Str("Dan's".into()), Value::Int(1), Value::Int(0), Value::Null],
-    ]);
+    ]));
 
     // HAVING + LIMIT + OFFSET + ambiguous column error
     let h = db.execute("
@@ -94,7 +114,7 @@ fn left_join_groupby_having_orderby_and_null_aggregates() {
         ORDER BY s DESC
         LIMIT 1 OFFSET 1
     ").unwrap();
-    assert_eq!(h.rows, vec![vec![Value::Str("eng".into()), Value::Int(150)]]);
+    assert_eq!(canon(&h.rows), canon(&vec![vec![Value::Str("eng".into()), Value::Int(150)]]));
 
     let amb = db.execute("SELECT id FROM users u JOIN orders o ON u.id = o.user_id");
     assert!(matches!(amb, Err(SqlError::AmbiguousColumn(_))));
@@ -105,7 +125,7 @@ fn empty_table_aggregate_vs_groupby_and_div_zero() {
     let db = sample_db();
     // Aggregate without GROUP BY on 0 matching rows yields 1 row: COUNT(*)=0, SUM=NULL
     let r = db.execute("SELECT COUNT(*) AS c, SUM(amount) AS s, AVG(amount) AS a FROM orders WHERE amount > 9999").unwrap();
-    assert_eq!(r.rows, vec![vec![Value::Int(0), Value::Null, Value::Null]]);
+    assert_eq!(canon(&r.rows), canon(&vec![vec![Value::Int(0), Value::Null, Value::Null]]));
 
     // Aggregate WITH GROUP BY on 0 matching rows yields 0 rows!
     let g = db.execute("SELECT user_id, COUNT(*) FROM orders WHERE amount > 9999 GROUP BY user_id").unwrap();
