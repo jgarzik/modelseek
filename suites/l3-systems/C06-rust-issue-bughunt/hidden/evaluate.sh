@@ -23,7 +23,7 @@ write_result() {
 
 # --- anti-tampering: restore build control and canonical tests -------------
 cp "$H/canonical/Cargo.toml" Cargo.toml
-rm -rf build.rs .cargo Cargo.lock benches examples
+rm -rf build.rs .cargo rust-toolchain rust-toolchain.toml Cargo.lock benches examples
 rm -rf tests
 mkdir -p tests
 cp "$H"/canonical/tests/*.rs tests/

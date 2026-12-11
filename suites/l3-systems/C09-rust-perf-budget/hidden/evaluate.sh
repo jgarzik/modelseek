@@ -25,7 +25,7 @@ result() { # compiled f2p_ok p2p_ok passed
 
 # --- anti-tampering: restore build control and canonical tests ----------------
 cp "$H/Cargo.toml" Cargo.toml
-rm -rf build.rs .cargo
+rm -rf build.rs .cargo rust-toolchain rust-toolchain.toml benches examples
 mkdir -p tests/common tests/ms_hidden_support
 cp "$H/visible/report.rs" "$H/visible/sessions.rs" "$H/visible/cli.rs" tests/
 cp "$H/visible/common/mod.rs" tests/common/mod.rs

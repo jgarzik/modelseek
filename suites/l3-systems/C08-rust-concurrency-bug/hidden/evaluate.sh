@@ -24,7 +24,7 @@ write() { # compiled f2p_ok p2p_ok passed
 
 # --- anti-tampering: restore build control and canonical tests ---
 cp "$H/Cargo.toml" Cargo.toml
-rm -rf build.rs .cargo Cargo.lock examples benches tests
+rm -rf build.rs .cargo rust-toolchain rust-toolchain.toml Cargo.lock examples benches tests
 mkdir -p tests
 cp "$H/scheduler.rs" tests/scheduler.rs
 cp "$H/ms_hidden.rs" tests/ms_hidden.rs
