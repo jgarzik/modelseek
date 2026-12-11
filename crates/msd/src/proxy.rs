@@ -736,8 +736,10 @@ async fn handle_chat_completion(
     let mut decode_tok_s = None;
     let mut calls = Vec::new();
     let mut content = String::new();
+    let mut prompt_ms = None;
 
     if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+        prompt_ms = crate::budget::prompt_ms_from_timings(&val);
         extract_usage_and_timings(
             &val,
             &mut prompt_tokens,
@@ -776,7 +778,7 @@ async fn handle_chat_completion(
     }
 
     if let Some(call) = llm_call {
-        call.finish(total_ms, None, prefill_tok_s, decode_tok_s);
+        call.finish(total_ms, prompt_ms, prefill_tok_s, decode_tok_s);
     }
     record_turn(
         &st,

@@ -8,7 +8,6 @@
 //! budget) still stops hangs and runaway loops.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
@@ -18,7 +17,9 @@ pub const POLICY: &str = "normalized-v1";
 
 /// Time to charge for one LLM call: its prefill part (time to first token) at
 /// `min(1, measured prefill / reference prefill)` of real time and its generation part at
-/// `min(1, measured decode / reference decode)`. Unknown speeds are charged at real time.
+/// `min(1, measured decode / reference decode)`. Unknown speeds are charged at real time. With
+/// no prefill time known, the whole call gets the larger (less discounted) of the two factors,
+/// so prompt processing is never charged at the decode discount.
 pub fn charge_ms(
     total_ms: f64,
     ttft_ms: Option<f64>,
@@ -28,14 +29,28 @@ pub fn charge_ms(
     ref_decode_tok_s: f64,
 ) -> f64 {
     let total = total_ms.max(0.0);
-    let prefill = ttft_ms.unwrap_or(0.0).clamp(0.0, total);
-    let generate = total - prefill;
     let factor = |measured: Option<f64>, reference: f64| match measured {
         Some(m) if m.is_finite() && m > 0.0 && reference > 0.0 => (m / reference).min(1.0),
         _ => 1.0,
     };
-    prefill * factor(prefill_tok_s, ref_prefill_tok_s)
-        + generate * factor(decode_tok_s, ref_decode_tok_s)
+    let f_prefill = factor(prefill_tok_s, ref_prefill_tok_s);
+    let f_decode = factor(decode_tok_s, ref_decode_tok_s);
+    match ttft_ms {
+        Some(t) => {
+            let prefill = t.clamp(0.0, total);
+            prefill * f_prefill + (total - prefill) * f_decode
+        }
+        None => total * f_prefill.max(f_decode),
+    }
+}
+
+/// Prompt-processing time of a non-streaming llama.cpp response (`timings.prompt_ms`), used as
+/// its time to first token.
+pub fn prompt_ms_from_timings(val: &serde_json::Value) -> Option<f64> {
+    val.get("timings")?
+        .get("prompt_ms")?
+        .as_f64()
+        .filter(|v| v.is_finite() && *v >= 0.0)
 }
 
 /// Why a run must stop, if it must: budget used up on the normalized clock, or the hard
@@ -57,16 +72,29 @@ pub fn clock_verdict(
 
 /// Per-run clock shared by the LLM proxy (which reports calls) and the sandbox (which enforces
 /// the budget).
+///
+/// Charged time = real time with no LLM call open + LLM time, where LLM time is the normalized
+/// charge of finished calls plus calls in flight at the last finished call's factor, capped at
+/// the real time some call was open. Overlapping calls therefore never give back tool time,
+/// and the charge never exceeds real time.
 pub struct RunClock {
     started: Instant,
     ref_prefill_tok_s: f64,
     ref_decode_tok_s: f64,
-    llm_real_us: AtomicU64,
-    llm_charged_us: AtomicU64,
-    /// Charge factor of the last finished call (parts per million), applied to calls still in
-    /// flight so a long slow generation is not counted at full real time meanwhile.
-    last_factor_ppm: AtomicU64,
-    in_flight: Mutex<HashMap<u32, Instant>>,
+    inner: Mutex<ClockInner>,
+}
+
+struct ClockInner {
+    /// Real seconds with at least one call open, over closed busy periods.
+    busy_closed: f64,
+    /// Start of the current busy period, while any call is open.
+    busy_since: Option<Instant>,
+    in_flight: HashMap<u32, Instant>,
+    /// Normalized seconds charged for finished calls.
+    llm_charged: f64,
+    /// Charge factor of the last finished call, applied to calls still in flight so a long
+    /// slow generation is not counted at full real time meanwhile.
+    last_factor: f64,
 }
 
 impl RunClock {
@@ -75,10 +103,13 @@ impl RunClock {
             started: Instant::now(),
             ref_prefill_tok_s,
             ref_decode_tok_s,
-            llm_real_us: AtomicU64::new(0),
-            llm_charged_us: AtomicU64::new(0),
-            last_factor_ppm: AtomicU64::new(1_000_000),
-            in_flight: Mutex::new(HashMap::new()),
+            inner: Mutex::new(ClockInner {
+                busy_closed: 0.0,
+                busy_since: None,
+                in_flight: HashMap::new(),
+                llm_charged: 0.0,
+                last_factor: 1.0,
+            }),
         })
     }
 
@@ -86,7 +117,7 @@ impl RunClock {
     /// real time, e.g. for a failed or cancelled call).
     pub fn begin(self: &Arc<Self>, seq_idx: u32) -> LlmCall {
         let at = Instant::now();
-        self.in_flight.lock().unwrap().insert(seq_idx, at);
+        self.begin_at(seq_idx, at);
         LlmCall {
             clock: self.clone(),
             seq_idx,
@@ -95,38 +126,51 @@ impl RunClock {
         }
     }
 
-    fn end(&self, seq_idx: u32, real_ms: f64, charged_ms: f64) {
-        self.in_flight.lock().unwrap().remove(&seq_idx);
-        self.llm_real_us
-            .fetch_add((real_ms.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
-        self.llm_charged_us
-            .fetch_add((charged_ms.max(0.0) * 1000.0) as u64, Ordering::Relaxed);
-        if real_ms > 0.0 {
-            let ppm = ((charged_ms / real_ms).clamp(0.0, 1.0) * 1_000_000.0) as u64;
-            self.last_factor_ppm.store(ppm, Ordering::Relaxed);
+    fn begin_at(&self, seq_idx: u32, now: Instant) {
+        let mut g = self.inner.lock().unwrap();
+        if g.in_flight.is_empty() {
+            g.busy_since = Some(now);
+        }
+        g.in_flight.insert(seq_idx, now);
+    }
+
+    fn end_at(&self, seq_idx: u32, now: Instant, charged_ms: f64) {
+        let mut g = self.inner.lock().unwrap();
+        let Some(start) = g.in_flight.remove(&seq_idx) else {
+            return;
+        };
+        if g.in_flight.is_empty()
+            && let Some(since) = g.busy_since.take()
+        {
+            g.busy_closed += now.saturating_duration_since(since).as_secs_f64();
+        }
+        let real = now.saturating_duration_since(start).as_secs_f64();
+        let charged = (charged_ms / 1000.0).max(0.0);
+        g.llm_charged += charged;
+        if real > 0.0 {
+            g.last_factor = (charged / real).clamp(0.0, 1.0);
         }
     }
 
-    /// Seconds charged so far: real time outside LLM calls plus the normalized time of finished
-    /// calls and of calls in flight.
+    /// Seconds charged so far.
     pub fn charged_secs(&self) -> f64 {
         self.charged_secs_at(Instant::now())
     }
 
     fn charged_secs_at(&self, now: Instant) -> f64 {
-        let wall = now.duration_since(self.started).as_secs_f64();
-        let real = self.llm_real_us.load(Ordering::Relaxed) as f64 / 1e6;
-        let charged = self.llm_charged_us.load(Ordering::Relaxed) as f64 / 1e6;
-        let factor = self.last_factor_ppm.load(Ordering::Relaxed) as f64 / 1e6;
-        let in_flight: f64 = self
+        let g = self.inner.lock().unwrap();
+        let wall = now.saturating_duration_since(self.started).as_secs_f64();
+        let busy = g.busy_closed
+            + g.busy_since
+                .map(|t| now.saturating_duration_since(t).as_secs_f64())
+                .unwrap_or(0.0);
+        let in_flight: f64 = g
             .in_flight
-            .lock()
-            .unwrap()
             .values()
             .map(|t| now.saturating_duration_since(*t).as_secs_f64())
             .sum();
-        // Overlapping calls (rare) can make this smaller than it should be; never negative.
-        (wall - real - in_flight + charged + in_flight * factor).max(0.0)
+        let llm = (g.llm_charged + in_flight * g.last_factor).min(busy);
+        (wall - busy).max(0.0) + llm
     }
 }
 
@@ -154,7 +198,7 @@ impl LlmCall {
             self.clock.ref_prefill_tok_s,
             self.clock.ref_decode_tok_s,
         );
-        self.clock.end(self.seq_idx, total_ms, charged);
+        self.clock.end_at(self.seq_idx, Instant::now(), charged);
         self.done = true;
     }
 }
@@ -163,7 +207,7 @@ impl Drop for LlmCall {
     fn drop(&mut self) {
         if !self.done {
             let real = self.at.elapsed().as_secs_f64() * 1000.0;
-            self.clock.end(self.seq_idx, real, real);
+            self.clock.end_at(self.seq_idx, Instant::now(), real);
         }
     }
 }
@@ -223,21 +267,60 @@ mod tests {
     }
 
     #[test]
+    fn unknown_prompt_time_is_not_charged_at_the_decode_discount() {
+        // No time to first token (non-streaming without timings): the whole call gets the
+        // smaller discount of the two (here prefill at full speed -> real time).
+        let c = charge_ms(60_000.0, None, Some(4000.0), Some(50.0), 2000.0, 250.0);
+        assert!((c - 60_000.0).abs() < 1e-6, "{c}");
+        let c = charge_ms(10_000.0, None, Some(500.0), Some(50.0), 2000.0, 250.0);
+        assert!((c - 2_500.0).abs() < 1e-6, "{c}");
+    }
+
+    #[test]
+    fn non_streaming_prompt_time_comes_from_llama_timings() {
+        let v = serde_json::json!({"timings": {"prompt_ms": 50000.0, "predicted_ms": 10000.0}});
+        assert_eq!(prompt_ms_from_timings(&v), Some(50_000.0));
+        assert_eq!(prompt_ms_from_timings(&serde_json::json!({})), None);
+    }
+
+    fn at(clock: &RunClock, secs: u64) -> Instant {
+        clock.started + Duration::from_secs(secs)
+    }
+
+    #[test]
     fn clock_charges_tool_time_in_full_and_llm_time_normalized() {
         let clock = RunClock::new(2000.0, 250.0);
-        let t0 = clock.started;
-        // Simulate: a finished 8 s call charged 2 s; 1 s of tool time around it.
-        clock.end(0, 8_000.0, 2_000.0);
-        let charged = clock.charged_secs_at(t0 + Duration::from_secs(9));
+        // 1 s of tool time, then an 8 s call charged 2 s: 3 s.
+        clock.begin_at(0, at(&clock, 1));
+        clock.end_at(0, at(&clock, 9), 2_000.0);
+        let charged = clock.charged_secs_at(at(&clock, 9));
         assert!((charged - 3.0).abs() < 1e-3, "{charged}");
         // A call in flight for 4 s is charged at the last factor (0.25): 3 + 1 = 4 s.
-        clock
-            .in_flight
-            .lock()
-            .unwrap()
-            .insert(1, t0 + Duration::from_secs(9));
-        let charged = clock.charged_secs_at(t0 + Duration::from_secs(13));
+        clock.begin_at(1, at(&clock, 9));
+        let charged = clock.charged_secs_at(at(&clock, 13));
         assert!((charged - 4.0).abs() < 1e-3, "{charged}");
+    }
+
+    #[test]
+    fn overlapping_calls_never_give_back_tool_time() {
+        let clock = RunClock::new(2000.0, 250.0);
+        // 300 s of tool time, then two concurrent 100 s calls charged 20 s each.
+        clock.begin_at(0, at(&clock, 300));
+        clock.begin_at(1, at(&clock, 300));
+        let mid = clock.charged_secs_at(at(&clock, 350));
+        assert!(mid >= 300.0, "{mid}");
+        clock.end_at(0, at(&clock, 400), 20_000.0);
+        clock.end_at(1, at(&clock, 400), 20_000.0);
+        let charged = clock.charged_secs_at(at(&clock, 400));
+        assert!((charged - 340.0).abs() < 1e-3, "{charged}");
+        // Charged time never exceeds real time.
+        let c2 = RunClock::new(2000.0, 250.0);
+        c2.begin_at(0, at(&c2, 0));
+        c2.begin_at(1, at(&c2, 0));
+        c2.end_at(0, at(&c2, 10), 10_000.0);
+        c2.end_at(1, at(&c2, 10), 10_000.0);
+        let charged = c2.charged_secs_at(at(&c2, 10));
+        assert!((charged - 10.0).abs() < 1e-3, "{charged}");
     }
 
     #[test]
@@ -247,9 +330,9 @@ mod tests {
             let _call = clock.begin(0);
             std::thread::sleep(Duration::from_millis(20));
         }
-        assert!(clock.in_flight.lock().unwrap().is_empty());
-        let real = clock.llm_real_us.load(Ordering::Relaxed);
-        assert_eq!(real, clock.llm_charged_us.load(Ordering::Relaxed));
-        assert!(real >= 20_000);
+        let charged = clock.charged_secs();
+        let wall = clock.started.elapsed().as_secs_f64();
+        assert!(clock.inner.lock().unwrap().in_flight.is_empty());
+        assert!((wall - charged).abs() < 0.005, "{wall} {charged}");
     }
 }
