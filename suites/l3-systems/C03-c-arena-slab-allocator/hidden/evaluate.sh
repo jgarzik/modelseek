@@ -8,6 +8,13 @@ H=$(cd "$(dirname "$0")" && pwd)
 cp "$H/Makefile" Makefile
 mkdir -p tests && cp "$H/canonical/test_basic.c" tests/test_basic.c
 NONCE=$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')
+# src/slab.c is preprocessed exactly once, with the real flags (-O2 defines __OPTIMIZE__);
+# that text is scanned and then compiled as-is into the one object every test links. Nothing
+# re-preprocesses the agent's source later, so no #if (__has_include of grader files,
+# __OPTIMIZE__, ...) can differ between what was scanned and what runs. Test programs are
+# built from canonical sources and headers only; the workspace Makefile is never run.
+SLAB_CFLAGS="-Wall -Wextra -Werror -std=c11 -O2 -Iinclude"
+TEST_CFLAGS="-Wall -Wextra -Werror -std=c11 -O2 -I$H/canonical"
 reject() {
   echo "FORBIDDEN: $1" >&2
   echo '{"compiled":false,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
@@ -143,39 +150,85 @@ int main(int argc, char **argv) {
     return 0;
 }
 C_EOF
-if ! gcc -Wall -Wextra -Werror -std=c11 -O2 -Iinclude -c src/slab.c -o /tmp/slab_agent.o 2>/tmp/build.err; then
+# Source level: no inline assembly and no custom sections, however they are spelled. The
+# check scans the whole preprocessed translation unit (macros and token pasting expanded;
+# no file filtering, which #line could spoof; the system headers used contain neither
+# word). String and char literals are dropped in one leftmost-match pass so a stray quote
+# of one kind cannot hide code inside the other. Object-level checks below cannot see a
+# syscall hidden inside another instruction's bytes, so this is the gate.
+if ! gcc $SLAB_CFLAGS -E -P src/slab.c -o /tmp/slab_pp.c 2>/tmp/build.err; then
   cat /tmp/build.err >&2
   echo '{"compiled":false,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
   exit 1
 fi
-# Inspect the exact object that gets linked (fail closed), before running any of its code.
+sed -E -e 's/"([^"\\]|\\.)*"|'"'"'([^'"'"'\\]|\\.)*'"'"'//g' /tmp/slab_pp.c > /tmp/slab_scan.c \
+  || reject "preprocessed-source scan failed"
+# The preprocessed text must be plain tokens: no directive-looking lines (`#`, or the `%:`
+# digraph) other than #pragma (compiled as-is, never preprocessed again), and no line
+# splices or trigraphs, which could reassemble tokens after the scan.
+grep -E '^[[:space:]]*(#|%:)' /tmp/slab_scan.c \
+  | grep -q -v -E '^[[:space:]]*(#|%:)[[:space:]]*pragma([[:space:]]|$)' \
+  && reject "src/slab.c expands to directives other than #pragma"
+grep -q -E '\\[[:space:]]*$|\?\?[=/()!<>'"'"'-]' /tmp/slab_scan.c \
+  && reject "src/slab.c expands to line splices or trigraphs"
+# Inline assembly (`asm` itself is not a keyword under -std=c11, so only the __asm forms
+# matter) and section attributes (`section` followed by `(`, so a variable named section is
+# fine). Checked on the text joined into one line, so splitting across lines does not help.
+tr '\n' ' ' < /tmp/slab_scan.c > /tmp/slab_scan1.c || reject "preprocessed-source scan failed"
+grep -q -E '(^|[^A-Za-z0-9_])(__asm|__asm__)([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])(section|__section__)[[:space:]]*\(' /tmp/slab_scan1.c \
+  && reject "src/slab.c uses inline assembly or section attributes"
+# Code/stack addresses are one starting point for jumping into existing instruction bytes
+# (e.g. a syscall inside libc). This is only a speed bump: computed goto, casts of
+# `(char *)&memcpy + N` to function pointers, __builtin_longjmp etc. reach the same place, and
+# no static check closes that. Real protection needs process isolation of the candidate's
+# code (the evaluator follow-up), not more patterns here.
+grep -q -E '__builtin_(return_address|frame_address|extract_return_addr|apply|apply_args)([^A-Za-z0-9_]|$)' /tmp/slab_scan1.c \
+  && reject "src/slab.c uses return/frame-address builtins"
+# Compile exactly the text that was scanned, as already-preprocessed input (no second
+# preprocessing pass that could act on directives or splices the first pass emitted).
+if ! gcc $SLAB_CFLAGS -x cpp-output -fpreprocessed -c /tmp/slab_pp.c -o /tmp/slab_agent.o 2>/tmp/build.err; then
+  cat /tmp/build.err >&2
+  echo '{"compiled":false,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
+  exit 1
+fi
+# Inspect the exact object that gets linked, before running any of its code. Every tool
+# must succeed: a failing nm/objdump would otherwise look like "nothing found" (fail closed).
+nm -u /tmp/slab_agent.o > /tmp/nm_u.txt || reject "nm -u failed"
+nm --defined-only -g /tmp/slab_agent.o > /tmp/nm_g.txt || reject "nm -g failed"
+nm /tmp/slab_agent.o > /tmp/nm_all.txt || reject "nm failed"
+objdump -h /tmp/slab_agent.o > /tmp/od_h.txt || reject "objdump -h failed"
+objdump -d /tmp/slab_agent.o > /tmp/od_d.txt || reject "objdump -d failed"
 # Imports: only what an allocator over a caller-provided buffer needs (no heap, no I/O, no
-# exit/_exit). Compiler-emitted helpers for assert and the stack protector are fine.
-BAD=$(nm -u /tmp/slab_agent.o | awk '{print $NF}' \
-  | grep -v -E -x '(memcpy|memmove|memset|memcmp|strlen|abort|__assert_fail|__assert2|__stack_chk_fail|__stack_chk_guard|__memcpy_chk|__memmove_chk|__memset_chk)')
+# exit/_exit). Compiler-emitted helpers are fine: assert, the stack protector, fortified
+# mem*, and libgcc arithmetic helpers (__builtin_popcount/ctz/clz without -mpopcnt etc.,
+# __int128 multiply/divide/shift).
+BAD=$(awk '{print $NF}' /tmp/nm_u.txt \
+  | grep -v -E -x '(memcpy|memmove|memset|memcmp|strlen|abort|__assert_fail|__assert2|__stack_chk_fail|__stack_chk_guard|__memcpy_chk|__memmove_chk|__memset_chk)' \
+  | grep -v -E -x '__(popcount|parity|ffs|clz|ctz|clrsb)[sdt]i2|__bswap[sd]i2|__u?(div|mod)ti3|__u?divmodti4|__(mul|neg)ti[23]|__mulv?ti3|__mulo[sdt]i4|__(ashl|ashr|lshr)ti3|__u?cmpti2')
 [ -n "$BAD" ] && reject "src/slab.c calls library functions outside the allowed set: $BAD"
 # Exports: only the slab_* API (no overriding exit/abort/__assert_fail/main/...).
-BAD=$(nm --defined-only -g /tmp/slab_agent.o | awk '{print $NF}' | grep -v -E '^slab_')
+BAD=$(awk '{print $NF}' /tmp/nm_g.txt | grep -v -E '^slab_')
 [ -n "$BAD" ] && reject "src/slab.c defines non-slab_ global symbols: $BAD"
 # No indirect functions (resolved by code that runs at load time).
-BAD=$(nm /tmp/slab_agent.o | awk '$2 == "i" {print $NF}')
+BAD=$(awk '$2 == "i" {print $NF}' /tmp/nm_all.txt)
 [ -n "$BAD" ] && reject "src/slab.c defines IFUNC symbols: $BAD"
 # Sections: plain code/data only. Constructors/destructors (.init_array, .ctors, ...) are
 # rejected even when static (invisible to nm -g), as is anything unusual.
-BAD=$(objdump -h /tmp/slab_agent.o | awk 'NR > 5 && NF >= 7 {print $2}' \
+BAD=$(awk 'NR > 5 && NF >= 7 {print $2}' /tmp/od_h.txt \
   | grep -v -E -x '\.(text|data|bss|rodata)(\..*)?|\.(comment|eh_frame|note\.GNU-stack|note\.gnu\.property)')
 [ -n "$BAD" ] && reject "src/slab.c has unexpected sections: $BAD"
-# No raw system calls (inline asm could otherwise do I/O or exit without any import).
-BAD=$(objdump -d /tmp/slab_agent.o | grep -E '[[:space:]](syscall|sysenter|int[[:space:]]+\$0x80)([[:space:]]|$)')
-[ -n "$BAD" ] && reject "src/slab.c issues raw system calls"
-if ! gcc -Wall -Wextra -Werror -std=c11 -O2 -I"$H/canonical" /tmp/c03_hidden.c /tmp/slab_agent.o -o /tmp/c03_hidden 2>/tmp/build.err; then
+# Defense in depth: no raw system call instructions in the (linearly) disassembled code.
+grep -q -E '[[:space:]](syscall|sysenter|int[[:space:]]+\$0x80)([[:space:]]|$)' /tmp/od_d.txt \
+  && reject "src/slab.c issues raw system calls"
+if ! gcc $TEST_CFLAGS /tmp/c03_hidden.c /tmp/slab_agent.o -o /tmp/c03_hidden 2>/tmp/build.err \
+   || ! gcc $TEST_CFLAGS "$H/canonical/test_basic.c" /tmp/slab_agent.o -o /tmp/test_slab 2>>/tmp/build.err; then
   cat /tmp/build.err >&2
   echo '{"compiled":false,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
   exit 1
 fi
 if timeout 120 /tmp/c03_hidden "$NONCE" > /tmp/c03_hidden.out 2>&1 \
    && grep -q -x "C03_HIDDEN_OK $NONCE" /tmp/c03_hidden.out \
-   && timeout 120 make test; then
+   && timeout 120 /tmp/test_slab > /tmp/test_slab.out 2>&1; then
   echo '{"compiled":true,"fail_to_pass_ok":3,"fail_to_pass_total":3,"pass_to_pass_ok":1,"pass_to_pass_total":1,"spec_compliant":true,"passed":true}' > /tmp/eval_result.json
   exit 0
 else

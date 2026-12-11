@@ -50,6 +50,11 @@ struct Args {
     /// Override idle shutdown timeout in seconds
     #[arg(long)]
     idle_timeout_secs: Option<u64>,
+
+    /// Start with the campaign paused (no run starts until `msc control resume`). msc uses
+    /// this to carry a pause across a restart onto an updated msd binary.
+    #[arg(long)]
+    start_paused: bool,
 }
 
 fn init_logging(daemon_mode: bool, log_file_path: &Path) -> Result<()> {
@@ -131,14 +136,14 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let res = rt.block_on(run_daemon(cfg.clone()));
+    let res = rt.block_on(run_daemon(cfg.clone(), args.start_paused));
 
     let _ = fs::remove_file(cfg.socket_path());
     let _ = fs::remove_file(cfg.pid_path());
     res
 }
 
-async fn run_daemon(cfg: MsConfig) -> Result<()> {
+async fn run_daemon(cfg: MsConfig, start_paused: bool) -> Result<()> {
     info!(
         pid = std::process::id(),
         data_root = %cfg.data_root.display(),
@@ -187,6 +192,13 @@ async fn run_daemon(cfg: MsConfig) -> Result<()> {
     }
 
     let st = state::DaemonState::new(cfg.clone(), db, hw_profile, hw_warnings);
+    if start_paused {
+        // Set before the worker starts, so not even the first scheduling pass runs work.
+        st.paused.store(true, Ordering::Relaxed);
+        st.set_phase(ms_core::types::ActivePhase::Paused {
+            since_ms: Utc::now().timestamp_millis(),
+        });
+    }
 
     // Reap any orphaned Docker containers/networks from prior crashed instances
     if let Ok(docker_ctl) = docker::DockerCtl::connect(st.boot_id.clone(), &st.cfg.data_root)

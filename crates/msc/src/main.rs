@@ -269,19 +269,33 @@ enum DaemonCmd {
     },
 }
 
-/// How long `msc watch` waits for a restarting daemon before giving up.
-const WATCH_REATTACH_SECS: u64 = 20;
+/// How long `msc watch` waits for msd to come back when no msc is switching it.
+const WATCH_REATTACH_GRACE_SECS: u64 = 15;
+/// Upper bound while another msc is restarting the daemon (old daemon teardown can take up
+/// to 90s, new daemon startup up to 60s).
+const WATCH_REATTACH_MAX_SECS: u64 = 300;
 
-/// Poll until msd answers /v1/health again, up to `secs`.
-async fn wait_for_daemon(client: &MscClient, secs: u64) -> bool {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
-    while std::time::Instant::now() < deadline {
+/// Poll until msd answers /v1/health again. Keeps waiting while another msc holds the
+/// switch lock (a restart onto an updated binary is in progress), otherwise gives up after
+/// a short grace period.
+async fn wait_for_daemon(client: &MscClient) -> bool {
+    let start = std::time::Instant::now();
+    loop {
         if client.is_daemon_running().await {
             return true;
         }
+        let waited = start.elapsed().as_secs();
+        if waited >= WATCH_REATTACH_MAX_SECS {
+            return false;
+        }
+        if waited >= WATCH_REATTACH_GRACE_SECS {
+            let switching = matches!(client.switch_lock(false), Ok(None));
+            if !switching {
+                return client.is_daemon_running().await;
+            }
+        }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
-    false
 }
 
 /// Environment variable that turns the automatic switch to an updated msd binary into a warning.
@@ -310,20 +324,51 @@ fn describe_activity(st: &StatusResponse) -> Option<String> {
     }
 }
 
+/// What to do about the running daemon before a command, given its health and binary check.
+#[derive(Debug, PartialEq, Eq)]
+enum SwitchDecision {
+    Nothing,
+    /// Daemon runs from a different install: mention it, leave it alone.
+    NoteOtherInstall(std::path::PathBuf),
+    /// Outdated binary but the user opted out (MODELSEEK_NO_AUTO_RESTART).
+    WarnOptedOut,
+    Restart,
+}
+
+fn switch_decision(
+    h: &HealthResponse,
+    check: client::BinaryCheck,
+    opted_out: bool,
+) -> SwitchDecision {
+    match check {
+        client::BinaryCheck::Same | client::BinaryCheck::Unknown => SwitchDecision::Nothing,
+        client::BinaryCheck::OtherInstall(p) => SwitchDecision::NoteOtherInstall(p),
+        // A drain is the user's explicit request to let the in-flight run finish (e.g.
+        // `msc daemon restart`); the daemon restarts on its own once it has.
+        client::BinaryCheck::Replaced if h.draining => SwitchDecision::Nothing,
+        client::BinaryCheck::Replaced if opted_out => SwitchDecision::WarnOptedOut,
+        client::BinaryCheck::Replaced => SwitchDecision::Restart,
+    }
+}
+
 /// If the msd binary was replaced on disk after the running daemon started, restart the
-/// daemon with the updated binary before running the command. The in-flight run is cancelled; it was not recorded,
-/// so the scheduler runs it again. Works with daemons of any version (see
-/// `compare_daemon_binary`). A daemon from a different install is only reported.
+/// daemon with the updated binary before running the command. The in-flight run is
+/// cancelled; it was not recorded, so the scheduler runs it again. A paused campaign stays
+/// paused. Works with daemons of any version (see `compare_daemon_binary`). Concurrent msc
+/// processes serialize on a lock, so only one of them restarts the daemon.
 async fn switch_if_binary_replaced(client: &MscClient) -> Result<()> {
+    let _lock = acquire_switch_lock(client).await;
     let Ok(h) = client.get_json::<HealthResponse>("/v1/health").await else {
         return Ok(()); // not running: the command starts the msd on disk if it needs one
     };
     let Ok(sibling) = client::locate_msd_binary() else {
         return Ok(());
     };
-    match client::compare_daemon_binary(h.pid, &sibling) {
-        client::BinaryCheck::Same | client::BinaryCheck::Unknown => Ok(()),
-        client::BinaryCheck::OtherInstall(daemon_exe) => {
+    let check = client::compare_daemon_binary(h.pid, &sibling);
+    let opted_out = std::env::var_os(NO_AUTO_RESTART_ENV).is_some();
+    match switch_decision(&h, check, opted_out) {
+        SwitchDecision::Nothing => Ok(()),
+        SwitchDecision::NoteOtherInstall(daemon_exe) => {
             eprintln!(
                 "note: msd (pid={}) runs {}, not this msc's {}; leaving it alone.",
                 h.pid,
@@ -332,19 +377,21 @@ async fn switch_if_binary_replaced(client: &MscClient) -> Result<()> {
             );
             Ok(())
         }
-        client::BinaryCheck::Replaced => {
-            if std::env::var_os(NO_AUTO_RESTART_ENV).is_some() {
-                eprintln!(
-                    "warning: msd (pid={}) is running an outdated binary ({NO_AUTO_RESTART_ENV} is set, \
-                     not restarting). `msc daemon restart` switches to the updated binary.",
-                    h.pid
-                );
-                return Ok(());
-            }
-            let activity = match client.get_json::<StatusResponse>("/v1/status").await {
-                Ok(st) => describe_activity(&st),
-                Err(_) => None,
-            };
+        SwitchDecision::WarnOptedOut => {
+            eprintln!(
+                "warning: msd (pid={}) is running an outdated binary ({NO_AUTO_RESTART_ENV} is set, \
+                 not restarting). `msc daemon restart` switches to the updated binary.",
+                h.pid
+            );
+            Ok(())
+        }
+        SwitchDecision::Restart => {
+            let status = client.get_json::<StatusResponse>("/v1/status").await.ok();
+            let activity = status.as_ref().and_then(describe_activity);
+            let was_paused = status
+                .as_ref()
+                .and_then(|s| s.snapshot.as_ref())
+                .is_some_and(|snap| snap.paused);
             eprintln!(
                 "msd (pid={}) is running an outdated binary; restarting it with the updated msd binary.",
                 h.pid
@@ -352,10 +399,16 @@ async fn switch_if_binary_replaced(client: &MscClient) -> Result<()> {
             if let Some(a) = activity {
                 eprintln!("  cancelling the in-flight {a}; it will be run again.");
             }
-            stop_daemon(client, false).await?;
-            client.ensure_daemon().await?;
+            stop_daemon(client, false, false).await?;
+            // Start the new daemon already paused: pausing it afterwards would leave a window
+            // in which its worker could start a run.
+            client.ensure_daemon_with(was_paused).await?;
             let h2: HealthResponse = client.get_json("/v1/health").await?;
-            eprintln!("msd restarted with the updated binary (pid={}).", h2.pid);
+            eprintln!(
+                "msd restarted with the updated binary (pid={}){}.",
+                h2.pid,
+                if was_paused { ", still paused" } else { "" }
+            );
             Ok(())
         }
     }
@@ -404,7 +457,16 @@ fn drain_unsupported_hint(e: anyhow::Error) -> anyhow::Error {
 /// Stop msd and wait until its process has exited (so a restart can take the instance lock).
 /// With `drain`, the in-flight run finishes and is recorded first; this can take as long as
 /// one task timeout.
-async fn stop_daemon(client: &MscClient, drain: bool) -> Result<()> {
+/// Stop msd (draining first if `drain`) and wait for the process to exit. With
+/// `take_switch_lock`, the switch lock is taken as soon as the daemon stops serving and
+/// returned, so the caller can hold it until the new daemon is up: an attached `msc watch`
+/// then knows a restart is in progress (see `wait_for_daemon`), and the drain itself, which
+/// can take as long as a run, never blocks other msc commands.
+async fn stop_daemon(
+    client: &MscClient,
+    drain: bool,
+    take_switch_lock: bool,
+) -> Result<Option<SwitchLock>> {
     let h: HealthResponse = client.get_json("/v1/health").await?;
     let pid = h.pid;
     let resp: serde_json::Value = if drain {
@@ -432,6 +494,11 @@ async fn stop_daemon(client: &MscClient, drain: bool) -> Result<()> {
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
+    let lock = if take_switch_lock {
+        acquire_switch_lock(client).await
+    } else {
+        None
+    };
     // IPC is down; wait for container teardown and process exit (releases the instance lock).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     let target = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap_or(i32::MAX));
@@ -444,7 +511,27 @@ async fn stop_daemon(client: &MscClient, drain: bool) -> Result<()> {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     eprintln!("msd stopped cleanly.");
-    Ok(())
+    Ok(lock)
+}
+
+type SwitchLock = nix::fcntl::Flock<std::fs::File>;
+
+/// Take the switch lock, waiting for another msc that holds it. Fails open: if the lock
+/// file can't be created or locked (e.g. an unwritable runtime dir), warn and go on without
+/// it, since the lock only coordinates restarts and must never block ordinary commands.
+async fn acquire_switch_lock(client: &MscClient) -> Option<SwitchLock> {
+    let c = client.clone();
+    match tokio::task::spawn_blocking(move || c.switch_lock(true)).await {
+        Ok(Ok(lock)) => lock,
+        Ok(Err(e)) => {
+            eprintln!("note: continuing without the msd switch lock: {e:#}");
+            None
+        }
+        Err(e) => {
+            eprintln!("note: continuing without the msd switch lock: {e}");
+            None
+        }
+    }
 }
 
 fn url_encode(s: &str) -> String {
@@ -774,9 +861,7 @@ async fn main() -> Result<()> {
                     // Work is still queued (or the user asked to stay), so this is most likely
                     // a restart, e.g. another msc switching the daemon to an updated msd binary:
                     // reattach if it comes back.
-                    if (!drained || stay_attached)
-                        && wait_for_daemon(&client, WATCH_REATTACH_SECS).await
-                    {
+                    if (!drained || stay_attached) && wait_for_daemon(&client).await {
                         let pid = client
                             .get_json::<HealthResponse>("/v1/health")
                             .await
@@ -1259,15 +1344,17 @@ async fn main() -> Result<()> {
             }
             DaemonCmd::Stop { drain } => {
                 if client.is_daemon_running().await {
-                    stop_daemon(&client, drain).await?;
+                    stop_daemon(&client, drain, false).await?;
                 } else {
                     println!("msd is not running.");
                 }
             }
             DaemonCmd::Restart { now } => {
-                if client.is_daemon_running().await {
-                    stop_daemon(&client, !now).await?;
-                }
+                let _lock = if client.is_daemon_running().await {
+                    stop_daemon(&client, !now, true).await?
+                } else {
+                    None
+                };
                 client.ensure_daemon().await?;
                 let h: HealthResponse = client.get_json("/v1/health").await?;
                 println!("msd restarted (pid={}, version={}).", h.pid, h.version);
@@ -1437,6 +1524,37 @@ mod tests {
         );
         let idle = status_with(ActivePhase::Idle { idle_since_ms: 0 });
         assert_eq!(describe_activity(&idle), None);
+    }
+
+    fn health(draining: bool) -> HealthResponse {
+        HealthResponse {
+            ok: true,
+            version: "x".into(),
+            pid: 1,
+            binary_stale: true,
+            draining,
+        }
+    }
+
+    #[test]
+    fn switch_never_cancels_a_requested_drain() {
+        use client::BinaryCheck;
+        assert_eq!(
+            switch_decision(&health(true), BinaryCheck::Replaced, false),
+            SwitchDecision::Nothing
+        );
+        assert_eq!(
+            switch_decision(&health(false), BinaryCheck::Replaced, false),
+            SwitchDecision::Restart
+        );
+        assert_eq!(
+            switch_decision(&health(false), BinaryCheck::Replaced, true),
+            SwitchDecision::WarnOptedOut
+        );
+        assert_eq!(
+            switch_decision(&health(false), BinaryCheck::Same, false),
+            SwitchDecision::Nothing
+        );
     }
 
     #[test]

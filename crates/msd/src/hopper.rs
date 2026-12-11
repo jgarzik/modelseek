@@ -9,7 +9,7 @@ use crate::logs::{RunLogWriter, compress_run_dir};
 use crate::proxy::{LoopLimits, RunProxyHandle, SamplingOverrides};
 use crate::sandbox::run_sandbox;
 use crate::state::DaemonState;
-use crate::suites::load_fixture;
+use crate::suites::load_active_fixture;
 use crate::telemetry::TelemetrySamplerHandle;
 use anyhow::Result;
 use chrono::Utc;
@@ -24,7 +24,6 @@ use ms_core::types::{
     TaskRecord, compute_config_id,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -548,6 +547,26 @@ pub fn select_best_artifact_for_device<'a>(
     try_hybrid(0, &|_| cfg.min_ctx)
 }
 
+/// Resume a paused model. Its configs that finished Stage 2 while it was paused (or before)
+/// were skipped by startup retro-promotion, so re-run it now that the model takes part again:
+/// otherwise they would miss L3 tasks added since and be ranked on fewer tasks.
+async fn resume_model(
+    db: &crate::db::Db,
+    cfg: &ms_core::config::MsConfig,
+    model_id: &str,
+) -> Result<()> {
+    db.update_model_status(model_id.to_string(), ModelStatus::Active, None)
+        .await?;
+    db.set_model_configs_status(
+        model_id.to_string(),
+        vec![ConfigStatus::Paused],
+        ConfigStatus::Queued,
+    )
+    .await?;
+    retro_promote_into_stage3(db, cfg).await?;
+    Ok(())
+}
+
 pub async fn patch_model(
     st: &Arc<DaemonState>,
     model_id: &str,
@@ -571,16 +590,7 @@ pub async fn patch_model(
                 .await?;
         }
         "resume" => {
-            st.db
-                .update_model_status(model_id.to_string(), ModelStatus::Active, None)
-                .await?;
-            st.db
-                .set_model_configs_status(
-                    model_id.to_string(),
-                    vec![ConfigStatus::Paused],
-                    ConfigStatus::Queued,
-                )
-                .await?;
+            resume_model(&st.db, &st.cfg, model_id).await?;
             st.schedule_notify.notify_waiters();
         }
         "drop" => {
@@ -647,6 +657,14 @@ pub async fn handle_run_control(st: &Arc<DaemonState>, req: RunControlRequest) -
 pub struct WarmContext<'a> {
     pub config_id: &'a str,
     pub stage: u32,
+}
+
+/// The active tasks the scheduler may pick from (all but quarantined ones).
+fn schedulable_tasks(tasks: Vec<TaskRecord>, quarantined: &HashSet<String>) -> Vec<TaskRecord> {
+    tasks
+        .into_iter()
+        .filter(|t| !quarantined.contains(&t.id))
+        .collect()
 }
 
 /// Deterministic serial priority selector (design.md §4.3 & §4.13):
@@ -1205,11 +1223,16 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
         let wstage_copy = warm_stage;
         let last_aid = last_artifact_id.clone();
         let s3_reps = st.cfg.stage3_repeats;
+        let quarantined = st
+            .quarantined_tasks
+            .lock()
+            .map(|q| q.clone())
+            .unwrap_or_default();
         let next_res = st
             .db
             .read(move |conn| {
                 let configs = db_ro::list_configs(conn)?;
-                let tasks = db_ro::list_tasks(conn)?;
+                let tasks = schedulable_tasks(db_ro::list_tasks(conn)?, &quarantined);
                 let runs = db_ro::list_runs(
                     conn,
                     &RunsQuery {
@@ -1289,6 +1312,23 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
                 continue;
             }
         };
+        // Never start (or load a model for) a run whose fixture differs from what was
+        // activated: retrying would only fail the same way. Take just this task out of
+        // scheduling; configs that still need it wait (stage completion still counts it, so
+        // nobody is ranked on fewer tasks) while all other work continues.
+        if let Err(e) = load_active_fixture(&task_rec) {
+            error!(
+                task_id = %task_rec.id,
+                error = %e,
+                "task fixture failed its check; not scheduling this task until msd restarts \
+                 (restart re-snapshots built-in and discovered suites; re-run `msc suite add` \
+                 for a suite added from another directory)"
+            );
+            if let Ok(mut q) = st.quarantined_tasks.lock() {
+                q.insert(task_rec.id.clone());
+            }
+            continue;
+        }
 
         // Record active artifact so background prefetcher protects it and wakes for X+1
         *st.active_artifact_id.write().await = Some(cfg_rec.artifact_id.clone());
@@ -1703,6 +1743,8 @@ async fn execute_single_run(
     task_rec: &TaskRecord,
     repeat_idx: u32,
 ) -> Result<()> {
+    // Checked before a run record exists, so a bad fixture never leaves a `running` row behind.
+    let loaded = load_active_fixture(task_rec)?;
     let run_id = format!(
         "run-{}-{}",
         &uuid::Uuid::new_v4().to_string()[..8],
@@ -1783,18 +1825,6 @@ async fn execute_single_run(
         task_id: task_rec.id.clone(),
         repeat_idx,
     });
-
-    let loaded = load_fixture(&PathBuf::from(&task_rec.fixture_path), &task_rec.suite_name)?;
-    // fixture_path is an immutable snapshot taken when the task was activated; never run
-    // (or record results against) content other than what was activated.
-    if loaded.record.fixture_hash != task_rec.fixture_hash {
-        anyhow::bail!(
-            "fixture for {} changed since activation (hash {} != {}); restart msd to re-activate",
-            task_rec.id,
-            loaded.record.fixture_hash,
-            task_rec.fixture_hash
-        );
-    }
 
     // Per-run proxy UDS directory (RAII cleaned after run)
     let sock_guard = WorkDirGuard::create(st.cfg.work_dir().join(format!("sock_{run_id}")))?;
@@ -2409,6 +2439,111 @@ mod tests {
         assert_eq!(
             stage3_retro_promotions(&cfgs, &suite(true), &runs, &no_holds(), 3, 0.15, 3),
             vec!["a".to_string()]
+        );
+    }
+
+    #[tokio::test]
+    async fn resuming_a_paused_model_promotes_its_finished_configs_into_stage3() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(dir.path().join("modelseek.db")).unwrap();
+        let cfg = ms_core::config::MsConfig {
+            data_root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        db.upsert_hw_profile(ms_core::types::HardwareProfile {
+            id: "hw".into(),
+            hostname: "h".into(),
+            detected_at: Utc::now().to_rfc3339(),
+            cpu_model: "cpu".into(),
+            cpu_cores: 1,
+            ram_bytes: 1,
+            rapl_readable: false,
+            docker_root_dir: None,
+            docker_root_free_bytes: None,
+            docker_root_on_root_fs: false,
+            data_root_free_bytes: None,
+            devices: vec![],
+        })
+        .await
+        .unwrap();
+        db.upsert_model(ModelRecord {
+            id: "m".into(),
+            display_name: "m".into(),
+            source_spec: "org/m".into(),
+            priority: 100,
+            status: ModelStatus::Paused,
+            error_message: None,
+            added_at: Utc::now().to_rfc3339(),
+        })
+        .await
+        .unwrap();
+        db.upsert_artifact(ArtifactRecord {
+            id: "art".into(),
+            model_id: "m".into(),
+            hf_repo: "org/m".into(),
+            hf_commit_sha: "abc".into(),
+            filename: "m.gguf".into(),
+            shard_files: vec![],
+            format: ms_core::types::ArtifactFormat::Gguf,
+            quantization: "Q4_K_M".into(),
+            size_bytes: 1,
+            gguf_meta: None,
+            local_path: None,
+            sha256: None,
+            fetched_at: None,
+        })
+        .await
+        .unwrap();
+        db.upsert_config(mk_cfg(
+            "a",
+            "art",
+            HardwareTarget::Cpu,
+            2,
+            ConfigStatus::Completed,
+            100,
+        ))
+        .await
+        .unwrap();
+        for t in suite(true) {
+            db.upsert_task(t).await.unwrap();
+        }
+        for r in runs_for("a", 4) {
+            db.upsert_run(r).await.unwrap();
+        }
+        // Startup retro-promotion skipped it because the model was paused.
+        assert_eq!(retro_promote_into_stage3(&db, &cfg).await.unwrap(), 0);
+
+        resume_model(&db, &cfg, "m").await.unwrap();
+        let c = db
+            .read(db_ro::list_configs)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "a")
+            .unwrap();
+        assert_eq!((c.status, c.stage), (ConfigStatus::PassedL2, 3));
+    }
+
+    #[test]
+    fn quarantined_task_is_never_selected_other_work_continues() {
+        let cfgs = vec![mk_cfg(
+            "a",
+            "art",
+            HardwareTarget::Cpu,
+            1,
+            ConfigStatus::Queued,
+            100,
+        )];
+        let tasks = vec![mk_task("A01", TaskLevel::L1), mk_task("A02", TaskLevel::L1)];
+        let q: HashSet<String> = ["A01".to_string()].into();
+        let usable = schedulable_tasks(tasks, &q);
+        let wu = select_next_work_unit(&cfgs, &usable, &[], &HashSet::new(), None, None, 3)
+            .expect("other task still runs");
+        assert_eq!(wu.task_id, "A02");
+        let runs = vec![mk_run("a", "A02", true)];
+        assert!(
+            select_next_work_unit(&cfgs, &usable, &runs, &HashSet::new(), None, None, 3).is_none(),
+            "the quarantined task is never picked"
         );
     }
 

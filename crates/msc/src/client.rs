@@ -19,6 +19,7 @@ use tokio::net::UnixStream;
 /// How long `ensure_daemon` waits for a freshly spawned msd to answer /v1/health.
 const STARTUP_TIMEOUT_SECS: u64 = 60;
 
+#[derive(Clone)]
 pub struct MscClient {
     pub cfg: MsConfig,
 }
@@ -34,6 +35,12 @@ impl MscClient {
 
     /// Connect to msd, auto-spawning `msd --daemon` under an advisory flock if not running.
     pub async fn ensure_daemon(&self) -> Result<()> {
+        self.ensure_daemon_with(false).await
+    }
+
+    /// Like `ensure_daemon`; a daemon spawned here starts with the campaign paused if
+    /// `start_paused` (a daemon that is already running is left as it is).
+    pub async fn ensure_daemon_with(&self, start_paused: bool) -> Result<()> {
         if self.is_daemon_running().await {
             return Ok(());
         }
@@ -62,6 +69,9 @@ impl MscClient {
         let msd_bin = locate_msd_binary()?;
         let mut cmd = Command::new(&msd_bin);
         cmd.arg("--daemon");
+        if start_paused {
+            cmd.arg("--start-paused");
+        }
         if self.cfg.allow_root_fs {
             cmd.arg("--allow-root-fs");
         }
@@ -234,6 +244,32 @@ fn decode_json_response<T: DeserializeOwned>(status: StatusCode, body: &[u8]) ->
     serde_json::from_slice::<T>(body).context("decoding JSON response from msd")
 }
 
+impl MscClient {
+    /// Lock serializing the automatic switch to an updated msd binary across msc processes.
+    /// `wait = false` returns `None` instead of blocking when another msc holds it.
+    pub fn switch_lock(&self, wait: bool) -> Result<Option<Flock<std::fs::File>>> {
+        fs::create_dir_all(&self.cfg.runtime_dir)?;
+        let path = self.cfg.runtime_dir.join("msd.switch.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        let arg = if wait {
+            FlockArg::LockExclusive
+        } else {
+            FlockArg::LockExclusiveNonblock
+        };
+        match Flock::lock(file, arg) {
+            Ok(l) => Ok(Some(l)),
+            Err((_, nix::errno::Errno::EWOULDBLOCK)) if !wait => Ok(None),
+            Err((_, e)) => Err(anyhow::anyhow!("locking {}: {e}", path.display())),
+        }
+    }
+}
+
 /// How the binary a running msd was started from relates to the msd next to this msc.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BinaryCheck {
@@ -293,15 +329,50 @@ mod binary_check_tests {
     use super::*;
     use std::process::{Child, Command};
 
-    /// Run a copy of /bin/sleep as `<dir>/msd`, like a daemon started from target/release.
+    const FAKE_DAEMON_ENV: &str = "MSC_TEST_FAKE_DAEMON";
+
+    /// Not a real test: the body of the fake daemon. Run directly it returns at once; run as
+    /// a fake daemon (env var set) it stays alive until killed.
+    #[test]
+    fn fake_daemon_main() {
+        if std::env::var_os(FAKE_DAEMON_ENV).is_some() {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    /// A binary that keeps running under any name. A copy of /bin/sleep does not: on
+    /// multi-call coreutils (uutils on Ubuntu 26.04, busybox) a copy named `msd` exits
+    /// at once ("unknown utility"), so use a copy of this test binary instead.
+    fn copy_fake_daemon_binary(to: &Path) {
+        fs::copy(std::env::current_exe().unwrap(), to).unwrap();
+    }
+
+    /// Run the fake daemon as `<dir>/msd`, like a daemon started from target/release.
     fn spawn_fake_daemon(dir: &Path) -> (PathBuf, Child) {
         let bin = dir.join("msd");
-        fs::copy("/bin/sleep", &bin).unwrap();
+        copy_fake_daemon_binary(&bin);
         // A concurrent test's fork can briefly hold our just-written file open for
         // writing (until its exec closes it), which makes exec fail with ETXTBSY.
         for _ in 0..50 {
-            match Command::new(&bin).arg("30").spawn() {
-                Ok(child) => return (bin, child),
+            let spawned = Command::new(&bin)
+                .args([
+                    "--exact",
+                    "client::binary_check_tests::fake_daemon_main",
+                    "--quiet",
+                ])
+                .env(FAKE_DAEMON_ENV, "1")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            match spawned {
+                Ok(mut child) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    assert!(
+                        child.try_wait().unwrap().is_none(),
+                        "fake daemon exited at once; it must stay alive for the test"
+                    );
+                    return (bin, child);
+                }
                 Err(e) if e.raw_os_error() == Some(nix::libc::ETXTBSY) => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -314,7 +385,7 @@ mod binary_check_tests {
     /// Replace the binary the way cargo does: a new file renamed over the old path.
     fn replace_binary(bin: &Path) {
         let tmp = bin.with_extension("new");
-        fs::copy("/bin/sleep", &tmp).unwrap();
+        copy_fake_daemon_binary(&tmp);
         fs::rename(&tmp, bin).unwrap();
     }
 
@@ -345,7 +416,7 @@ mod binary_check_tests {
         let (_bin, mut child) = spawn_fake_daemon(dir.path());
         let other = tempfile::tempdir().unwrap();
         let other_bin = other.path().join("msd");
-        fs::copy("/bin/sleep", &other_bin).unwrap();
+        copy_fake_daemon_binary(&other_bin);
         let got = compare_daemon_binary(child.id(), &other_bin);
         child.kill().unwrap();
         child.wait().unwrap();
@@ -356,7 +427,7 @@ mod binary_check_tests {
     fn unknown_pid_is_unknown() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("msd");
-        fs::copy("/bin/sleep", &bin).unwrap();
+        copy_fake_daemon_binary(&bin);
         assert_eq!(
             compare_daemon_binary(u32::MAX - 1, &bin),
             BinaryCheck::Unknown
