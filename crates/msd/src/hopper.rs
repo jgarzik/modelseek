@@ -824,10 +824,14 @@ fn stage2_qualifies(rank: usize, score: f64, leader: f64, top_k: usize, margin: 
 ///   Stage-2 gate now (brute-force configs always qualify);
 /// - `Completed` at Stage 3 but missing runs for L3 tasks registered since (the L3 suite
 ///   grew), so they finish the new tasks instead of being ranked with gaps.
+///
+/// Configs of models in `held_models` (dropped, paused, errored, resolving) are never
+/// re-opened: the user took those models out of the campaign.
 pub fn stage3_retro_promotions(
     all_cfgs: &[ConfigRecord],
     tasks: &[TaskRecord],
     runs: &[RunRecord],
+    held_models: &std::collections::HashSet<String>,
     top_k: usize,
     margin: f64,
     stage3_repeats: u32,
@@ -839,6 +843,7 @@ pub fn stage3_retro_promotions(
     all_cfgs
         .iter()
         .filter(|c| c.status == ConfigStatus::Completed)
+        .filter(|c| !held_models.contains(&c.model_id))
         .filter(|c| match c.stage {
             2 => {
                 c.exec_mode == ExecMode::BruteForce || {
@@ -859,9 +864,10 @@ pub async fn retro_promote_into_stage3(
     db: &crate::db::Db,
     cfg: &ms_core::config::MsConfig,
 ) -> Result<usize> {
-    let (all_cfgs, tasks, runs) = db
+    let (models, all_cfgs, tasks, runs) = db
         .read(|conn| {
             Ok((
+                db_ro::list_models(conn)?,
                 db_ro::list_configs(conn)?,
                 db_ro::list_tasks(conn)?,
                 db_ro::list_runs(
@@ -877,10 +883,17 @@ pub async fn retro_promote_into_stage3(
             ))
         })
         .await?;
+    // Only models still taking part (finished or running) can have configs re-opened.
+    let held_models: std::collections::HashSet<String> = models
+        .iter()
+        .filter(|m| !matches!(m.status, ModelStatus::Completed | ModelStatus::Active))
+        .map(|m| m.id.clone())
+        .collect();
     let ids = stage3_retro_promotions(
         &all_cfgs,
         &tasks,
         &runs,
+        &held_models,
         cfg.stage2_top_k,
         cfg.stage2_leader_margin,
         cfg.stage3_repeats,
@@ -2364,6 +2377,31 @@ mod tests {
         t
     }
 
+    fn no_holds() -> std::collections::HashSet<String> {
+        std::collections::HashSet::new()
+    }
+
+    #[test]
+    fn retro_promotion_never_reopens_dropped_or_paused_models() {
+        // A model the user dropped (or paused) after its configs finished Stage 2 must not
+        // come back when L3 tasks appear: its configs stay Completed, its status untouched.
+        let cfgs = vec![mk_cfg(
+            "a",
+            "art",
+            HardwareTarget::Cpu,
+            2,
+            ConfigStatus::Completed,
+            100,
+        )];
+        let runs = runs_for("a", 4);
+        let held: std::collections::HashSet<String> = ["m".to_string()].into();
+        assert!(stage3_retro_promotions(&cfgs, &suite(true), &runs, &held, 3, 0.15, 3).is_empty());
+        assert_eq!(
+            stage3_retro_promotions(&cfgs, &suite(true), &runs, &no_holds(), 3, 0.15, 3),
+            vec!["a".to_string()]
+        );
+    }
+
     #[test]
     fn retro_promotion_requires_l3_tasks() {
         let cfgs = vec![mk_cfg(
@@ -2375,9 +2413,12 @@ mod tests {
             100,
         )];
         let runs = runs_for("a", 4);
-        assert!(stage3_retro_promotions(&cfgs, &suite(false), &runs, 3, 0.15, 3).is_empty());
+        assert!(
+            stage3_retro_promotions(&cfgs, &suite(false), &runs, &no_holds(), 3, 0.15, 3)
+                .is_empty()
+        );
         assert_eq!(
-            stage3_retro_promotions(&cfgs, &suite(true), &runs, 3, 0.15, 3),
+            stage3_retro_promotions(&cfgs, &suite(true), &runs, &no_holds(), 3, 0.15, 3),
             vec!["a".to_string()]
         );
     }
@@ -2398,7 +2439,7 @@ mod tests {
             ));
             runs.extend(runs_for(id, l2));
         }
-        let mut got = stage3_retro_promotions(&cfgs, &suite(true), &runs, 1, 0.15, 3);
+        let mut got = stage3_retro_promotions(&cfgs, &suite(true), &runs, &no_holds(), 1, 0.15, 3);
         got.sort();
         assert_eq!(got, vec!["close".to_string(), "lead".to_string()]);
     }
@@ -2458,7 +2499,7 @@ mod tests {
             r.id = format!("run-s3done-C01-{rep}");
             runs.push(r);
         }
-        let mut got = stage3_retro_promotions(&cfgs, &suite(true), &runs, 1, 0.0, 3);
+        let mut got = stage3_retro_promotions(&cfgs, &suite(true), &runs, &no_holds(), 1, 0.0, 3);
         got.sort();
         assert_eq!(got, vec!["bf".to_string(), "lead".to_string()]);
     }
@@ -2482,11 +2523,11 @@ mod tests {
         }
         let mut tasks = suite(true);
         // All registered L3 work done: stays completed.
-        assert!(stage3_retro_promotions(&cfgs, &tasks, &runs, 1, 0.0, 3).is_empty());
+        assert!(stage3_retro_promotions(&cfgs, &tasks, &runs, &no_holds(), 1, 0.0, 3).is_empty());
         // A new L3 task appears: re-open to finish it.
         tasks.push(mk_task("C02", TaskLevel::L3));
         assert_eq!(
-            stage3_retro_promotions(&cfgs, &tasks, &runs, 1, 0.0, 3),
+            stage3_retro_promotions(&cfgs, &tasks, &runs, &no_holds(), 1, 0.0, 3),
             vec!["s3".to_string()]
         );
     }
