@@ -565,19 +565,44 @@ pub fn list_llm_requests(conn: &Connection, run_id: &str) -> Result<Vec<LlmReque
     Ok(out)
 }
 
-pub fn queue_counts(conn: &Connection) -> Result<QueueCounts> {
+/// SQL condition limiting configs to `enabled` devices (empty = all). Device names come from
+/// `HardwareTarget::as_str` (fixed identifiers), never from user text.
+fn device_filter(enabled: &[HardwareTarget], negate: bool) -> String {
+    if enabled.is_empty() {
+        return if negate {
+            " AND 0".into()
+        } else {
+            String::new()
+        };
+    }
+    let list = enabled
+        .iter()
+        .map(|d| format!("'{}'", d.as_str()))
+        .collect::<Vec<_>>()
+        .join(",");
+    format!(
+        " AND device {}IN ({list})",
+        if negate { "NOT " } else { "" }
+    )
+}
+
+/// Queue counts for the devices msd may use (`enabled`, empty = all). Unfinished configs on
+/// other devices are reported separately, so "nothing queued" means nothing runnable here.
+pub fn queue_counts(conn: &Connection, enabled: &[HardwareTarget]) -> Result<QueueCounts> {
     let count_sql = |sql: &str| -> Result<usize> {
         let c: i64 = conn.query_row(sql, [], |r| r.get(0))?;
         Ok(c.max(0) as usize)
     };
+    let on = device_filter(enabled, false);
+    let off = device_filter(enabled, true);
     Ok(QueueCounts {
         resolving_models: count_sql("SELECT COUNT(*) FROM models WHERE status = 'resolving'")?,
-        queued_configs: count_sql(
-            "SELECT COUNT(*) FROM configs WHERE status IN ('queued','passed_l1','passed_l2')",
-        )?,
-        active_configs: count_sql(
-            "SELECT COUNT(*) FROM configs WHERE status IN ('fetching','running')",
-        )?,
+        queued_configs: count_sql(&format!(
+            "SELECT COUNT(*) FROM configs WHERE status IN ('queued','passed_l1','passed_l2'){on}"
+        ))?,
+        active_configs: count_sql(&format!(
+            "SELECT COUNT(*) FROM configs WHERE status IN ('fetching','running'){on}"
+        ))?,
         completed_configs: count_sql("SELECT COUNT(*) FROM configs WHERE status = 'completed'")?,
         disqualified_configs: count_sql(
             "SELECT COUNT(*) FROM configs WHERE status = 'disqualified'",
@@ -587,14 +612,27 @@ pub fn queue_counts(conn: &Connection) -> Result<QueueCounts> {
         total_runs_completed: count_sql(
             "SELECT COUNT(*) FROM runs WHERE status IN ('completed','timeout','loop_abort','error')",
         )?,
+        disabled_device_configs: count_sql(&format!(
+            "SELECT COUNT(*) FROM configs WHERE status IN \
+             ('queued','passed_l1','passed_l2','fetching','running','paused'){off}"
+        ))?,
     })
 }
 
-pub fn artifact_active_refcount(conn: &Connection, artifact_id: &str) -> Result<usize> {
+/// Unfinished configs on enabled devices (`enabled`, empty = all) that still need this
+/// artifact. Configs on disabled devices never run, so they do not keep weights alive.
+pub fn artifact_active_refcount(
+    conn: &Connection,
+    artifact_id: &str,
+    enabled: &[HardwareTarget],
+) -> Result<usize> {
     let c: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM configs
-         WHERE artifact_id = ?1
-           AND status NOT IN ('completed','disqualified','pruned','skipped','dropped','error')",
+        &format!(
+            "SELECT COUNT(*) FROM configs
+             WHERE artifact_id = ?1
+               AND status NOT IN ('completed','disqualified','pruned','skipped','dropped','error'){}",
+            device_filter(enabled, false)
+        ),
         params![artifact_id],
         |r| r.get(0),
     )?;

@@ -2075,9 +2075,10 @@ async fn ensure_disk_budget_for_download(
     }
 
     // Foreground mode: evict inactive cached artifacts (unreferenced first, oldest first)
+    let devices = st.cfg.enabled_devices.clone();
     let candidates = st
         .db
-        .read(|conn| {
+        .read(move |conn| {
             let arts = db_ro::list_artifacts(conn)?;
             let mut list = Vec::new();
             for a in arts {
@@ -2085,7 +2086,7 @@ async fn ensure_disk_budget_for_download(
                     && a.hf_repo != "local"
                     && Path::new(lp).exists()
                 {
-                    let rc = db_ro::artifact_active_refcount(conn, &a.id)?;
+                    let rc = db_ro::artifact_active_refcount(conn, &a.id, &devices)?;
                     list.push((rc, a));
                 }
             }
@@ -2151,6 +2152,7 @@ pub async fn reap_unreferenced_models(
     }
     let keep_top = st.cfg.keep_top_n_models;
     let l1_min = st.cfg.l1_min_pass_rate;
+    let devices = st.cfg.enabled_devices.clone();
 
     let (unreferenced, pinned) = st
         .db
@@ -2185,7 +2187,7 @@ pub async fn reap_unreferenced_models(
                 if a.hf_repo == "local" || a.local_path.is_none() {
                     continue;
                 }
-                if db_ro::artifact_active_refcount(conn, &a.id)? == 0 {
+                if db_ro::artifact_active_refcount(conn, &a.id, &devices)? == 0 {
                     unref.push(a.id);
                 }
             }
@@ -2255,7 +2257,8 @@ pub async fn run_gc(st: &Arc<DaemonState>, req: &GcRequest) -> Result<GcResponse
                         .db
                         .read({
                             let id = a.id.clone();
-                            move |conn| db_ro::artifact_active_refcount(conn, &id)
+                            let devices = st.cfg.enabled_devices.clone();
+                            move |conn| db_ro::artifact_active_refcount(conn, &id, &devices)
                         })
                         .await?;
                     if rc == 0 {

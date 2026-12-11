@@ -81,10 +81,11 @@ async fn status(State(st): State<Arc<DaemonState>>) -> Result<Json<StatusRespons
     let snapshot = st.current_snapshot();
     let active_run_id = st.active_run_id();
     let l1_min = st.cfg.l1_min_pass_rate;
+    let devices = st.cfg.enabled_devices.clone();
     let (queue, champion) = st
         .db
         .read(move |conn| {
-            let queue = db_ro::queue_counts(conn)?;
+            let queue = db_ro::queue_counts(conn, &devices)?;
             let cfgs = db_ro::list_configs(conn)?;
             let tasks = db_ro::list_tasks(conn)?;
             let runs = db_ro::list_runs(

@@ -181,10 +181,10 @@ impl MsConfig {
         {
             cfg.allow_root_fs = true;
         }
-        if let Ok(env_devices) = std::env::var("MODELSEEK_ENABLED_DEVICES") {
-            cfg.enabled_devices =
-                parse_device_list(&env_devices).context("parsing MODELSEEK_ENABLED_DEVICES")?;
-        }
+        apply_enabled_devices_override(
+            &mut cfg,
+            std::env::var("MODELSEEK_ENABLED_DEVICES").ok().as_deref(),
+        )?;
         Ok(cfg)
     }
 
@@ -267,6 +267,16 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
+/// Apply a MODELSEEK_ENABLED_DEVICES value. Unset or blank means no override (like the other
+/// env overrides), so a wrapper exporting an empty variable cannot re-enable devices the
+/// config file disabled.
+fn apply_enabled_devices_override(cfg: &mut MsConfig, env: Option<&str>) -> Result<()> {
+    if let Some(v) = env.map(str::trim).filter(|v| !v.is_empty()) {
+        cfg.enabled_devices = parse_device_list(v).context("parsing MODELSEEK_ENABLED_DEVICES")?;
+    }
+    Ok(())
+}
+
 /// Parse a comma-separated device list (`gpu:nvidia, cpu`); empty string = all devices.
 pub fn parse_device_list(s: &str) -> Result<Vec<crate::types::HardwareTarget>> {
     s.split(',')
@@ -331,5 +341,21 @@ mod enabled_devices_tests {
         );
         assert!(parse_device_list("gpu:nvidia,tpu").is_err());
         assert!(parse_device_list("").unwrap().is_empty());
+    }
+
+    #[test]
+    fn blank_env_override_keeps_the_config_file_list() {
+        // A wrapper exporting MODELSEEK_ENABLED_DEVICES="${UNSET}" must not re-enable devices
+        // the config file disabled (blank = no override, like the other env overrides).
+        let mut cfg = MsConfig {
+            enabled_devices: vec![HardwareTarget::GpuNvidia],
+            ..MsConfig::default()
+        };
+        apply_enabled_devices_override(&mut cfg, Some("  ")).unwrap();
+        assert_eq!(cfg.enabled_devices, vec![HardwareTarget::GpuNvidia]);
+        apply_enabled_devices_override(&mut cfg, Some("cpu")).unwrap();
+        assert_eq!(cfg.enabled_devices, vec![HardwareTarget::Cpu]);
+        apply_enabled_devices_override(&mut cfg, None).unwrap();
+        assert_eq!(cfg.enabled_devices, vec![HardwareTarget::Cpu]);
     }
 }

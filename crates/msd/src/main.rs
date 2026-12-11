@@ -240,10 +240,11 @@ async fn run_daemon(cfg: MsConfig, start_paused: bool) -> Result<()> {
             if now - last < timeout_ms {
                 continue;
             }
+            let devices = idle_state.cfg.enabled_devices.clone();
             let has_work = idle_state
                 .db
-                .read(|conn| {
-                    let q = db_ro::queue_counts(conn)?;
+                .read(move |conn| {
+                    let q = db_ro::queue_counts(conn, &devices)?;
                     Ok(q.resolving_models + q.queued_configs + q.active_configs > 0)
                 })
                 .await
