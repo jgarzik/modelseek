@@ -10,8 +10,8 @@ use nix::fcntl::{Flock, FlockArg};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use std::fs::{self, OpenOptions};
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
@@ -234,7 +234,49 @@ fn decode_json_response<T: DeserializeOwned>(status: StatusCode, body: &[u8]) ->
     serde_json::from_slice::<T>(body).context("decoding JSON response from msd")
 }
 
-fn locate_msd_binary() -> Result<PathBuf> {
+/// How the binary a running msd was started from relates to the msd next to this msc.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildCheck {
+    /// Same file: the daemon runs the current build.
+    Same,
+    /// Same path, different file: the binaries were rebuilt after the daemon started.
+    Rebuilt,
+    /// The daemon was started from a different install (e.g. a dev build vs. release).
+    OtherInstall(PathBuf),
+    /// Could not tell (process gone, /proc unreadable, no sibling msd).
+    Unknown,
+}
+
+/// Compare the running daemon's executable with `sibling` (this msc's msd). Works for any
+/// daemon version: `/proc/<pid>/exe` names the path the process was started from (with a
+/// " (deleted)" suffix once that file has been replaced) and still resolves to the
+/// running inode, so a rebuild shows up as same path, different file.
+pub fn compare_daemon_build(pid: u32, sibling: &Path) -> BuildCheck {
+    let proc_exe = PathBuf::from(format!("/proc/{pid}/exe"));
+    let Ok(link) = fs::read_link(&proc_exe) else {
+        return BuildCheck::Unknown;
+    };
+    let link = link.to_string_lossy();
+    let daemon_path = PathBuf::from(link.strip_suffix(" (deleted)").unwrap_or(&link));
+    let Ok(sibling_path) = fs::canonicalize(sibling) else {
+        return BuildCheck::Unknown;
+    };
+    if daemon_path != sibling_path {
+        return BuildCheck::OtherInstall(daemon_path);
+    }
+    match (fs::metadata(&proc_exe), fs::metadata(&sibling_path)) {
+        (Ok(running), Ok(on_disk)) => {
+            if (running.dev(), running.ino()) == (on_disk.dev(), on_disk.ino()) {
+                BuildCheck::Same
+            } else {
+                BuildCheck::Rebuilt
+            }
+        }
+        _ => BuildCheck::Unknown,
+    }
+}
+
+pub fn locate_msd_binary() -> Result<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
     {
@@ -244,4 +286,80 @@ fn locate_msd_binary() -> Result<PathBuf> {
         }
     }
     Ok(PathBuf::from("msd"))
+}
+
+#[cfg(test)]
+mod build_check_tests {
+    use super::*;
+    use std::process::{Child, Command};
+
+    /// Run a copy of /bin/sleep as `<dir>/msd`, like a daemon started from target/release.
+    fn spawn_fake_daemon(dir: &Path) -> (PathBuf, Child) {
+        let bin = dir.join("msd");
+        fs::copy("/bin/sleep", &bin).unwrap();
+        // A concurrent test's fork can briefly hold our just-written file open for
+        // writing (until its exec closes it), which makes exec fail with ETXTBSY.
+        for _ in 0..50 {
+            match Command::new(&bin).arg("30").spawn() {
+                Ok(child) => return (bin, child),
+                Err(e) if e.raw_os_error() == Some(nix::libc::ETXTBSY) => {
+                    std::thread::sleep(Duration::from_millis(20));
+                }
+                Err(e) => panic!("spawning fake daemon: {e}"),
+            }
+        }
+        panic!("fake daemon binary stayed busy (ETXTBSY)");
+    }
+
+    /// Replace the binary the way `cargo build` does: a new file renamed over the old path.
+    fn rebuild(bin: &Path) {
+        let tmp = bin.with_extension("new");
+        fs::copy("/bin/sleep", &tmp).unwrap();
+        fs::rename(&tmp, bin).unwrap();
+    }
+
+    #[test]
+    fn same_binary_is_same_build() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, mut child) = spawn_fake_daemon(dir.path());
+        let got = compare_daemon_build(child.id(), &bin);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(got, BuildCheck::Same);
+    }
+
+    #[test]
+    fn rebuilt_binary_is_detected_even_though_the_old_file_is_gone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (bin, mut child) = spawn_fake_daemon(dir.path());
+        rebuild(&bin);
+        let got = compare_daemon_build(child.id(), &bin);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert_eq!(got, BuildCheck::Rebuilt);
+    }
+
+    #[test]
+    fn daemon_from_another_install_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let (_bin, mut child) = spawn_fake_daemon(dir.path());
+        let other = tempfile::tempdir().unwrap();
+        let other_bin = other.path().join("msd");
+        fs::copy("/bin/sleep", &other_bin).unwrap();
+        let got = compare_daemon_build(child.id(), &other_bin);
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(matches!(got, BuildCheck::OtherInstall(_)), "{got:?}");
+    }
+
+    #[test]
+    fn unknown_pid_is_unknown() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("msd");
+        fs::copy("/bin/sleep", &bin).unwrap();
+        assert_eq!(
+            compare_daemon_build(u32::MAX - 1, &bin),
+            BuildCheck::Unknown
+        );
+    }
 }

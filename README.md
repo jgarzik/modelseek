@@ -141,15 +141,24 @@ msc export <config_id> --port 8080 --parallel 1 > Dockerfile
 # Reclaim cached model weights or old raw traces
 msc gc --models
 
-# Pick up a rebuilt msd binary or new/changed suite fixtures without losing work:
-# waits for the in-flight run to finish and be recorded, then restarts
+# Restart without losing the in-flight run (it finishes and is recorded first)
 msc daemon restart          # --now cancels the in-flight run instead
 msc daemon stop --drain
 ```
 
-`msc status` warns when the running daemon is older than the `msd` binary on disk. The task
-set is synchronized only when the daemon starts, so editing fixtures never disturbs a running
-campaign; `msc suite list` shows on-disk changes as *pending* until the next restart. When new
+**Rebuilding while a campaign runs.** Just rebuild (`cargo build --release`) and keep using
+`msc`. The next `msc` command that sees the running daemon was started from an older build of
+its sibling `msd` restarts it on the new binary first, then carries on. It prints which
+in-flight run it cancelled; that run was not recorded and is scheduled again. Detection
+compares the daemon's `/proc/<pid>/exe` with the `msd` next to `msc`, so it works with daemons
+of any version. An attached `msc watch` reattaches to the new daemon. `msc daemon ...`
+commands never switch automatically (`msc daemon status` reports an older build), a daemon
+started from a different install (e.g. a debug build) is left alone, and
+`MODELSEEK_NO_AUTO_RESTART=1` turns the switch into a warning. Use `msc daemon restart` instead
+if you would rather let the in-flight run finish first.
+
+The task set is synchronized only when the daemon starts, so editing fixtures never disturbs a
+running campaign; `msc suite list` shows on-disk changes as *pending* until the next restart. When new
 L3 tasks are activated, finished configs that qualify (Stage-2 top-K or within the leader
 margin) are re-opened automatically to run them.
 
