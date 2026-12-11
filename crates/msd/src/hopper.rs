@@ -825,12 +825,21 @@ fn stage2_scores(
         .filter(|t| t.level == TaskLevel::L2)
         .map(|t| t.id.as_str())
         .collect();
-    let task_w: HashMap<&str, u32> = tasks.iter().map(|t| (t.id.as_str(), t.weight)).collect();
+    // Only L1 and L2 runs: a config that already ran L3 tasks is ranked like its peers.
+    let task_w: HashMap<&str, u32> = tasks
+        .iter()
+        .filter(|t| t.level != TaskLevel::L3)
+        .map(|t| (t.id.as_str(), t.weight))
+        .collect();
     let mut scores: Vec<(String, f64)> = Vec::new();
     for c in all_cfgs {
         let cr: Vec<&RunRecord> = runs
             .iter()
-            .filter(|r| r.config_id == c.id && r.status.is_finished())
+            .filter(|r| {
+                r.config_id == c.id
+                    && r.status.is_finished()
+                    && task_w.contains_key(r.task_id.as_str())
+            })
             .collect();
         let c_l2_done = cr
             .iter()
@@ -996,7 +1005,11 @@ pub fn timed_out_reruns(
                     tasks.iter().filter(|t| t.level == TaskLevel::L1).collect();
                 let mine: Vec<&RunRecord> = runs
                     .iter()
-                    .filter(|r| r.config_id == c.id && r.status.is_finished())
+                    .filter(|r| {
+                        r.config_id == c.id
+                            && r.status.is_finished()
+                            && !matches!(r.status, RunStatus::Interrupted | RunStatus::Cancelled)
+                    })
                     .filter(|r| level.get(r.task_id.as_str()) == Some(&TaskLevel::L1))
                     .collect();
                 let real_fails = mine
@@ -1097,16 +1110,13 @@ pub async fn rerun_old_clock_timeouts(
             .supersede_runs(
                 r.run_ids.clone(),
                 "timed out under the old wall clock; re-run on the normalized clock".into(),
+                Some(crate::db::Reopen {
+                    config_id: r.config_id.clone(),
+                    model_id: r.model_id.clone(),
+                    status: r.reopen_status,
+                    stage: r.reopen_stage,
+                }),
             )
-            .await?;
-        db.update_config_status(
-            r.config_id.clone(),
-            r.reopen_status,
-            Some(r.reopen_stage),
-            None,
-        )
-        .await?;
-        db.update_model_status(r.model_id.clone(), ModelStatus::Active, None)
             .await?;
         info!(
             config_id = %r.config_id,
@@ -3032,6 +3042,67 @@ mod tests {
                 got[0].reopen_stage
             ),
             (2, ConfigStatus::Queued, 1)
+        );
+
+        // Interrupted and cancelled runs are not failures (the L1 gate ignores them too): one
+        // real fail, one interrupted, one old timeout -> 1 < fail-fast 2, re-run.
+        let cfgs3 = vec![mk_cfg(
+            "dq3",
+            "a4",
+            HardwareTarget::GpuNvidia,
+            1,
+            ConfigStatus::Disqualified,
+            100,
+        )];
+        let mut interrupted = mk_run("dq3", "A01", false);
+        interrupted.status = RunStatus::Interrupted;
+        let mut cancelled = mk_run("dq3", "A03", false);
+        cancelled.status = RunStatus::Cancelled;
+        let runs3 = vec![
+            mk_run("dq3", "A00", false),
+            interrupted,
+            old_timeout("dq3", "A02"),
+            cancelled,
+        ];
+        let lenient = RerunRules {
+            l1_min_pass_rate: 0.5,
+            ..rerun_rules()
+        };
+        let got = timed_out_reruns(&cfgs3, &tasks, &runs3, &no_holds(), &[], &lenient);
+        assert_eq!(got.len(), 1, "{got:?}");
+    }
+
+    #[test]
+    fn stage2_gate_scores_only_l1_and_l2_runs() {
+        // A config that already ran (and failed) L3 tasks must score on L1+L2 like its peers,
+        // or re-opening it at Stage 2 would prune it for its L3 results.
+        let tasks = suite(true);
+        let cfgs = vec![
+            mk_cfg(
+                "a",
+                "a1",
+                HardwareTarget::GpuNvidia,
+                3,
+                ConfigStatus::Completed,
+                100,
+            ),
+            mk_cfg(
+                "b",
+                "a2",
+                HardwareTarget::GpuNvidia,
+                2,
+                ConfigStatus::Completed,
+                100,
+            ),
+        ];
+        let mut runs = runs_for("a", 4);
+        runs.push(mk_run("a", "C01", false));
+        runs.extend(runs_for("b", 4));
+        let scores = stage2_scores(&cfgs, &tasks, &runs);
+        assert_eq!(scores.len(), 2);
+        assert!(
+            scores.iter().all(|(_, s)| (*s - 1.0).abs() < 1e-9),
+            "{scores:?}"
         );
     }
 

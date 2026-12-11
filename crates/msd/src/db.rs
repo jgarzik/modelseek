@@ -9,6 +9,15 @@ use rusqlite::{Connection, params};
 use std::path::{Path, PathBuf};
 use tokio::sync::{mpsc, oneshot};
 
+/// Where a config goes back to when its runs are superseded (see [`Db::supersede_runs`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reopen {
+    pub config_id: String,
+    pub model_id: String,
+    pub status: ConfigStatus,
+    pub stage: u32,
+}
+
 type WriteJob = Box<dyn FnOnce(&mut Connection) -> Result<()> + Send + 'static>;
 
 #[derive(Clone)]
@@ -542,9 +551,15 @@ impl Db {
     }
 
     /// Move runs into `superseded_runs` (with their LLM request records, as JSON) so their
-    /// tasks count as not run and are scheduled again. One transaction; unknown ids are
-    /// skipped. Returns how many runs were moved.
-    pub async fn supersede_runs(&self, run_ids: Vec<String>, reason: String) -> Result<usize> {
+    /// tasks count as not run and are scheduled again, and re-open the config (`reopen`, if
+    /// any run moved) with its model set Active. One transaction, so a crash can't leave runs
+    /// archived but their config closed; unknown ids are skipped. Returns how many runs moved.
+    pub async fn supersede_runs(
+        &self,
+        run_ids: Vec<String>,
+        reason: String,
+        reopen: Option<Reopen>,
+    ) -> Result<usize> {
         self.write(move |conn| {
             let tx = conn.transaction()?;
             let now = Utc::now().to_rfc3339();
@@ -572,6 +587,18 @@ impl Db {
                 tx.execute("DELETE FROM llm_requests WHERE run_id = ?1", params![id])?;
                 tx.execute("DELETE FROM runs WHERE id = ?1", params![id])?;
                 moved += 1;
+            }
+            if moved > 0
+                && let Some(ro) = &reopen
+            {
+                tx.execute(
+                    "UPDATE configs SET status = ?1, stage = ?2, updated_at = ?3 WHERE id = ?4",
+                    params![ro.status.as_str(), ro.stage as i64, now, ro.config_id],
+                )?;
+                tx.execute(
+                    "UPDATE models SET status = ?1, error_message = NULL WHERE id = ?2",
+                    params![ModelStatus::Active.as_str(), ro.model_id],
+                )?;
             }
             tx.commit()?;
             Ok(moved)
@@ -793,10 +820,31 @@ mod tests {
             .supersede_runs(
                 vec!["r-old".into()],
                 "timeout under the old wall clock".into(),
+                Some(Reopen {
+                    config_id: "c1".into(),
+                    model_id: "m1".into(),
+                    status: ConfigStatus::PassedL1,
+                    stage: 2,
+                }),
             )
             .await
             .unwrap();
         assert_eq!(n, 1);
+        // The config is re-opened in the same transaction as the archive.
+        let (c1, m1) = db
+            .read(|conn| {
+                Ok((
+                    db_ro::get_config(conn, "c1")?.unwrap(),
+                    db_ro::list_models(conn)?
+                        .into_iter()
+                        .find(|m| m.id == "m1")
+                        .unwrap(),
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!((c1.status, c1.stage), (ConfigStatus::PassedL1, 2));
+        assert_eq!(m1.status, ModelStatus::Active);
         let (runs, reqs, archived): (Vec<RunRecord>, Vec<LlmRequestRecord>, (String, String, String)) = db
             .read(|conn| {
                 Ok((
@@ -845,13 +893,27 @@ mod tests {
         assert_eq!(runs.len(), 1);
         assert_eq!(runs[0].budget_policy.as_deref(), Some("normalized-v1"));
         assert_eq!(runs[0].charged_secs, Some(12.5));
-        // Unknown ids are ignored.
+        // Unknown ids are ignored, and with nothing moved the config is left as it is.
         assert_eq!(
-            db.supersede_runs(vec!["nope".into()], "x".into())
-                .await
-                .unwrap(),
+            db.supersede_runs(
+                vec!["nope".into()],
+                "x".into(),
+                Some(Reopen {
+                    config_id: "c1".into(),
+                    model_id: "m1".into(),
+                    status: ConfigStatus::Queued,
+                    stage: 1,
+                }),
+            )
+            .await
+            .unwrap(),
             0
         );
+        let c1 = db
+            .read(|conn| Ok(db_ro::get_config(conn, "c1")?.unwrap()))
+            .await
+            .unwrap();
+        assert_eq!((c1.status, c1.stage), (ConfigStatus::PassedL1, 2));
     }
 
     #[tokio::test]
