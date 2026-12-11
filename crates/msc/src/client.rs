@@ -35,6 +35,12 @@ impl MscClient {
 
     /// Connect to msd, auto-spawning `msd --daemon` under an advisory flock if not running.
     pub async fn ensure_daemon(&self) -> Result<()> {
+        self.ensure_daemon_with(false).await
+    }
+
+    /// Like `ensure_daemon`; a daemon spawned here starts with the campaign paused if
+    /// `start_paused` (a daemon that is already running is left as it is).
+    pub async fn ensure_daemon_with(&self, start_paused: bool) -> Result<()> {
         if self.is_daemon_running().await {
             return Ok(());
         }
@@ -63,6 +69,9 @@ impl MscClient {
         let msd_bin = locate_msd_binary()?;
         let mut cmd = Command::new(&msd_bin);
         cmd.arg("--daemon");
+        if start_paused {
+            cmd.arg("--start-paused");
+        }
         if self.cfg.allow_root_fs {
             cmd.arg("--allow-root-fs");
         }

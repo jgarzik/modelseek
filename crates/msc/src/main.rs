@@ -357,8 +357,7 @@ fn switch_decision(
 /// paused. Works with daemons of any version (see `compare_daemon_binary`). Concurrent msc
 /// processes serialize on a lock, so only one of them restarts the daemon.
 async fn switch_if_binary_replaced(client: &MscClient) -> Result<()> {
-    let lock_client = client.clone();
-    let _lock = tokio::task::spawn_blocking(move || lock_client.switch_lock(true)).await??;
+    let _lock = acquire_switch_lock(client).await;
     let Ok(h) = client.get_json::<HealthResponse>("/v1/health").await else {
         return Ok(()); // not running: the command starts the msd on disk if it needs one
     };
@@ -400,18 +399,10 @@ async fn switch_if_binary_replaced(client: &MscClient) -> Result<()> {
             if let Some(a) = activity {
                 eprintln!("  cancelling the in-flight {a}; it will be run again.");
             }
-            stop_daemon(client, false).await?;
-            client.ensure_daemon().await?;
-            if was_paused {
-                let _: serde_json::Value = client
-                    .post_json(
-                        "/v1/runs/control",
-                        &RunControlRequest {
-                            action: "pause".to_string(),
-                        },
-                    )
-                    .await?;
-            }
+            stop_daemon(client, false, false).await?;
+            // Start the new daemon already paused: pausing it afterwards would leave a window
+            // in which its worker could start a run.
+            client.ensure_daemon_with(was_paused).await?;
             let h2: HealthResponse = client.get_json("/v1/health").await?;
             eprintln!(
                 "msd restarted with the updated binary (pid={}){}.",
@@ -466,7 +457,16 @@ fn drain_unsupported_hint(e: anyhow::Error) -> anyhow::Error {
 /// Stop msd and wait until its process has exited (so a restart can take the instance lock).
 /// With `drain`, the in-flight run finishes and is recorded first; this can take as long as
 /// one task timeout.
-async fn stop_daemon(client: &MscClient, drain: bool) -> Result<()> {
+/// Stop msd (draining first if `drain`) and wait for the process to exit. With
+/// `take_switch_lock`, the switch lock is taken as soon as the daemon stops serving and
+/// returned, so the caller can hold it until the new daemon is up: an attached `msc watch`
+/// then knows a restart is in progress (see `wait_for_daemon`), and the drain itself, which
+/// can take as long as a run, never blocks other msc commands.
+async fn stop_daemon(
+    client: &MscClient,
+    drain: bool,
+    take_switch_lock: bool,
+) -> Result<Option<SwitchLock>> {
     let h: HealthResponse = client.get_json("/v1/health").await?;
     let pid = h.pid;
     let resp: serde_json::Value = if drain {
@@ -494,6 +494,11 @@ async fn stop_daemon(client: &MscClient, drain: bool) -> Result<()> {
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
+    let lock = if take_switch_lock {
+        acquire_switch_lock(client).await
+    } else {
+        None
+    };
     // IPC is down; wait for container teardown and process exit (releases the instance lock).
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
     let target = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap_or(i32::MAX));
@@ -506,7 +511,27 @@ async fn stop_daemon(client: &MscClient, drain: bool) -> Result<()> {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
     eprintln!("msd stopped cleanly.");
-    Ok(())
+    Ok(lock)
+}
+
+type SwitchLock = nix::fcntl::Flock<std::fs::File>;
+
+/// Take the switch lock, waiting for another msc that holds it. Fails open: if the lock
+/// file can't be created or locked (e.g. an unwritable runtime dir), warn and go on without
+/// it, since the lock only coordinates restarts and must never block ordinary commands.
+async fn acquire_switch_lock(client: &MscClient) -> Option<SwitchLock> {
+    let c = client.clone();
+    match tokio::task::spawn_blocking(move || c.switch_lock(true)).await {
+        Ok(Ok(lock)) => lock,
+        Ok(Err(e)) => {
+            eprintln!("note: continuing without the msd switch lock: {e:#}");
+            None
+        }
+        Err(e) => {
+            eprintln!("note: continuing without the msd switch lock: {e}");
+            None
+        }
+    }
 }
 
 fn url_encode(s: &str) -> String {
@@ -1319,15 +1344,17 @@ async fn main() -> Result<()> {
             }
             DaemonCmd::Stop { drain } => {
                 if client.is_daemon_running().await {
-                    stop_daemon(&client, drain).await?;
+                    stop_daemon(&client, drain, false).await?;
                 } else {
                     println!("msd is not running.");
                 }
             }
             DaemonCmd::Restart { now } => {
-                if client.is_daemon_running().await {
-                    stop_daemon(&client, !now).await?;
-                }
+                let _lock = if client.is_daemon_running().await {
+                    stop_daemon(&client, !now, true).await?
+                } else {
+                    None
+                };
                 client.ensure_daemon().await?;
                 let h: HealthResponse = client.get_json("/v1/health").await?;
                 println!("msd restarted (pid={}, version={}).", h.pid, h.version);
