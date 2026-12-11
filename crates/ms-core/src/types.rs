@@ -635,6 +635,10 @@ pub enum ActivePhase {
         live_decode_tok_s: Option<f64>,
         elapsed_s: f64,
         timeout_s: u64,
+        /// Seconds charged against `timeout_s` on the normalized clock (None from a daemon
+        /// without it).
+        #[serde(default)]
+        charged_s: Option<f64>,
     },
     Evaluating {
         run_id: String,

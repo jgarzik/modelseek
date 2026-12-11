@@ -1518,6 +1518,7 @@ mod tests {
             live_decode_tok_s: None,
             elapsed_s: 720.0,
             timeout_s: 1200,
+            charged_s: None,
         });
         assert_eq!(
             describe_activity(&st).as_deref(),

@@ -2105,6 +2105,9 @@ async fn execute_single_run(
     let dev_cb = cfg_rec.device;
     let tid_cb = task_rec.id.clone();
     let timeout_cb = task_rec.timeout_secs;
+    let clock =
+        crate::budget::RunClock::new(st.cfg.llm_ref_prefill_tok_s, st.cfg.llm_ref_decode_tok_s);
+    let clock_cb = clock.clone();
     let turn_cb = Arc::new(move |tn: crate::proxy::TurnNotification| {
         let msg = format!(
             "[proxy] turn={} status={} ttft={:.0}ms pre={:.1}t/s dec={:.1}t/s in={} out={} tools={} malformed={}{}",
@@ -2135,6 +2138,7 @@ async fn execute_single_run(
             live_decode_tok_s: tn.decode_tok_s,
             elapsed_s: wall_t0.elapsed().as_secs_f64(),
             timeout_s: timeout_cb,
+            charged_s: Some(clock_cb.charged_secs()),
         });
         st_cb.emit_event(DaemonEvent::TurnCompleted {
             ts_ms: Utc::now().timestamp_millis(),
@@ -2152,8 +2156,6 @@ async fn execute_single_run(
         TaskLevel::L2 => st.cfg.max_turns_l2,
         TaskLevel::L3 => st.cfg.max_turns_l3,
     };
-    let clock =
-        crate::budget::RunClock::new(st.cfg.llm_ref_prefill_tok_s, st.cfg.llm_ref_decode_tok_s);
     let proxy = RunProxyHandle::start(
         run_id.clone(),
         proxy_sock,
@@ -2186,6 +2188,7 @@ async fn execute_single_run(
         live_decode_tok_s: None,
         elapsed_s: 0.0,
         timeout_s: task_rec.timeout_secs,
+        charged_s: Some(0.0),
     });
 
     let sampler =

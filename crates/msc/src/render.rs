@@ -100,13 +100,22 @@ pub fn format_phase(phase: &ActivePhase) -> String {
             live_decode_tok_s,
             elapsed_s,
             timeout_s,
+            charged_s,
             ..
         } => {
             let tps = live_decode_tok_s
                 .map(|v| format!("{v:.1} tok/s"))
                 .unwrap_or_else(|| "-".into());
+            // Time against the limit is charged time; real time too when they differ.
+            let clock = match charged_s {
+                Some(c) if elapsed_s - c >= 10.0 => {
+                    format!("[{c:.0}s/{timeout_s}s, {elapsed_s:.0}s real]")
+                }
+                Some(c) => format!("[{c:.0}s/{timeout_s}s]"),
+                None => format!("[{elapsed_s:.0}s/{timeout_s}s]"),
+            };
             format!(
-                "running {task_id} ({model_id} @ {device}) run={run_id} turn={turn_idx} {tps} [{elapsed_s:.0}s/{timeout_s}s]"
+                "running {task_id} ({model_id} @ {device}) run={run_id} turn={turn_idx} {tps} {clock}"
             )
         }
         ActivePhase::Evaluating {
@@ -949,6 +958,38 @@ mod tests {
     use ms_core::types::HardwareTarget;
 
     #[test]
+    fn running_phase_shows_charged_time_against_the_limit() {
+        let mut phase = ActivePhase::RunningSandbox {
+            run_id: "r1".into(),
+            config_id: "c1".into(),
+            model_id: "m1".into(),
+            device: HardwareTarget::GpuNvidia,
+            task_id: "C01".into(),
+            repeat_idx: 0,
+            turn_idx: 9,
+            live_decode_tok_s: Some(60.0),
+            elapsed_s: 300.0,
+            timeout_s: 1200,
+            charged_s: Some(120.0),
+        };
+        assert!(
+            format_phase(&phase).ends_with("[120s/1200s, 300s real]"),
+            "{}",
+            format_phase(&phase)
+        );
+        // Charged close to real time: no second number.
+        if let ActivePhase::RunningSandbox { charged_s, .. } = &mut phase {
+            *charged_s = Some(297.0);
+        }
+        assert!(format_phase(&phase).ends_with("[297s/1200s]"));
+        // A daemon without the normalized clock: real time, as before.
+        if let ActivePhase::RunningSandbox { charged_s, .. } = &mut phase {
+            *charged_s = None;
+        }
+        assert!(format_phase(&phase).ends_with("[300s/1200s]"));
+    }
+
+    #[test]
     fn watch_throttles_redundant_progress_updates() {
         let mut wf = WatchFormatter::new(5);
         let total = 18_000_000_000_u64;
@@ -1018,6 +1059,7 @@ mod tests {
                 live_decode_tok_s: None,
                 elapsed_s: 0.0,
                 timeout_s: 300,
+                charged_s: None,
             },
         };
         let sand2 = DaemonEvent::PhaseChanged {
@@ -1033,6 +1075,7 @@ mod tests {
                 live_decode_tok_s: Some(95.0),
                 elapsed_s: 1.0,
                 timeout_s: 300,
+                charged_s: None,
             },
         };
         assert!(wf.format_event(&sand1).is_some());
