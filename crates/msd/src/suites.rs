@@ -178,12 +178,117 @@ pub fn discover_disk_fixtures(cfg: &MsConfig) -> Result<Vec<LoadedFixture>> {
 /// up as pending in `msc suite list` until then.
 pub async fn sync_all_suites(cfg: &MsConfig, db: &Db) -> Result<usize> {
     let fixtures = discover_disk_fixtures(cfg)?;
-    let count = fixtures.len();
-    for f in fixtures {
-        db.upsert_task(f.record).await?;
-    }
+    let count = activate_fixtures(cfg, db, fixtures).await?;
     info!(tasks = count, "synchronized task suites into SQLite");
     Ok(count)
+}
+
+/// Activate fixtures: snapshot each into the data root and point its task record at the
+/// snapshot, then remove snapshots no task references any more. Runs read prompt, repo
+/// and grader from the snapshot, so edits to the source tree never reach a running
+/// campaign. Only call this while no run executes (daemon startup).
+pub(crate) async fn activate_fixtures(
+    cfg: &MsConfig,
+    db: &Db,
+    fixtures: Vec<LoadedFixture>,
+) -> Result<usize> {
+    let mut count = 0;
+    for f in fixtures {
+        match snapshot_fixture(cfg, &f) {
+            Ok(rec) => {
+                db.upsert_task(rec).await?;
+                count += 1;
+            }
+            // The previously activated version (if any) stays in effect.
+            Err(e) => warn!(task = %f.record.id, error = %e, "not activating fixture"),
+        }
+    }
+    let active = db.read(ms_core::db_ro::list_tasks).await?;
+    prune_snapshots(cfg, &active);
+    Ok(count)
+}
+
+/// Directory holding immutable copies of activated fixtures.
+pub fn fixture_snapshot_root(cfg: &MsConfig) -> PathBuf {
+    cfg.data_root.join("fixture-snapshots")
+}
+
+/// Copy a fixture to `<snapshots>/<suite>/<id>-<hash>` (once per content hash) and return
+/// its task record pointing there.
+fn snapshot_fixture(cfg: &MsConfig, f: &LoadedFixture) -> Result<TaskRecord> {
+    let dest = fixture_snapshot_root(cfg)
+        .join(&f.record.suite_name)
+        .join(format!("{}-{}", f.record.id, f.record.fixture_hash));
+    if !dest.join("task.toml").is_file() {
+        let parent = dest.parent().context("snapshot path has a parent")?;
+        fs::create_dir_all(parent)?;
+        let tmp = parent.join(format!(
+            ".{}-{}.tmp{}",
+            f.record.id,
+            f.record.fixture_hash,
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&tmp);
+        copy_fixture_tree(&f.dir, &tmp)?;
+        // An edit landing while we copied would make the snapshot differ from what was hashed.
+        if compute_fixture_hash(&tmp)? != f.record.fixture_hash {
+            let _ = fs::remove_dir_all(&tmp);
+            anyhow::bail!(
+                "fixture changed while it was being activated; restart msd once edits are done"
+            );
+        }
+        let _ = fs::remove_dir_all(&dest);
+        fs::rename(&tmp, &dest)
+            .with_context(|| format!("activating snapshot {}", dest.display()))?;
+    }
+    let mut rec = f.record.clone();
+    rec.fixture_path = dest.to_string_lossy().to_string();
+    Ok(rec)
+}
+
+fn copy_fixture_tree(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
+    for entry in fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
+        let entry = entry?;
+        let name = entry.file_name();
+        if name == ".git" || name == "target" {
+            continue;
+        }
+        let from = entry.path();
+        let to = dst.join(&name);
+        if from.is_dir() {
+            copy_fixture_tree(&from, &to)?;
+        } else if from.is_file() {
+            fs::copy(&from, &to).with_context(|| format!("copying {}", from.display()))?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove snapshot directories that no active task references.
+fn prune_snapshots(cfg: &MsConfig, active: &[TaskRecord]) {
+    let root = fixture_snapshot_root(cfg);
+    let keep: std::collections::HashSet<PathBuf> = active
+        .iter()
+        .map(|t| PathBuf::from(&t.fixture_path))
+        .collect();
+    let Ok(suites) = fs::read_dir(&root) else {
+        return;
+    };
+    for suite in suites.flatten() {
+        let Ok(snaps) = fs::read_dir(suite.path()) else {
+            continue;
+        };
+        for snap in snaps.flatten() {
+            let p = snap.path();
+            if p.is_dir()
+                && !keep.contains(&p)
+                && let Err(e) = fs::remove_dir_all(&p)
+            {
+                warn!(path = %p.display(), error = %e, "removing stale fixture snapshot");
+            }
+        }
+    }
 }
 
 /// On-disk fixtures that are not yet active in the task table: new task IDs, or existing
@@ -213,15 +318,16 @@ pub fn tasks_for_validation(disk: &[LoadedFixture], active: &[TaskRecord]) -> Ve
     out
 }
 
-pub async fn add_external_suite(path: &Path, db: &Db) -> Result<Vec<TaskRecord>> {
+pub async fn add_external_suite(cfg: &MsConfig, path: &Path, db: &Db) -> Result<Vec<TaskRecord>> {
     let fixtures = discover_fixtures_in_dir(path)?;
     if fixtures.is_empty() {
         anyhow::bail!("no task.toml fixtures found under '{}'", path.display());
     }
     let mut added = Vec::new();
     for f in fixtures {
-        db.upsert_task(f.record.clone()).await?;
-        added.push(f.record);
+        let rec = snapshot_fixture(cfg, &f)?;
+        db.upsert_task(rec.clone()).await?;
+        added.push(rec);
     }
     Ok(added)
 }
@@ -445,6 +551,80 @@ mod tests {
         assert!(
             tasks.iter().any(|t| t.id == "ext"),
             "externally registered tasks stay validatable"
+        );
+    }
+
+    fn write_fixture(root: &Path, id: &str, prompt: &str) -> PathBuf {
+        let dir = root.join("s1").join(id);
+        fs::create_dir_all(dir.join("repo")).unwrap();
+        fs::create_dir_all(dir.join("hidden")).unwrap();
+        fs::write(
+            dir.join("task.toml"),
+            format!("id = \"{id}\"\nlevel = \"L3\"\ncategory = \"rust\"\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("prompt.md"), prompt).unwrap();
+        fs::write(dir.join("repo/lib.rs"), "fn main() {}\n").unwrap();
+        fs::write(dir.join("hidden/evaluate.sh"), "exit 0\n").unwrap();
+        dir
+    }
+
+    fn test_cfg(data_root: &Path) -> MsConfig {
+        MsConfig {
+            data_root: data_root.to_path_buf(),
+            runtime_dir: data_root.join("run"),
+            ..Default::default()
+        }
+    }
+
+    async fn active_task(db: &Db, id: &str) -> TaskRecord {
+        let id = id.to_string();
+        db.read(move |conn| {
+            Ok(ms_core::db_ro::list_tasks(conn)?
+                .into_iter()
+                .find(|t| t.id == id)
+                .expect("task is active"))
+        })
+        .await
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn runs_use_the_fixture_activated_at_sync_not_later_edits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("suites");
+        let fx = write_fixture(&src, "T1", "original prompt");
+        let cfg = test_cfg(&tmp.path().join("data"));
+        let db = Db::open(cfg.db_path()).unwrap();
+
+        activate_fixtures(&cfg, &db, discover_fixtures_in_dir(&src).unwrap())
+            .await
+            .unwrap();
+        let rec = active_task(&db, "T1").await;
+
+        // The author edits the fixture (prompt and grader) while the campaign runs.
+        fs::write(fx.join("prompt.md"), "half-written new prompt").unwrap();
+        fs::write(fx.join("hidden/evaluate.sh"), "exit 1\n").unwrap();
+
+        let loaded = load_fixture(Path::new(&rec.fixture_path), &rec.suite_name).unwrap();
+        assert_eq!(loaded.prompt, "original prompt");
+        assert_eq!(
+            fs::read_to_string(loaded.dir.join("hidden/evaluate.sh")).unwrap(),
+            "exit 0\n"
+        );
+        assert_eq!(loaded.record.fixture_hash, rec.fixture_hash);
+
+        // The next startup sync activates the edit and drops the unreferenced snapshot.
+        activate_fixtures(&cfg, &db, discover_fixtures_in_dir(&src).unwrap())
+            .await
+            .unwrap();
+        let rec2 = active_task(&db, "T1").await;
+        assert_ne!(rec2.fixture_hash, rec.fixture_hash);
+        let loaded2 = load_fixture(Path::new(&rec2.fixture_path), &rec2.suite_name).unwrap();
+        assert_eq!(loaded2.prompt, "half-written new prompt");
+        assert!(
+            !Path::new(&rec.fixture_path).exists(),
+            "stale snapshot removed"
         );
     }
 }

@@ -157,8 +157,9 @@ started from a different install (e.g. a debug build) is left alone, and
 `MODELSEEK_NO_AUTO_RESTART=1` turns the switch into a warning. Use `msc daemon restart` instead
 if you would rather let the in-flight run finish first.
 
-The task set is synchronized only when the daemon starts, so editing fixtures never disturbs a
-running campaign; `msc suite list` shows on-disk changes as *pending* until the next restart. When new
+The task set is synchronized only when the daemon starts, which copies each active fixture into
+an immutable snapshot under the data root (`fixture-snapshots/`); runs read prompt, repo and
+grader from that snapshot, so editing fixtures never disturbs a running campaign; `msc suite list` shows on-disk changes as *pending* until the next restart. When new
 L3 tasks are activated, finished configs that qualify (Stage-2 top-K or within the leader
 margin) are re-opened automatically to run them.
 

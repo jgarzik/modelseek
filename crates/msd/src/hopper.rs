@@ -1785,6 +1785,16 @@ async fn execute_single_run(
     });
 
     let loaded = load_fixture(&PathBuf::from(&task_rec.fixture_path), &task_rec.suite_name)?;
+    // fixture_path is an immutable snapshot taken when the task was activated; never run
+    // (or record results against) content other than what was activated.
+    if loaded.record.fixture_hash != task_rec.fixture_hash {
+        anyhow::bail!(
+            "fixture for {} changed since activation (hash {} != {}); restart msd to re-activate",
+            task_rec.id,
+            loaded.record.fixture_hash,
+            task_rec.fixture_hash
+        );
+    }
 
     // Per-run proxy UDS directory (RAII cleaned after run)
     let sock_guard = WorkDirGuard::create(st.cfg.work_dir().join(format!("sock_{run_id}")))?;
