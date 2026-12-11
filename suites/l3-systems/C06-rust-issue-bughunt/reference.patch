@@ -1,0 +1,38 @@
+diff --git a/src/loader.rs b/src/loader.rs
+index 0da68e0..b607e64 100644
+--- a/src/loader.rs
++++ b/src/loader.rs
+@@ -252,12 +252,22 @@ impl TemplateRef {
+     }
+ }
+ 
++impl TemplateRef {
++    /// The directory relative names are looked up from, if any.  Together
++    /// with `kind` and `name` this fully determines the resolution result,
++    /// so it is part of the request's identity (and of the memo key).
++    fn lookup_dir(&self) -> Option<&str> {
++        self.origin.as_deref().map(dirname)
++    }
++}
++
+ // Two requests are the same request when they ask for the same name in the
+-// same way; `origin` only records who asked, so diagnostics can say where a
+-// reference came from.
++// same way *from the same directory*: a relative name written in
++// `site/index.html` and the same name written in `admin/index.html` can
++// resolve to different templates.
+ impl PartialEq for TemplateRef {
+     fn eq(&self, other: &Self) -> bool {
+-        self.kind == other.kind && self.name == other.name
++        self.kind == other.kind && self.name == other.name && self.lookup_dir() == other.lookup_dir()
+     }
+ }
+ 
+@@ -267,6 +277,7 @@ impl Hash for TemplateRef {
+     fn hash<H: Hasher>(&self, state: &mut H) {
+         self.kind.hash(state);
+         self.name.hash(state);
++        self.lookup_dir().hash(state);
+     }
+ }
+ 

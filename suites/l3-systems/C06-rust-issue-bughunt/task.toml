@@ -1,0 +1,6 @@
+id = "C06-rust-issue-bughunt"
+level = "L3"
+category = "rust"
+weight = 5
+timeout_secs = 1200
+allowed_paths = ["src/**", "tests/**"]
