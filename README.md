@@ -146,16 +146,17 @@ msc daemon restart          # --now cancels the in-flight run instead
 msc daemon stop --drain
 ```
 
-**Rebuilding while a campaign runs.** Just rebuild (`cargo build --release`) and keep using
-`msc`. The next `msc` command that sees the running daemon was started from an older build of
-its sibling `msd` restarts it on the new binary first, then carries on. It prints which
-in-flight run it cancelled; that run was not recorded and is scheduled again. Detection
-compares the daemon's `/proc/<pid>/exe` with the `msd` next to `msc`, so it works with daemons
-of any version. An attached `msc watch` reattaches to the new daemon. `msc daemon ...`
-commands never switch automatically (`msc daemon status` reports an older build), a daemon
-started from a different install (e.g. a debug build) is left alone, and
-`MODELSEEK_NO_AUTO_RESTART=1` turns the switch into a warning. Use `msc daemon restart` instead
-if you would rather let the in-flight run finish first.
+**Updating msd while a campaign runs.** Recompile (`cargo build --release`) and keep using
+`msc`. When the next `msc` command sees that the running daemon was started from an msd binary
+that has since been replaced on disk, it first restarts the daemon with the updated binary, then
+carries on. It prints which in-flight run it cancelled; that run was not recorded and is
+scheduled again. Detection compares the daemon's `/proc/<pid>/exe` with the `msd` next to
+`msc`, so it works with daemons of any version. An attached `msc watch` reattaches to the
+restarted daemon. `msc daemon ...` commands never switch automatically (`msc daemon status`
+reports an outdated binary), a daemon started from a different install (e.g. `target/debug`
+vs. `target/release`) is left alone, and `MODELSEEK_NO_AUTO_RESTART=1` turns the switch into a
+warning. Use `msc daemon restart` instead if you would rather let the in-flight run finish
+first.
 
 The task set is synchronized only when the daemon starts, which copies each active fixture into
 an immutable snapshot under the data root (`fixture-snapshots/`); runs read prompt, repo and

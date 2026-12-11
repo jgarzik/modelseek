@@ -257,7 +257,7 @@ enum DaemonCmd {
         #[arg(long)]
         drain: bool,
     },
-    /// Restart msd to pick up a rebuilt binary or suite changes; drains the in-flight run
+    /// Restart msd to pick up an updated msd binary or suite changes; drains the in-flight run
     Restart {
         /// Cancel the in-flight run instead of waiting for it to finish
         #[arg(long)]
@@ -284,7 +284,7 @@ async fn wait_for_daemon(client: &MscClient, secs: u64) -> bool {
     false
 }
 
-/// Environment variable that turns the automatic switch to a rebuilt msd into a warning.
+/// Environment variable that turns the automatic switch to an updated msd binary into a warning.
 const NO_AUTO_RESTART_ENV: &str = "MODELSEEK_NO_AUTO_RESTART";
 
 /// One line describing what the daemon is doing right now, for restart notices.
@@ -310,20 +310,20 @@ fn describe_activity(st: &StatusResponse) -> Option<String> {
     }
 }
 
-/// If the binaries were rebuilt after the running daemon started, replace it with the new
-/// build before running the command. The in-flight run is cancelled; it was not recorded,
+/// If the msd binary was replaced on disk after the running daemon started, restart the
+/// daemon with the updated binary before running the command. The in-flight run is cancelled; it was not recorded,
 /// so the scheduler runs it again. Works with daemons of any version (see
-/// `compare_daemon_build`). A daemon from a different install is only reported.
-async fn switch_if_rebuilt(client: &MscClient) -> Result<()> {
+/// `compare_daemon_binary`). A daemon from a different install is only reported.
+async fn switch_if_binary_replaced(client: &MscClient) -> Result<()> {
     let Ok(h) = client.get_json::<HealthResponse>("/v1/health").await else {
-        return Ok(()); // not running: the command will start the current build if needed
+        return Ok(()); // not running: the command starts the msd on disk if it needs one
     };
     let Ok(sibling) = client::locate_msd_binary() else {
         return Ok(());
     };
-    match client::compare_daemon_build(h.pid, &sibling) {
-        client::BuildCheck::Same | client::BuildCheck::Unknown => Ok(()),
-        client::BuildCheck::OtherInstall(daemon_exe) => {
+    match client::compare_daemon_binary(h.pid, &sibling) {
+        client::BinaryCheck::Same | client::BinaryCheck::Unknown => Ok(()),
+        client::BinaryCheck::OtherInstall(daemon_exe) => {
             eprintln!(
                 "note: msd (pid={}) runs {}, not this msc's {}; leaving it alone.",
                 h.pid,
@@ -332,11 +332,11 @@ async fn switch_if_rebuilt(client: &MscClient) -> Result<()> {
             );
             Ok(())
         }
-        client::BuildCheck::Rebuilt => {
+        client::BinaryCheck::Replaced => {
             if std::env::var_os(NO_AUTO_RESTART_ENV).is_some() {
                 eprintln!(
-                    "warning: msd (pid={}) is running an older build ({NO_AUTO_RESTART_ENV} is set, \
-                     not restarting). `msc daemon restart` switches over.",
+                    "warning: msd (pid={}) is running an outdated binary ({NO_AUTO_RESTART_ENV} is set, \
+                     not restarting). `msc daemon restart` switches to the updated binary.",
                     h.pid
                 );
                 return Ok(());
@@ -346,7 +346,7 @@ async fn switch_if_rebuilt(client: &MscClient) -> Result<()> {
                 Err(_) => None,
             };
             eprintln!(
-                "msd (pid={}) is running an older build; restarting it on the rebuilt binary.",
+                "msd (pid={}) is running an outdated binary; restarting it with the updated msd binary.",
                 h.pid
             );
             if let Some(a) = activity {
@@ -355,7 +355,7 @@ async fn switch_if_rebuilt(client: &MscClient) -> Result<()> {
             stop_daemon(client, false).await?;
             client.ensure_daemon().await?;
             let h2: HealthResponse = client.get_json("/v1/health").await?;
-            eprintln!("msd restarted on the new build (pid={}).", h2.pid);
+            eprintln!("msd restarted with the updated binary (pid={}).", h2.pid);
             Ok(())
         }
     }
@@ -371,17 +371,18 @@ async fn warn_daemon_health(client: &MscClient) {
         return;
     }
     let check = client::locate_msd_binary()
-        .map(|sib| client::compare_daemon_build(h.pid, &sib))
-        .unwrap_or(client::BuildCheck::Unknown);
+        .map(|sib| client::compare_daemon_binary(h.pid, &sib))
+        .unwrap_or(client::BinaryCheck::Unknown);
     let older = match check {
-        client::BuildCheck::Rebuilt => true,
-        client::BuildCheck::Unknown => h.binary_stale,
-        client::BuildCheck::Same | client::BuildCheck::OtherInstall(_) => false,
+        client::BinaryCheck::Replaced => true,
+        client::BinaryCheck::Unknown => h.binary_stale,
+        client::BinaryCheck::Same | client::BinaryCheck::OtherInstall(_) => false,
     };
     if older {
         println!(
-            "warning: msd is running an older build. The next msc command restarts it on the \
-             new build (cancelling the in-flight run); `msc daemon restart` waits for the run instead."
+            "warning: msd is running an outdated binary (the msd file was replaced after it started). \
+             The next msc command restarts it with the updated binary (cancelling the in-flight run); \
+             `msc daemon restart` waits for the run instead."
         );
     }
 }
@@ -475,9 +476,9 @@ async fn main() -> Result<()> {
     let client = MscClient::new(cfg.clone());
 
     // `msc daemon ...` manages the daemon explicitly; everything else first makes sure the
-    // running daemon is the build this msc belongs to.
+    // running daemon uses the msd binary that sits next to this msc.
     if !matches!(cli.cmd, Cmd::Daemon { .. }) {
-        switch_if_rebuilt(&client).await?;
+        switch_if_binary_replaced(&client).await?;
     }
 
     match cli.cmd {
@@ -771,7 +772,7 @@ async fn main() -> Result<()> {
                     }
                 } else if !client.is_daemon_running().await {
                     // Work is still queued (or the user asked to stay), so this is most likely
-                    // a restart, e.g. another msc switching the daemon onto rebuilt binaries:
+                    // a restart, e.g. another msc switching the daemon to an updated msd binary:
                     // reattach if it comes back.
                     if (!drained || stay_attached)
                         && wait_for_daemon(&client, WATCH_REATTACH_SECS).await
