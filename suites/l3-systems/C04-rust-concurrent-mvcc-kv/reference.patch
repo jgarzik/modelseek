@@ -1,0 +1,288 @@
+diff --git a/src/store.rs b/src/store.rs
+index 5f0c910..5561739 100644
+--- a/src/store.rs
++++ b/src/store.rs
+@@ -1,5 +1,5 @@
+ use crate::txn::Txn;
+-use std::collections::BTreeMap;
++use std::collections::{BTreeMap, HashMap};
+ use std::sync::{Arc, Mutex};
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+@@ -8,31 +8,113 @@ pub enum TxnError {
+     SerializationConflict,
+ }
+ 
++#[derive(Debug, Clone)]
++pub(crate) struct Version {
++    pub ts: u64,
++    pub value: Option<String>, // None = tombstone
++}
++
+ #[derive(Debug, Default)]
+-pub struct Inner {
+-    pub data: BTreeMap<String, String>,
++pub(crate) struct StoreInner {
++    pub next_txn_id: u64,
++    pub current_ts: u64,
++    pub versions: BTreeMap<String, Vec<Version>>, // sorted ascending by ts
++    pub active_txns: HashMap<u64, u64>,           // txn_id -> read_ts
++}
++
++impl StoreInner {
++    pub(crate) fn visible_at(&self, key: &str, read_ts: u64) -> Option<String> {
++        let chain = self.versions.get(key)?;
++        for v in chain.iter().rev() {
++            if v.ts <= read_ts {
++                return v.value.clone();
++            }
++        }
++        None
++    }
++
++    pub(crate) fn has_newer_version(&self, key: &str, read_ts: u64) -> bool {
++        self.versions
++            .get(key)
++            .and_then(|c| c.last())
++            .map(|v| v.ts > read_ts)
++            .unwrap_or(false)
++    }
++
++    pub(crate) fn has_newer_in_range(&self, start: &str, end: &str, read_ts: u64) -> bool {
++        if start >= end {
++            return false;
++        }
++        for (_k, chain) in self.versions.range(start.to_string()..end.to_string()) {
++            if chain.last().map(|v| v.ts > read_ts).unwrap_or(false) {
++                return true;
++            }
++        }
++        false
++    }
+ }
+ 
+ pub struct MvccStore {
+-    pub(crate) inner: Mutex<Inner>,
++    pub(crate) inner: Mutex<StoreInner>,
+ }
+ 
+ impl MvccStore {
+     pub fn new() -> Arc<Self> {
+         Arc::new(Self {
+-            inner: Mutex::new(Inner::default()),
++            inner: Mutex::new(StoreInner::default()),
+         })
+     }
+ 
+     pub fn begin(self: &Arc<Self>) -> Txn {
+-        Txn::new(Arc::clone(self), 0)
++        let mut g = self.inner.lock().unwrap();
++        g.next_txn_id += 1;
++        let txn_id = g.next_txn_id;
++        let read_ts = g.current_ts;
++        g.active_txns.insert(txn_id, read_ts);
++        Txn::new(Arc::clone(self), txn_id, read_ts)
+     }
+ 
+     pub fn gc(&self) -> usize {
+-        0
++        let mut g = self.inner.lock().unwrap();
++        let safe_ts = g
++            .active_txns
++            .values()
++            .copied()
++            .min()
++            .unwrap_or(g.current_ts);
++
++        let mut reclaimed = 0usize;
++        let mut empty_keys = Vec::new();
++
++        for (k, chain) in g.versions.iter_mut() {
++            // Find the latest version with ts <= safe_ts
++            let latest_le = chain.iter().rposition(|v| v.ts <= safe_ts);
++            if let Some(idx) = latest_le {
++                if idx > 0 {
++                    reclaimed += idx;
++                    chain.drain(0..idx);
++                }
++                // If only a single tombstone remains at <= safe_ts and nothing newer exists, drop it
++                if chain.len() == 1 && chain[0].ts <= safe_ts && chain[0].value.is_none() {
++                    reclaimed += 1;
++                    chain.clear();
++                    empty_keys.push(k.clone());
++                }
++            }
++        }
++        for k in empty_keys {
++            g.versions.remove(&k);
++        }
++        reclaimed
+     }
+ 
+     pub fn version_count(&self) -> usize {
+-        self.inner.lock().unwrap().data.len()
++        self.inner
++            .lock()
++            .unwrap()
++            .versions
++            .values()
++            .map(|c| c.len())
++            .sum()
+     }
+ }
+diff --git a/src/txn.rs b/src/txn.rs
+index 38999cb..2d9acd6 100644
+--- a/src/txn.rs
++++ b/src/txn.rs
+@@ -1,19 +1,27 @@
+-use crate::store::{MvccStore, TxnError};
+-use std::collections::BTreeMap;
++use crate::store::{MvccStore, TxnError, Version};
++use std::collections::{BTreeMap, HashSet};
+ use std::sync::Arc;
+ 
+ pub struct Txn {
+     store: Arc<MvccStore>,
++    txn_id: u64,
+     read_ts: u64,
+     writes: BTreeMap<String, Option<String>>,
++    read_keys: HashSet<String>,
++    read_ranges: Vec<(String, String)>,
++    finished: bool,
+ }
+ 
+ impl Txn {
+-    pub(crate) fn new(store: Arc<MvccStore>, read_ts: u64) -> Self {
++    pub(crate) fn new(store: Arc<MvccStore>, txn_id: u64, read_ts: u64) -> Self {
+         Self {
+             store,
++            txn_id,
+             read_ts,
+             writes: BTreeMap::new(),
++            read_keys: HashSet::new(),
++            read_ranges: Vec::new(),
++            finished: false,
+         }
+     }
+ 
+@@ -22,10 +30,12 @@ impl Txn {
+     }
+ 
+     pub fn get(&mut self, key: &str) -> Option<String> {
++        self.read_keys.insert(key.to_string());
+         if let Some(v) = self.writes.get(key) {
+             return v.clone();
+         }
+-        self.store.inner.lock().unwrap().data.get(key).cloned()
++        let g = self.store.inner.lock().unwrap();
++        g.visible_at(key, self.read_ts)
+     }
+ 
+     pub fn put(&mut self, key: impl Into<String>, val: impl Into<String>) {
+@@ -36,24 +46,96 @@ impl Txn {
+         self.writes.insert(key.into(), None);
+     }
+ 
+-    pub fn scan(&mut self, _start: &str, _end: &str) -> Vec<(String, String)> {
+-        Vec::new()
++    pub fn scan(&mut self, start: &str, end: &str) -> Vec<(String, String)> {
++        self.read_ranges.push((start.to_string(), end.to_string()));
++        if start >= end {
++            return Vec::new();
++        }
++        let mut merged: BTreeMap<String, String> = BTreeMap::new();
++        {
++            let g = self.store.inner.lock().unwrap();
++            for (k, _chain) in g.versions.range(start.to_string()..end.to_string()) {
++                if let Some(val) = g.visible_at(k, self.read_ts) {
++                    merged.insert(k.clone(), val);
++                }
++            }
++        }
++        for (k, v) in self.writes.range(start.to_string()..end.to_string()) {
++            match v {
++                Some(s) => { merged.insert(k.clone(), s.clone()); }
++                None => { merged.remove(k); }
++            }
++        }
++        merged.into_iter().collect()
+     }
+ 
+-    pub fn commit(self) -> Result<u64, TxnError> {
++    fn finish_commit(mut self, serializable: bool) -> Result<u64, TxnError> {
+         let mut g = self.store.inner.lock().unwrap();
+-        for (k, v) in self.writes {
+-            match v {
+-                Some(s) => { g.data.insert(k, s); }
+-                None => { g.data.remove(&k); }
++        g.active_txns.remove(&self.txn_id);
++        self.finished = true;
++
++        if self.writes.is_empty() {
++            return Ok(self.read_ts);
++        }
++
++        for k in self.writes.keys() {
++            if g.has_newer_version(k, self.read_ts) {
++                return Err(if serializable {
++                    TxnError::SerializationConflict
++                } else {
++                    TxnError::WriteConflict
++                });
+             }
+         }
+-        Ok(1)
++
++        if serializable {
++            for k in &self.read_keys {
++                if g.has_newer_version(k, self.read_ts) {
++                    return Err(TxnError::SerializationConflict);
++                }
++            }
++            for (s, e) in &self.read_ranges {
++                if g.has_newer_in_range(s, e, self.read_ts) {
++                    return Err(TxnError::SerializationConflict);
++                }
++            }
++        }
++
++        g.current_ts += 1;
++        let commit_ts = g.current_ts;
++        for (k, v) in std::mem::take(&mut self.writes) {
++            g.versions
++                .entry(k)
++                .or_default()
++                .push(Version { ts: commit_ts, value: v });
++        }
++        Ok(commit_ts)
++    }
++
++    pub fn commit(self) -> Result<u64, TxnError> {
++        self.finish_commit(false)
+     }
+ 
+     pub fn commit_serializable(self) -> Result<u64, TxnError> {
+-        self.commit()
++        self.finish_commit(true)
+     }
+ 
+-    pub fn abort(self) {}
++    pub fn abort(mut self) {
++        if !self.finished {
++            let mut g = self.store.inner.lock().unwrap();
++            g.active_txns.remove(&self.txn_id);
++            self.finished = true;
++        }
++    }
++}
++
++impl Drop for Txn {
++    fn drop(&mut self) {
++        if !self.finished {
++            if let Ok(mut g) = self.store.inner.lock() {
++                g.active_txns.remove(&self.txn_id);
++            }
++            self.finished = true;
++        }
++    }
+ }

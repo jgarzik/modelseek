@@ -1,0 +1,6 @@
+id = "C03-c-arena-slab-allocator"
+level = "L3"
+category = "c"
+weight = 5
+timeout_secs = 1200
+allowed_paths = ["include/**", "src/**"]

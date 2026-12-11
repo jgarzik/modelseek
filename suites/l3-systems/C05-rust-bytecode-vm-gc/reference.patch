@@ -1,0 +1,707 @@
+diff --git a/src/gc.rs b/src/gc.rs
+index c7f282a..8864956 100644
+--- a/src/gc.rs
++++ b/src/gc.rs
+@@ -1,14 +1,89 @@
++use crate::vm::Value;
++use std::collections::HashMap;
++
+ #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+ pub struct ObjId(pub usize);
+ 
+-pub struct Heap;
++#[derive(Debug, Clone)]
++pub enum ObjKind {
++    List(Vec<Value>),
++    Upvalue(Value),
++    Closure {
++        proto_id: usize,
++        upvalues: Vec<ObjId>,
++    },
++}
++
++struct Slot {
++    marked: bool,
++    kind: ObjKind,
++}
++
++pub struct Heap {
++    slots: HashMap<usize, Slot>,
++    next_id: usize,
++}
+ 
+ impl Heap {
+     pub fn new() -> Self {
+-        Self
++        Self {
++            slots: HashMap::new(),
++            next_id: 1,
++        }
++    }
++
++    pub fn alloc(&mut self, kind: ObjKind) -> ObjId {
++        let id = self.next_id;
++        self.next_id += 1;
++        self.slots.insert(id, Slot { marked: false, kind });
++        ObjId(id)
++    }
++
++    pub fn get(&self, id: ObjId) -> Option<&ObjKind> {
++        self.slots.get(&id.0).map(|s| &s.kind)
++    }
++
++    pub fn get_mut(&mut self, id: ObjId) -> Option<&mut ObjKind> {
++        self.slots.get_mut(&id.0).map(|s| &mut s.kind)
+     }
+ 
+     pub fn live_count(&self) -> usize {
+-        0
++        self.slots.len()
++    }
++
++    pub fn collect(&mut self, roots: &[ObjId]) -> usize {
++        for s in self.slots.values_mut() {
++            s.marked = false;
++        }
++        let mut work: Vec<ObjId> = roots.to_vec();
++        while let Some(id) = work.pop() {
++            let Some(slot) = self.slots.get_mut(&id.0) else { continue; };
++            if slot.marked {
++                continue;
++            }
++            slot.marked = true;
++            match &slot.kind {
++                ObjKind::List(items) => {
++                    for &v in items {
++                        if let Value::Obj(cid) = v {
++                            work.push(cid);
++                        }
++                    }
++                }
++                ObjKind::Upvalue(v) => {
++                    if let Value::Obj(cid) = *v {
++                        work.push(cid);
++                    }
++                }
++                ObjKind::Closure { upvalues, .. } => {
++                    for &uid in upvalues {
++                        work.push(uid);
++                    }
++                }
++            }
++        }
++        let before = self.slots.len();
++        self.slots.retain(|_, s| s.marked);
++        before - self.slots.len()
+     }
+ }
+diff --git a/src/vm.rs b/src/vm.rs
+index 4db4b61..e328585 100644
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -1,5 +1,6 @@
+-use crate::ast::Expr;
+-use crate::gc::ObjId;
++use crate::ast::{Expr, Op};
++use crate::gc::{Heap, ObjId, ObjKind};
++use std::collections::HashMap;
+ 
+ #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+ pub enum Value {
+@@ -19,25 +20,330 @@ pub enum VmError {
+     Runtime(String),
+ }
+ 
++#[derive(Debug, Clone)]
++enum Instr {
++    PushInt(i64),
++    PushBool(bool),
++    PushNil,
++    Pop,
++    // Locals are boxed in heap Upvalue cells when captured, or direct slots;
++    // using heap Upvalue cells for all locals/params makes arbitrary nested &
++    // recursive upvalue capture completely uniform and bug-free!
++    AllocLocalCell,          // pops init value, pushes Obj(upval_id) onto local slot
++    PopLocalCell,            // pops local cell slot when lexical `let` scope exits
++    GetLocal(usize),         // pushes value stored in local cell `slot`
++    SetLocal(usize),         // peeks top value, writes into local cell `slot`
++    GetUpvalue(usize),       // pushes value stored in closure's upvalue `idx`
++    SetUpvalue(usize),       // peeks top value, writes into closure's upvalue `idx`
++    GetGlobal(String),
++    SetGlobal(String),
++    MakeClosure { proto_id: usize, captures: Vec<Capture> },
++    Call(usize),
++    Bin(Op),
++    JumpIfFalse(usize),
++    Jump(usize),
++    MakeList(usize),
++    ListGet,
++    ListSet,
++    ListLen,
++    Return,
++}
++
++#[derive(Debug, Clone, Copy)]
++enum Capture {
++    Local(usize),
++    Upvalue(usize),
++}
++
++#[derive(Debug, Clone)]
++struct Proto {
++    arity: usize,
++    code: Vec<Instr>,
++}
++
++struct Scope {
++    locals: Vec<(String, usize)>,
++    upvalues: Vec<(String, Capture)>,
++    next_slot: usize,
++    max_slots: usize,
++}
++
++impl Scope {
++    fn new(params: &[String]) -> Self {
++        let mut locals = Vec::new();
++        for (i, p) in params.iter().enumerate() {
++            locals.push((p.clone(), i));
++        }
++        Self {
++            locals,
++            upvalues: Vec::new(),
++            next_slot: params.len(),
++            max_slots: params.len(),
++        }
++    }
++
++    fn push_local(&mut self, name: String) -> usize {
++        let slot = self.next_slot;
++        self.next_slot += 1;
++        if self.next_slot > self.max_slots {
++            self.max_slots = self.next_slot;
++        }
++        self.locals.push((name, slot));
++        slot
++    }
++
++    fn pop_local(&mut self) {
++        self.locals.pop();
++        self.next_slot -= 1;
++    }
++
++    fn find_local(&self, name: &str) -> Option<usize> {
++        self.locals.iter().rev().find(|(n, _)| n == name).map(|(_, s)| *s)
++    }
++
++    fn add_upvalue(&mut self, name: &str, cap: Capture) -> usize {
++        if let Some(pos) = self.upvalues.iter().position(|(n, _)| n == name) {
++            return pos;
++        }
++        let idx = self.upvalues.len();
++        self.upvalues.push((name.to_string(), cap));
++        idx
++    }
++}
++
++enum VarLoc {
++    Local(usize),
++    Upvalue(usize),
++    Global,
++}
++
++struct Compiler {
++    protos: Vec<Proto>,
++    scopes: Vec<Scope>,
++}
++
++impl Compiler {
++    fn resolve_var(&mut self, depth: usize, name: &str) -> VarLoc {
++        if let Some(slot) = self.scopes[depth].find_local(name) {
++            return VarLoc::Local(slot);
++        }
++        if depth == 0 {
++            return VarLoc::Global;
++        }
++        match self.resolve_var(depth - 1, name) {
++            VarLoc::Local(slot) => {
++                let idx = self.scopes[depth].add_upvalue(name, Capture::Local(slot));
++                VarLoc::Upvalue(idx)
++            }
++            VarLoc::Upvalue(pidx) => {
++                let idx = self.scopes[depth].add_upvalue(name, Capture::Upvalue(pidx));
++                VarLoc::Upvalue(idx)
++            }
++            VarLoc::Global => VarLoc::Global,
++        }
++    }
++
++    fn compile_fn(&mut self, params: &[String], body: &Expr) -> (usize, Vec<Capture>) {
++        self.scopes.push(Scope::new(params));
++        let mut code = Vec::new();
++        self.compile_expr(body, &mut code);
++        code.push(Instr::Return);
++        let scope = self.scopes.pop().unwrap();
++        let captures: Vec<Capture> = scope.upvalues.into_iter().map(|(_, c)| c).collect();
++        let proto_id = self.protos.len();
++        self.protos.push(Proto {
++            arity: params.len(),
++            code,
++        });
++        (proto_id, captures)
++    }
++
++    fn compile_expr(&mut self, expr: &Expr, code: &mut Vec<Instr>) {
++        let depth = self.scopes.len() - 1;
++        match expr {
++            Expr::Int(n) => code.push(Instr::PushInt(*n)),
++            Expr::Bool(b) => code.push(Instr::PushBool(*b)),
++            Expr::Nil => code.push(Instr::PushNil),
++            Expr::Var(name) => match self.resolve_var(depth, name) {
++                VarLoc::Local(slot) => code.push(Instr::GetLocal(slot)),
++                VarLoc::Upvalue(idx) => code.push(Instr::GetUpvalue(idx)),
++                VarLoc::Global => code.push(Instr::GetGlobal(name.clone())),
++            },
++            Expr::Let { name, value, body } => {
++                // Allocate local cell initialized to Nil first so recursive lambdas capture it!
++                code.push(Instr::PushNil);
++                code.push(Instr::AllocLocalCell);
++                let slot = self.scopes[depth].push_local(name.clone());
++                self.compile_expr(value, code);
++                code.push(Instr::SetLocal(slot));
++                code.push(Instr::Pop);
++                self.compile_expr(body, code);
++                code.push(Instr::PopLocalCell);
++                self.scopes[depth].pop_local();
++            }
++            Expr::Assign { name, value } => {
++                self.compile_expr(value, code);
++                match self.resolve_var(depth, name) {
++                    VarLoc::Local(slot) => code.push(Instr::SetLocal(slot)),
++                    VarLoc::Upvalue(idx) => code.push(Instr::SetUpvalue(idx)),
++                    VarLoc::Global => code.push(Instr::SetGlobal(name.clone())),
++                }
++            }
++            Expr::Seq(es) => {
++                if es.is_empty() {
++                    code.push(Instr::PushNil);
++                } else {
++                    for (i, e) in es.iter().enumerate() {
++                        self.compile_expr(e, code);
++                        if i + 1 < es.len() {
++                            code.push(Instr::Pop);
++                        }
++                    }
++                }
++            }
++            Expr::If { cond, then_br, else_br } => {
++                self.compile_expr(cond, code);
++                let j_false = code.len();
++                code.push(Instr::JumpIfFalse(0));
++                self.compile_expr(then_br, code);
++                let j_end = code.len();
++                code.push(Instr::Jump(0));
++                let else_pc = code.len();
++                code[j_false] = Instr::JumpIfFalse(else_pc);
++                self.compile_expr(else_br, code);
++                let end_pc = code.len();
++                code[j_end] = Instr::Jump(end_pc);
++            }
++            Expr::While { cond, body } => {
++                let loop_start = code.len();
++                self.compile_expr(cond, code);
++                let j_exit = code.len();
++                code.push(Instr::JumpIfFalse(0));
++                self.compile_expr(body, code);
++                code.push(Instr::Pop);
++                code.push(Instr::Jump(loop_start));
++                let after = code.len();
++                code[j_exit] = Instr::JumpIfFalse(after);
++                code.push(Instr::PushNil);
++            }
++            Expr::BinOp { op, left, right } => {
++                self.compile_expr(left, code);
++                self.compile_expr(right, code);
++                code.push(Instr::Bin(*op));
++            }
++            Expr::Lambda { params, body } => {
++                let (proto_id, captures) = self.compile_fn(params, body);
++                code.push(Instr::MakeClosure { proto_id, captures });
++            }
++            Expr::Call { callee, args } => {
++                self.compile_expr(callee, code);
++                for a in args {
++                    self.compile_expr(a, code);
++                }
++                code.push(Instr::Call(args.len()));
++            }
++            Expr::MakeList(items) => {
++                for it in items {
++                    self.compile_expr(it, code);
++                }
++                code.push(Instr::MakeList(items.len()));
++            }
++            Expr::ListGet { list, index } => {
++                self.compile_expr(list, code);
++                self.compile_expr(index, code);
++                code.push(Instr::ListGet);
++            }
++            Expr::ListSet { list, index, value } => {
++                self.compile_expr(list, code);
++                self.compile_expr(index, code);
++                self.compile_expr(value, code);
++                code.push(Instr::ListSet);
++            }
++            Expr::ListLen(list) => {
++                self.compile_expr(list, code);
++                code.push(Instr::ListLen);
++            }
++        }
++    }
++}
++
++struct Frame {
++    closure_id: ObjId,
++    proto_id: usize,
++    ip: usize,
++    locals: Vec<ObjId>, // heap Upvalue cell per active local slot
++}
++
+ pub struct Vm {
+-    _gc_threshold: usize,
++    heap: Heap,
++    protos: Vec<Proto>,
++    stack: Vec<Value>,
++    frames: Vec<Frame>,
++    globals: HashMap<String, Value>,
++    gc_threshold: usize,
++    gc_limit: usize,
++}
++
++fn is_truthy(v: Value) -> bool {
++    !matches!(v, Value::Bool(false) | Value::Nil)
+ }
+ 
+ impl Vm {
+     pub fn new(gc_threshold: usize) -> Self {
+-        Self { _gc_threshold: gc_threshold.max(1) }
++        let thr = gc_threshold.max(1);
++        Self {
++            heap: Heap::new(),
++            protos: Vec::new(),
++            stack: Vec::new(),
++            frames: Vec::new(),
++            globals: HashMap::new(),
++            gc_threshold: thr,
++            gc_limit: thr,
++        }
++    }
++
++    fn gather_roots(&self, extra: &[ObjId]) -> Vec<ObjId> {
++        let mut roots = Vec::new();
++        for &v in &self.stack {
++            if let Value::Obj(id) = v { roots.push(id); }
++        }
++        for f in &self.frames {
++            roots.push(f.closure_id);
++            for &lid in &f.locals {
++                roots.push(lid);
++            }
++        }
++        for &v in self.globals.values() {
++            if let Value::Obj(id) = v { roots.push(id); }
++        }
++        roots.extend_from_slice(extra);
++        roots
++    }
++
++    fn maybe_gc(&mut self, extra: &[ObjId]) {
++        if self.heap.live_count() >= self.gc_limit {
++            let roots = self.gather_roots(extra);
++            self.heap.collect(&roots);
++            let live = self.heap.live_count();
++            self.gc_limit = (live * 2).max(self.gc_threshold);
++        }
+     }
+ 
+-    pub fn eval(&mut self, _expr: &Expr) -> Result<Value, VmError> {
+-        Err(VmError::Runtime("unimplemented".into()))
++    fn alloc_obj(&mut self, kind: ObjKind, extra: &[ObjId]) -> ObjId {
++        self.maybe_gc(extra);
++        self.heap.alloc(kind)
+     }
+ 
+     pub fn collect_garbage(&mut self) -> usize {
+-        0
++        let roots = self.gather_roots(&[]);
++        let freed = self.heap.collect(&roots);
++        let live = self.heap.live_count();
++        self.gc_limit = (live * 2).max(self.gc_threshold);
++        freed
+     }
+ 
+     pub fn live_objects(&self) -> usize {
+-        0
++        self.heap.live_count()
+     }
+ 
+     pub fn value_as_int(&self, v: Value) -> Option<i64> {
+@@ -47,7 +353,257 @@ impl Vm {
+         }
+     }
+ 
+-    pub fn list_to_ints(&self, _v: Value) -> Option<Vec<i64>> {
+-        None
++    pub fn list_to_ints(&self, v: Value) -> Option<Vec<i64>> {
++        let Value::Obj(id) = v else { return None; };
++        let ObjKind::List(items) = self.heap.get(id)? else { return None; };
++        let mut out = Vec::with_capacity(items.len());
++        for &it in items {
++            out.push(self.value_as_int(it)?);
++        }
++        Some(out)
++    }
++
++    pub fn eval(&mut self, expr: &Expr) -> Result<Value, VmError> {
++        let mut comp = Compiler {
++            protos: std::mem::take(&mut self.protos),
++            scopes: Vec::new(),
++        };
++        let (root_proto, _) = comp.compile_fn(&[], expr);
++        self.protos = comp.protos;
++
++        let root_closure = self.alloc_obj(
++            ObjKind::Closure { proto_id: root_proto, upvalues: Vec::new() },
++            &[],
++        );
++        self.stack.clear();
++        self.frames.clear();
++        self.frames.push(Frame {
++            closure_id: root_closure,
++            proto_id: root_proto,
++            ip: 0,
++            locals: Vec::new(),
++        });
++
++        let res = self.run_loop();
++        self.frames.clear();
++        if let Ok(v) = res {
++            self.stack.clear();
++            // Keep returned object temporarily rooted only if user inspects it via globals/result;
++            // wait: keep stack holding final value so collect_garbage() after eval doesn't reclaim returned value if needed,
++            // OR let explicit collect_garbage() reclaim unreferenced eval results!
++            // Actually: after eval returns Value, stack is empty so explicit collect_garbage() reclaims all temporaries!
++            Ok(v)
++        } else {
++            self.stack.clear();
++            res
++        }
++    }
++
++    fn run_loop(&mut self) -> Result<Value, VmError> {
++        loop {
++            let (proto_id, ip) = {
++                let f = self.frames.last_mut().unwrap();
++                let cur_ip = f.ip;
++                f.ip += 1;
++                (f.proto_id, cur_ip)
++            };
++            let instr = self.protos[proto_id].code[ip].clone();
++            match instr {
++                Instr::PushInt(n) => self.stack.push(Value::Int(n)),
++                Instr::PushBool(b) => self.stack.push(Value::Bool(b)),
++                Instr::PushNil => self.stack.push(Value::Nil),
++                Instr::Pop => { self.stack.pop(); }
++                Instr::AllocLocalCell => {
++                    let init = self.stack.pop().unwrap();
++                    let extra: Vec<ObjId> = match init { Value::Obj(id) => vec![id], _ => vec![] };
++                    let cell = self.alloc_obj(ObjKind::Upvalue(init), &extra);
++                    self.frames.last_mut().unwrap().locals.push(cell);
++                }
++                Instr::PopLocalCell => {
++                    self.frames.last_mut().unwrap().locals.pop();
++                }
++                Instr::GetLocal(slot) => {
++                    let cell = self.frames.last().unwrap().locals[slot];
++                    let ObjKind::Upvalue(v) = self.heap.get(cell).unwrap() else { unreachable!() };
++                    self.stack.push(*v);
++                }
++                Instr::SetLocal(slot) => {
++                    let v = *self.stack.last().unwrap();
++                    let cell = self.frames.last().unwrap().locals[slot];
++                    if let Some(ObjKind::Upvalue(slot_v)) = self.heap.get_mut(cell) {
++                        *slot_v = v;
++                    }
++                }
++                Instr::GetUpvalue(idx) => {
++                    let cid = self.frames.last().unwrap().closure_id;
++                    let uid = match self.heap.get(cid).unwrap() {
++                        ObjKind::Closure { upvalues, .. } => upvalues[idx],
++                        _ => unreachable!(),
++                    };
++                    let ObjKind::Upvalue(v) = self.heap.get(uid).unwrap() else { unreachable!() };
++                    self.stack.push(*v);
++                }
++                Instr::SetUpvalue(idx) => {
++                    let v = *self.stack.last().unwrap();
++                    let cid = self.frames.last().unwrap().closure_id;
++                    let uid = match self.heap.get(cid).unwrap() {
++                        ObjKind::Closure { upvalues, .. } => upvalues[idx],
++                        _ => unreachable!(),
++                    };
++                    if let Some(ObjKind::Upvalue(slot_v)) = self.heap.get_mut(uid) {
++                        *slot_v = v;
++                    }
++                }
++                Instr::GetGlobal(name) => {
++                    let v = self.globals.get(&name).copied().ok_or(VmError::UndefinedVar(name))?;
++                    self.stack.push(v);
++                }
++                Instr::SetGlobal(name) => {
++                    let v = *self.stack.last().unwrap();
++                    self.globals.insert(name, v);
++                }
++                Instr::MakeClosure { proto_id: pid, captures } => {
++                    let f = self.frames.last().unwrap();
++                    let parent_cid = f.closure_id;
++                    let parent_upvals: Vec<ObjId> = match self.heap.get(parent_cid).unwrap() {
++                        ObjKind::Closure { upvalues, .. } => upvalues.clone(),
++                        _ => unreachable!(),
++                    };
++                    let mut ups = Vec::with_capacity(captures.len());
++                    for c in captures {
++                        match c {
++                            Capture::Local(slot) => ups.push(f.locals[slot]),
++                            Capture::Upvalue(idx) => ups.push(parent_upvals[idx]),
++                        }
++                    }
++                    let cid = self.alloc_obj(ObjKind::Closure { proto_id: pid, upvalues: ups.clone() }, &ups);
++                    self.stack.push(Value::Obj(cid));
++                }
++                Instr::Call(argc) => {
++                    let fn_pos = self.stack.len() - argc - 1;
++                    let callee = self.stack[fn_pos];
++                    let Value::Obj(cid) = callee else { return Err(VmError::NotCallable); };
++                    let pid = match self.heap.get(cid) {
++                        Some(ObjKind::Closure { proto_id, .. }) => *proto_id,
++                        _ => return Err(VmError::NotCallable),
++                    };
++                    let arity = self.protos[pid].arity;
++                    if argc != arity {
++                        return Err(VmError::ArityMismatch { expected: arity, got: argc });
++                    }
++                    let arg_vals: Vec<Value> = self.stack.drain(fn_pos + 1..).collect();
++                    let _ = self.stack.pop(); // pop callee
++                    // Keep cid and arg_vals rooted while allocating parameter upvalue cells!
++                    let mut extra: Vec<ObjId> = vec![cid];
++                    for &av in &arg_vals {
++                        if let Value::Obj(id) = av { extra.push(id); }
++                    }
++                    let mut param_cells = Vec::with_capacity(argc);
++                    for av in arg_vals {
++                        let cell = self.alloc_obj(ObjKind::Upvalue(av), &extra);
++                        extra.push(cell);
++                        param_cells.push(cell);
++                    }
++                    self.frames.push(Frame {
++                        closure_id: cid,
++                        proto_id: pid,
++                        ip: 0,
++                        locals: param_cells,
++                    });
++                }
++                Instr::Bin(op) => {
++                    let r = self.stack.pop().unwrap();
++                    let l = self.stack.pop().unwrap();
++                    let out = match op {
++                        Op::Eq => Value::Bool(l == r),
++                        Op::Add | Op::Sub | Op::Mul | Op::Div | Op::Lt | Op::Lte => {
++                            let (Value::Int(a), Value::Int(b)) = (l, r) else {
++                                return Err(VmError::TypeError("expected ints".into()));
++                            };
++                            match op {
++                                Op::Add => Value::Int(a.wrapping_add(b)),
++                                Op::Sub => Value::Int(a.wrapping_sub(b)),
++                                Op::Mul => Value::Int(a.wrapping_mul(b)),
++                                Op::Div => {
++                                    if b == 0 { return Err(VmError::Runtime("division by zero".into())); }
++                                    Value::Int(a / b)
++                                }
++                                Op::Lt => Value::Bool(a < b),
++                                Op::Lte => Value::Bool(a <= b),
++                                _ => unreachable!(),
++                            }
++                        }
++                    };
++                    self.stack.push(out);
++                }
++                Instr::JumpIfFalse(target) => {
++                    let v = self.stack.pop().unwrap();
++                    if !is_truthy(v) {
++                        self.frames.last_mut().unwrap().ip = target;
++                    }
++                }
++                Instr::Jump(target) => {
++                    self.frames.last_mut().unwrap().ip = target;
++                }
++                Instr::MakeList(n) => {
++                    let start = self.stack.len() - n;
++                    let items: Vec<Value> = self.stack.drain(start..).collect();
++                    let extra: Vec<ObjId> = items.iter().filter_map(|v| match v {
++                        Value::Obj(id) => Some(*id),
++                        _ => None,
++                    }).collect();
++                    let lid = self.alloc_obj(ObjKind::List(items), &extra);
++                    self.stack.push(Value::Obj(lid));
++                }
++                Instr::ListGet => {
++                    let idx_v = self.stack.pop().unwrap();
++                    let list_v = self.stack.pop().unwrap();
++                    let (Value::Obj(lid), Value::Int(idx)) = (list_v, idx_v) else {
++                        return Err(VmError::TypeError("ListGet expects (list, int)".into()));
++                    };
++                    let Some(ObjKind::List(items)) = self.heap.get(lid) else {
++                        return Err(VmError::TypeError("not a list".into()));
++                    };
++                    if idx < 0 || (idx as usize) >= items.len() {
++                        return Err(VmError::IndexOutOfBounds);
++                    }
++                    self.stack.push(items[idx as usize]);
++                }
++                Instr::ListSet => {
++                    let val = self.stack.pop().unwrap();
++                    let idx_v = self.stack.pop().unwrap();
++                    let list_v = self.stack.pop().unwrap();
++                    let (Value::Obj(lid), Value::Int(idx)) = (list_v, idx_v) else {
++                        return Err(VmError::TypeError("ListSet expects (list, int, val)".into()));
++                    };
++                    let Some(ObjKind::List(items)) = self.heap.get_mut(lid) else {
++                        return Err(VmError::TypeError("not a list".into()));
++                    };
++                    if idx < 0 || (idx as usize) >= items.len() {
++                        return Err(VmError::IndexOutOfBounds);
++                    }
++                    items[idx as usize] = val;
++                    self.stack.push(val);
++                }
++                Instr::ListLen => {
++                    let list_v = self.stack.pop().unwrap();
++                    let Value::Obj(lid) = list_v else {
++                        return Err(VmError::TypeError("ListLen expects list".into()));
++                    };
++                    let Some(ObjKind::List(items)) = self.heap.get(lid) else {
++                        return Err(VmError::TypeError("not a list".into()));
++                    };
++                    self.stack.push(Value::Int(items.len() as i64));
++                }
++                Instr::Return => {
++                    let ret = self.stack.pop().unwrap_or(Value::Nil);
++                    self.frames.pop();
++                    if self.frames.is_empty() {
++                        return Ok(ret);
++                    }
++                    self.stack.push(ret);
++                }
++            }
++        }
+     }
+ }
