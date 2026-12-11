@@ -1,8 +1,17 @@
 #!/bin/sh
 set -u
 cd "$1"
-cat > src/_ms_hidden_tests.rs <<'RUST_EOF'
-use crate::{Database, SqlError, Table, Value};
+H=$(cd "$(dirname "$0")" && pwd)
+
+# The code under test runs inside this grader, so never trust its exit code alone.
+# 1) Restore build control from canonical copies (no build scripts / cargo config).
+cp "$H/Cargo.toml" Cargo.toml
+rm -rf build.rs .cargo
+# 2) Hidden tests live in a separate integration-test crate using only the public API,
+#    so crate-local macro_rules! cannot shadow assert!/assert_eq!.
+mkdir -p tests
+cat > tests/ms_hidden.rs <<'RUST_EOF'
+use mini_sql::{Database, SqlError, Table, Value};
 
 fn sample_db() -> Database {
     let mut db = Database::new();
@@ -106,16 +115,28 @@ fn empty_table_aggregate_vs_groupby_and_div_zero() {
     assert!(matches!(db.execute("SELECT 10 / (2 - 2) FROM users"), Err(SqlError::Runtime(_))));
 }
 RUST_EOF
-printf '\n#[cfg(test)]\nmod _ms_hidden_tests;\n' >> src/lib.rs
-if ! cargo test --no-run --quiet 2>/tmp/build.err; then
+
+EXPECTED="three_valued_null_logic_and_escaped_strings left_join_groupby_having_orderby_and_null_aggregates empty_table_aggregate_vs_groupby_and_div_zero"
+TOTAL=3
+result() {
+  echo "{\"compiled\":$1,\"fail_to_pass_ok\":$2,\"fail_to_pass_total\":$TOTAL,\"pass_to_pass_ok\":0,\"pass_to_pass_total\":0,\"spec_compliant\":$3,\"passed\":$3}" > /tmp/eval_result.json
+}
+if ! timeout 600 cargo test --test ms_hidden --no-run 2>/tmp/build.err; then
   cat /tmp/build.err >&2
-  echo '{"compiled":false,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
+  result false 0 false
   exit 1
 fi
-if cargo test --quiet; then
-  echo '{"compiled":true,"fail_to_pass_ok":3,"fail_to_pass_total":3,"pass_to_pass_ok":1,"pass_to_pass_total":1,"spec_compliant":true,"passed":true}' > /tmp/eval_result.json
+timeout 600 cargo test --test ms_hidden > /tmp/hidden.out 2>&1
+rc=$?
+cat /tmp/hidden.out
+# 3) Require libtest to report every expected hidden test as ok (an early exit(0) prints none).
+OK=0
+for t in $EXPECTED; do
+  grep -q -x "test $t \.\.\. ok" /tmp/hidden.out && OK=$((OK + 1))
+done
+if [ "$rc" -eq 0 ] && [ "$OK" -eq "$TOTAL" ] && grep -q "^test result: ok\. $TOTAL passed; 0 failed" /tmp/hidden.out; then
+  result true "$OK" true
   exit 0
-else
-  echo '{"compiled":true,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
-  exit 1
 fi
+result true "$OK" false
+exit 1

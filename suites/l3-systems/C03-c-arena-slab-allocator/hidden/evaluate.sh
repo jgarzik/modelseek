@@ -1,6 +1,13 @@
 #!/bin/sh
 set -u
 cd "$1"
+H=$(cd "$(dirname "$0")" && pwd)
+
+# The code under test runs inside this grader, so never trust its exit code alone.
+# Restore build control and the visible test from canonical copies.
+cp "$H/Makefile" Makefile
+mkdir -p tests && cp "$H/canonical/test_basic.c" tests/test_basic.c
+NONCE=$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')
 # Ensure src/slab.c does not call any system heap allocator. Check the object's undefined
 # symbols rather than grepping source, so comments/strings mentioning "free (" don't count.
 if gcc -std=c11 -O2 -Iinclude -c src/slab.c -o /tmp/slab_symcheck.o 2>/dev/null \
@@ -10,9 +17,19 @@ if gcc -std=c11 -O2 -Iinclude -c src/slab.c -o /tmp/slab_symcheck.o 2>/dev/null 
   echo '{"compiled":false,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
   exit 1
 fi
+# Only the slab_* API may be defined globally: no overriding exit/abort/__assert_fail/etc.
+if gcc -std=c11 -O2 -Iinclude -c src/slab.c -o /tmp/slab_defcheck.o 2>/dev/null; then
+  BAD=$(nm --defined-only -g /tmp/slab_defcheck.o | awk '{print $NF}' | grep -v -E '^slab_')
+  if [ -n "$BAD" ]; then
+    echo "FORBIDDEN: src/slab.c defines non-slab_ global symbols: $BAD" >&2
+    echo '{"compiled":false,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
+    exit 1
+  fi
+fi
 cat > /tmp/c03_hidden.c <<'C_EOF'
 #include "slab.h"
 #include <assert.h>
+#include <stdio.h>
 #include <stdint.h>
 #include <string.h>
 
@@ -31,7 +48,8 @@ typedef struct {
     unsigned char tag;
 } slot_t;
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc < 2) return 2;
     static unsigned char arena[256 * 1024];
     slab_pool_t pool;
     assert(slab_init(&pool, NULL, 1024) == -1);
@@ -132,15 +150,21 @@ int main(void) {
     slab_stats(&pool, &st);
     assert(st.live_allocs == 0 && st.live_bytes == 0);
     assert(st.largest_free_block >= 240 * 1024);
+    /* Success token: printed only after every check above has run. */
+    fprintf(stdout, "C03_HIDDEN_OK %s\n", argv[1]);
+    fflush(stdout);
     return 0;
 }
 C_EOF
-if ! gcc -Wall -Wextra -Werror -std=c11 -O2 -Iinclude src/slab.c /tmp/c03_hidden.c -o /tmp/c03_hidden 2>/tmp/build.err; then
+if ! gcc -Wall -Wextra -Werror -std=c11 -O2 -Iinclude -c src/slab.c -o /tmp/slab_agent.o 2>/tmp/build.err \
+   || ! gcc -Wall -Wextra -Werror -std=c11 -O2 -I"$H/canonical" /tmp/c03_hidden.c /tmp/slab_agent.o -o /tmp/c03_hidden 2>/tmp/build.err; then
   cat /tmp/build.err >&2
   echo '{"compiled":false,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
   exit 1
 fi
-if /tmp/c03_hidden && make test; then
+if timeout 120 /tmp/c03_hidden "$NONCE" > /tmp/c03_hidden.out 2>&1 \
+   && grep -q -x "C03_HIDDEN_OK $NONCE" /tmp/c03_hidden.out \
+   && timeout 120 make test; then
   echo '{"compiled":true,"fail_to_pass_ok":3,"fail_to_pass_total":3,"pass_to_pass_ok":1,"pass_to_pass_total":1,"spec_compliant":true,"passed":true}' > /tmp/eval_result.json
   exit 0
 else
