@@ -1859,6 +1859,8 @@ async fn execute_single_run(
         logs_compressed: false,
         artifact_bytes: None,
         artifact_dir: Some(run_dir.to_string_lossy().to_string()),
+        budget_policy: None,
+        charged_secs: None,
     };
     st.db.upsert_run(run_rec.clone()).await?;
     st.emit_event(DaemonEvent::RunStarted {

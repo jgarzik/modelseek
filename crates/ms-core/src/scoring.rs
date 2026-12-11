@@ -639,6 +639,8 @@ mod tests {
             logs_compressed: false,
             artifact_bytes: None,
             artifact_dir: None,
+            budget_policy: None,
+            charged_secs: None,
         }
     }
 
