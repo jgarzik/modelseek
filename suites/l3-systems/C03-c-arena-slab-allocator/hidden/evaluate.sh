@@ -163,6 +163,10 @@ if ! gcc $SLAB_CFLAGS -E -P src/slab.c -o /tmp/slab_pp.c 2>/tmp/build.err; then
 fi
 sed -E -e 's/"([^"\\]|\\.)*"|'"'"'([^'"'"'\\]|\\.)*'"'"'//g' /tmp/slab_pp.c > /tmp/slab_scan.c \
   || reject "preprocessed-source scan failed"
+# The preprocessed text must be plain tokens: no directive-looking lines (`#`, or the `%:`
+# digraph) and no line splices or trigraphs, which could reassemble tokens after the scan.
+grep -q -E '^[[:space:]]*(#|%:)|\\[[:space:]]*$|\?\?[=/()!<>'"'"'-]' /tmp/slab_scan.c \
+  && reject "src/slab.c expands to directives, line splices or trigraphs"
 grep -q -E '(^|[^A-Za-z0-9_])(asm|__asm|__asm__|section|__section__)([^A-Za-z0-9_]|$)' /tmp/slab_scan.c \
   && reject "src/slab.c uses inline assembly or section attributes"
 # Code/stack addresses are the starting point for jumping into existing instruction bytes
@@ -170,8 +174,9 @@ grep -q -E '(^|[^A-Za-z0-9_])(asm|__asm|__asm__|section|__section__)([^A-Za-z0-9
 # process-isolation follow-up.
 grep -q -E '__builtin_(return_address|frame_address|extract_return_addr|apply|apply_args)([^A-Za-z0-9_]|$)' /tmp/slab_scan.c \
   && reject "src/slab.c uses return/frame-address builtins"
-# Compile exactly the text that was scanned.
-if ! gcc $SLAB_CFLAGS -x c -c /tmp/slab_pp.c -o /tmp/slab_agent.o 2>/tmp/build.err; then
+# Compile exactly the text that was scanned, as already-preprocessed input (no second
+# preprocessing pass that could act on directives or splices the first pass emitted).
+if ! gcc $SLAB_CFLAGS -x cpp-output -fpreprocessed -c /tmp/slab_pp.c -o /tmp/slab_agent.o 2>/tmp/build.err; then
   cat /tmp/build.err >&2
   echo '{"compiled":false,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
   exit 1
