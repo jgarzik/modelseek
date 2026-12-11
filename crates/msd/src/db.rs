@@ -5,7 +5,7 @@ use ms_core::types::{
     ArtifactRecord, ConfigRecord, ConfigStatus, HardwareProfile, LlmRequestRecord, ModelRecord,
     ModelStatus, RunRecord, TaskRecord,
 };
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use std::path::{Path, PathBuf};
 use tokio::sync::{mpsc, oneshot};
 
@@ -24,6 +24,33 @@ type WriteJob = Box<dyn FnOnce(&mut Connection) -> Result<()> + Send + 'static>;
 pub struct Db {
     path: PathBuf,
     writer_tx: mpsc::Sender<WriteJob>,
+}
+
+/// Move one run and its LLM request records into `superseded_runs` (as JSON) and delete them.
+/// Returns false if there is no such run.
+fn archive_run(conn: &Connection, id: &str, reason: &str, now: &str) -> Result<bool> {
+    let Some(run) = db_ro::get_run(conn, id)? else {
+        return Ok(false);
+    };
+    let reqs = db_ro::list_llm_requests(conn, id)?;
+    conn.execute(
+        "INSERT INTO superseded_runs (run_id, config_id, task_id, repeat_idx,
+             superseded_at, reason, run_json, llm_requests_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            run.id,
+            run.config_id,
+            run.task_id,
+            run.repeat_idx as i64,
+            now,
+            reason,
+            serde_json::to_string(&run)?,
+            serde_json::to_string(&reqs)?,
+        ],
+    )?;
+    conn.execute("DELETE FROM llm_requests WHERE run_id = ?1", params![id])?;
+    conn.execute("DELETE FROM runs WHERE id = ?1", params![id])?;
+    Ok(true)
 }
 
 impl Db {
@@ -419,9 +446,29 @@ impl Db {
         .await
     }
 
+    /// Insert or update a run. A different run already in its (config, task, repeat) slot (a
+    /// re-run after a cancel, interrupt or error) is archived in `superseded_runs` first, with
+    /// its LLM request records: changing the slot's run id in place would orphan those rows
+    /// (FOREIGN KEY constraint failed).
     pub async fn upsert_run(&self, run: RunRecord) -> Result<()> {
         self.write(move |conn| {
-            conn.execute(
+            let tx = conn.transaction()?;
+            let previous: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM runs WHERE config_id = ?1 AND task_id = ?2 AND repeat_idx = ?3",
+                    params![run.config_id, run.task_id, run.repeat_idx as i64],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(prev) = previous.filter(|p| *p != run.id) {
+                archive_run(
+                    &tx,
+                    &prev,
+                    &format!("replaced by re-run {}", run.id),
+                    &Utc::now().to_rfc3339(),
+                )?;
+            }
+            tx.execute(
                 "INSERT INTO runs (
                     id, config_id, task_id, repeat_idx, opencode_version, opencode_sha256,
                     status, started_at, finished_at, wall_secs, model_load_secs, npu_compile_secs,
@@ -534,6 +581,7 @@ impl Db {
                     run.charged_secs,
                 ],
             )?;
+            tx.commit()?;
             Ok(())
         })
         .await
@@ -565,28 +613,9 @@ impl Db {
             let now = Utc::now().to_rfc3339();
             let mut moved = 0;
             for id in &run_ids {
-                let Some(run) = db_ro::get_run(&tx, id)? else {
-                    continue;
-                };
-                let reqs = db_ro::list_llm_requests(&tx, id)?;
-                tx.execute(
-                    "INSERT INTO superseded_runs (run_id, config_id, task_id, repeat_idx,
-                         superseded_at, reason, run_json, llm_requests_json)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                    params![
-                        run.id,
-                        run.config_id,
-                        run.task_id,
-                        run.repeat_idx as i64,
-                        now,
-                        reason,
-                        serde_json::to_string(&run)?,
-                        serde_json::to_string(&reqs)?,
-                    ],
-                )?;
-                tx.execute("DELETE FROM llm_requests WHERE run_id = ?1", params![id])?;
-                tx.execute("DELETE FROM runs WHERE id = ?1", params![id])?;
-                moved += 1;
+                if archive_run(&tx, id, &reason, &now)? {
+                    moved += 1;
+                }
             }
             if moved > 0
                 && let Some(ro) = &reopen
@@ -914,6 +943,78 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((c1.status, c1.stage), (ConfigStatus::PassedL1, 2));
+    }
+
+    #[tokio::test]
+    async fn rerun_of_a_slot_with_llm_requests_keeps_the_old_run() {
+        // A run cancelled mid-task (daemon restart) leaves LLM request rows; the re-run of
+        // the same (config, task, repeat) slot gets a new run id. That upsert used to change
+        // the row's id under those rows: FOREIGN KEY constraint failed, in a loop.
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("modelseek.db")).unwrap();
+        seed_c1(&db).await;
+        db.upsert_run(test_run("r-cancelled", RunStatus::Cancelled))
+            .await
+            .unwrap();
+        db.insert_llm_request(LlmRequestRecord {
+            id: 0,
+            run_id: "r-cancelled".into(),
+            seq_idx: 0,
+            started_at_ms: 0,
+            ttft_ms: None,
+            duration_ms: Some(10.0),
+            http_status: Some(200),
+            prompt_tokens: None,
+            completion_tokens: Some(7),
+            reasoning_tokens: None,
+            prefill_tok_s: None,
+            decode_tok_s: None,
+            tool_calls_count: None,
+            malformed_tool_call: false,
+        })
+        .await
+        .unwrap();
+
+        db.upsert_run(test_run("r-again", RunStatus::Running))
+            .await
+            .unwrap();
+        // Later updates of the same run don't archive anything.
+        db.upsert_run(test_run("r-again", RunStatus::Completed))
+            .await
+            .unwrap();
+
+        let (runs, archived): (Vec<RunRecord>, Vec<(String, String)>) = db
+            .read(|conn| {
+                let mut st = conn.prepare(
+                    "SELECT run_id, llm_requests_json FROM superseded_runs ORDER BY run_id",
+                )?;
+                let archived = st
+                    .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                Ok((
+                    db_ro::list_runs(
+                        conn,
+                        &RunsQuery {
+                            model_id: None,
+                            config_id: None,
+                            status: None,
+                            level: None,
+                            limit: None,
+                        },
+                    )?,
+                    archived,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(runs.len(), 1);
+        assert_eq!(
+            (runs[0].id.as_str(), runs[0].status),
+            ("r-again", RunStatus::Completed)
+        );
+        assert_eq!(archived.len(), 1, "{archived:?}");
+        assert_eq!(archived[0].0, "r-cancelled");
+        assert!(archived[0].1.contains("\"completion_tokens\":7"));
     }
 
     #[tokio::test]
