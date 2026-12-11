@@ -151,8 +151,9 @@ msc daemon stop --drain
 that has since been replaced on disk, it first restarts the daemon with the updated binary, then
 carries on. It prints which in-flight run it cancelled; that run was not recorded and is
 scheduled again. Detection compares the daemon's `/proc/<pid>/exe` with the `msd` next to
-`msc`, so it works with daemons of any version. An attached `msc watch` reattaches to the
-restarted daemon. `msc daemon ...` commands never switch automatically (`msc daemon status`
+`msc`, so it works with daemons of any version. A paused campaign stays paused, a drain
+you started (`msc daemon restart`) is never cut short, concurrent `msc` commands restart the
+daemon only once, and an attached `msc watch` reattaches to the restarted daemon. `msc daemon ...` commands never switch automatically (`msc daemon status`
 reports an outdated binary), a daemon started from a different install (e.g. `target/debug`
 vs. `target/release`) is left alone, and `MODELSEEK_NO_AUTO_RESTART=1` turns the switch into a
 warning. Use `msc daemon restart` instead if you would rather let the in-flight run finish

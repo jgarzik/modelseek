@@ -19,6 +19,7 @@ use tokio::net::UnixStream;
 /// How long `ensure_daemon` waits for a freshly spawned msd to answer /v1/health.
 const STARTUP_TIMEOUT_SECS: u64 = 60;
 
+#[derive(Clone)]
 pub struct MscClient {
     pub cfg: MsConfig,
 }
@@ -232,6 +233,32 @@ fn decode_json_response<T: DeserializeOwned>(status: StatusCode, body: &[u8]) ->
         );
     }
     serde_json::from_slice::<T>(body).context("decoding JSON response from msd")
+}
+
+impl MscClient {
+    /// Lock serializing the automatic switch to an updated msd binary across msc processes.
+    /// `wait = false` returns `None` instead of blocking when another msc holds it.
+    pub fn switch_lock(&self, wait: bool) -> Result<Option<Flock<std::fs::File>>> {
+        fs::create_dir_all(&self.cfg.runtime_dir)?;
+        let path = self.cfg.runtime_dir.join("msd.switch.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&path)
+            .with_context(|| format!("opening {}", path.display()))?;
+        let arg = if wait {
+            FlockArg::LockExclusive
+        } else {
+            FlockArg::LockExclusiveNonblock
+        };
+        match Flock::lock(file, arg) {
+            Ok(l) => Ok(Some(l)),
+            Err((_, nix::errno::Errno::EWOULDBLOCK)) if !wait => Ok(None),
+            Err((_, e)) => Err(anyhow::anyhow!("locking {}: {e}", path.display())),
+        }
+    }
 }
 
 /// How the binary a running msd was started from relates to the msd next to this msc.
