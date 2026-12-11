@@ -116,7 +116,12 @@ pub fn discover_fixtures_in_dir(root: &Path) -> Result<Vec<LoadedFixture>> {
         return Ok(out);
     }
     walk_for_fixtures(root, root, &mut out)?;
-    out.sort_by(|a, b| a.record.level.cmp(&b.record.level).then_with(|| a.record.id.cmp(&b.record.id)));
+    out.sort_by(|a, b| {
+        a.record
+            .level
+            .cmp(&b.record.level)
+            .then_with(|| a.record.id.cmp(&b.record.id))
+    });
     Ok(out)
 }
 
@@ -191,13 +196,15 @@ pub async fn validate_suites(
 
     for t in tasks {
         if let Some(lvl) = level_filter
-            && t.level != lvl {
-                continue;
-            }
+            && t.level != lvl
+        {
+            continue;
+        }
         if let Some(tid) = task_id_filter
-            && t.id != tid {
-                continue;
-            }
+            && t.id != tid
+        {
+            continue;
+        }
 
         let dir = PathBuf::from(&t.fixture_path);
         let loaded = match load_fixture(&dir, &t.suite_name) {

@@ -105,7 +105,12 @@ pub fn apply_patch_to_repo(repo_dir: &Path, patch_diff: &str) -> Result<bool> {
     fs::write(&patch_file, patch_diff)?;
 
     let check = Command::new("git")
-        .args(["apply", "--check", "--whitespace=nowarn", ".ms_candidate.patch"])
+        .args([
+            "apply",
+            "--check",
+            "--whitespace=nowarn",
+            ".ms_candidate.patch",
+        ])
         .current_dir(repo_dir)
         .output()?;
     if !check.status.success() {
@@ -160,7 +165,10 @@ pub async fn run_evaluator(
 
     if !patch_apply_ok {
         if let Some(ref lw) = log_writer {
-            lw.append(LogStream::Eval, "[eval] candidate patch empty or failed to apply");
+            lw.append(
+                LogStream::Eval,
+                "[eval] candidate patch empty or failed to apply",
+            );
         }
         return Ok(EvalOutcome {
             patch_apply_ok: false,
@@ -191,7 +199,10 @@ pub async fn run_evaluator(
         role: "evaluator".to_string(),
         image,
         entrypoint: Some(vec!["/bin/sh".to_string()]),
-        cmd: Some(vec!["/hidden/evaluate.sh".to_string(), "/workspace".to_string()]),
+        cmd: Some(vec![
+            "/hidden/evaluate.sh".to_string(),
+            "/workspace".to_string(),
+        ]),
         env: vec![
             "CARGO_NET_OFFLINE=true".to_string(),
             "CARGO_TARGET_DIR=/tmp/cargo-target".to_string(),
@@ -254,7 +265,10 @@ pub async fn run_evaluator(
         Ok(Err(_)) => (-1, false),
         Err(_) => {
             if let Some(ref lw) = log_writer {
-                lw.append(LogStream::Eval, format!("[eval] timed out after {timeout_secs}s"));
+                lw.append(
+                    LogStream::Eval,
+                    format!("[eval] timed out after {timeout_secs}s"),
+                );
             }
             docker.kill_and_remove_container(&cid).await;
             (-1, true)
@@ -284,7 +298,13 @@ pub async fn run_evaluator(
 
 pub fn sanitize_container_name(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .take(48)
         .collect()
 }

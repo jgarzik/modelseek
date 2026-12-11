@@ -140,7 +140,11 @@ impl MscClient {
         if !resp.status().is_success() {
             let status = resp.status();
             let b = resp.into_body().collect().await?.to_bytes();
-            bail!("msd SSE error ({}): {}", status.as_u16(), String::from_utf8_lossy(&b));
+            bail!(
+                "msd SSE error ({}): {}",
+                status.as_u16(),
+                String::from_utf8_lossy(&b)
+            );
         }
 
         let mut buf = String::new();
@@ -227,11 +231,12 @@ fn decode_json_response<T: DeserializeOwned>(status: StatusCode, body: &[u8]) ->
 
 fn locate_msd_binary() -> Result<PathBuf> {
     if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent() {
-            let sibling = dir.join("msd");
-            if sibling.exists() {
-                return Ok(sibling);
-            }
+        && let Some(dir) = exe.parent()
+    {
+        let sibling = dir.join("msd");
+        if sibling.exists() {
+            return Ok(sibling);
         }
+    }
     Ok(PathBuf::from("msd"))
 }

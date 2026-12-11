@@ -123,9 +123,7 @@ impl DockerCtl {
         cfg: &MsConfig,
     ) -> Result<String> {
         if let Ok(inspect) = self.docker.inspect_image(image).await {
-            return Ok(inspect
-                .id
-                .unwrap_or_else(|| image.to_string()));
+            return Ok(inspect.id.unwrap_or_else(|| image.to_string()));
         }
         hw::check_docker_root_headroom(hw_profile, cfg)?;
         info!(image, "pulling docker image");
@@ -159,19 +157,23 @@ impl DockerCtl {
         // Inspect image to bind-override any declared VOLUME paths into `<data_root>/work/`
         // so Docker can never silently create anonymous volumes under DockerRootDir/volumes.
         if let Ok(img) = self.docker.inspect_image(&spec.image).await
-            && let Some(vols) = img.config.and_then(|c| c.volumes) {
-                for (idx, vol_path) in vols.keys().enumerate() {
-                    let already_bound = binds.iter().any(|b| {
-                        let parts: Vec<&str> = b.split(':').collect();
-                        parts.get(1).map(|p| *p == vol_path.as_str()).unwrap_or(false)
-                    });
-                    if !already_bound {
-                        let host_dir = spec.volume_override_dir.join(format!("vol_{idx}"));
-                        fs::create_dir_all(&host_dir)?;
-                        binds.push(format!("{}:{}:rw", host_dir.display(), vol_path));
-                    }
+            && let Some(vols) = img.config.and_then(|c| c.volumes)
+        {
+            for (idx, vol_path) in vols.keys().enumerate() {
+                let already_bound = binds.iter().any(|b| {
+                    let parts: Vec<&str> = b.split(':').collect();
+                    parts
+                        .get(1)
+                        .map(|p| *p == vol_path.as_str())
+                        .unwrap_or(false)
+                });
+                if !already_bound {
+                    let host_dir = spec.volume_override_dir.join(format!("vol_{idx}"));
+                    fs::create_dir_all(&host_dir)?;
+                    binds.push(format!("{}:{}:rw", host_dir.display(), vol_path));
                 }
             }
+        }
 
         let uid = getuid().as_raw();
         let gid = getgid().as_raw();
@@ -209,24 +211,23 @@ impl DockerCtl {
             None
         };
 
-        let (exposed_ports, port_bindings) =
-            match (spec.exposed_port, spec.host_loopback_port) {
-                (Some(cport), Some(hport)) => {
-                    let key = format!("{cport}/tcp");
-                    let mut exp = HashMap::new();
-                    exp.insert(key.clone(), HashMap::new());
-                    let mut pb = HashMap::new();
-                    pb.insert(
-                        key,
-                        Some(vec![PortBinding {
-                            host_ip: Some("127.0.0.1".to_string()),
-                            host_port: Some(hport.to_string()),
-                        }]),
-                    );
-                    (Some(exp), Some(pb))
-                }
-                _ => (None, None),
-            };
+        let (exposed_ports, port_bindings) = match (spec.exposed_port, spec.host_loopback_port) {
+            (Some(cport), Some(hport)) => {
+                let key = format!("{cport}/tcp");
+                let mut exp = HashMap::new();
+                exp.insert(key.clone(), HashMap::new());
+                let mut pb = HashMap::new();
+                pb.insert(
+                    key,
+                    Some(vec![PortBinding {
+                        host_ip: Some("127.0.0.1".to_string()),
+                        host_port: Some(hport.to_string()),
+                    }]),
+                );
+                (Some(exp), Some(pb))
+            }
+            _ => (None, None),
+        };
 
         let mut labels = HashMap::new();
         labels.insert(LABEL_MANAGED.to_string(), "true".to_string());
@@ -324,9 +325,12 @@ impl DockerCtl {
     }
 
     pub async fn wait_exit_code(&self, id: &str) -> Result<i64> {
-        let mut stream = self
-            .docker
-            .wait_container(id, Some(WaitContainerOptions { condition: "not-running" }));
+        let mut stream = self.docker.wait_container(
+            id,
+            Some(WaitContainerOptions {
+                condition: "not-running",
+            }),
+        );
         if let Some(item) = stream.next().await {
             match item {
                 Ok(resp) => return Ok(resp.status_code),

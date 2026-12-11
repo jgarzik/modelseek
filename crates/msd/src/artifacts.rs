@@ -67,19 +67,22 @@ pub fn parse_model_spec(raw: &str) -> Result<ParsedModelSpec> {
     }
     // owner/repo:QUANT_OR_FILE
     if let Some((repo, quant)) = s.split_once(':')
-        && repo.contains('/') {
-            return Ok(ParsedModelSpec::HfRepo {
-                repo: repo.to_string(),
-                explicit_quant_or_file: Some(quant.to_string()),
-            });
-        }
+        && repo.contains('/')
+    {
+        return Ok(ParsedModelSpec::HfRepo {
+            repo: repo.to_string(),
+            explicit_quant_or_file: Some(quant.to_string()),
+        });
+    }
     if s.contains('/') {
         return Ok(ParsedModelSpec::HfRepo {
             repo: s.to_string(),
             explicit_quant_or_file: None,
         });
     }
-    bail!("unrecognized model spec '{s}'; expected owner/repo[:QUANT], HF URL, or file:///path.gguf")
+    bail!(
+        "unrecognized model spec '{s}'; expected owner/repo[:QUANT], HF URL, or file:///path.gguf"
+    )
 }
 
 #[derive(Debug, Deserialize)]
@@ -149,21 +152,23 @@ pub async fn resolve_model_artifacts(
                 .and_then(|n| n.to_str())
                 .unwrap_or("local.gguf")
                 .to_string();
-            let quant = detect_quant_from_filename(&filename).unwrap_or_else(|| "LOCAL".to_string());
+            let quant =
+                detect_quant_from_filename(&filename).unwrap_or_else(|| "LOCAL".to_string());
             let abs_clone = abs.clone();
-            let (gguf_meta, sha256) = tokio::task::spawn_blocking(move || -> Result<(Option<GgufMeta>, String)> {
-                let mut f = File::open(&abs_clone)?;
-                let mut head = vec![0u8; 512 * 1024];
-                let n = f.read(&mut head)?;
-                head.truncate(n);
-                let gmeta = parse_gguf_header(&head).ok();
-                // Hash first 512 KiB + file size for fast local ID without blocking on 30 GB read
-                let mut h = Sha256::new();
-                h.update(&head);
-                h.update(file_size.to_le_bytes());
-                Ok((gmeta, hex::encode(h.finalize())))
-            })
-            .await??;
+            let (gguf_meta, sha256) =
+                tokio::task::spawn_blocking(move || -> Result<(Option<GgufMeta>, String)> {
+                    let mut f = File::open(&abs_clone)?;
+                    let mut head = vec![0u8; 512 * 1024];
+                    let n = f.read(&mut head)?;
+                    head.truncate(n);
+                    let gmeta = parse_gguf_header(&head).ok();
+                    // Hash first 512 KiB + file size for fast local ID without blocking on 30 GB read
+                    let mut h = Sha256::new();
+                    h.update(&head);
+                    h.update(file_size.to_le_bytes());
+                    Ok((gmeta, hex::encode(h.finalize())))
+                })
+                .await??;
 
             let id = compute_artifact_id("local", &sha256[..16], &filename);
             Ok(vec![ArtifactRecord {
@@ -201,15 +206,19 @@ pub async fn resolve_model_artifacts(
             let mut base_config_meta: Option<GgufMeta> = None;
 
             if let Ok(cands) = fetch_repo_gguf_candidates(&client, &token, &repo).await
-                && !cands.is_empty() {
-                    found_candidates = cands;
-                }
+                && !cands.is_empty()
+            {
+                found_candidates = cands;
+            }
 
             // 2. If base repo has no GGUFs, fetch base config.json for fallback arch metadata
             //    and search official author + trusted quantizers for `<author>/<model_name>-GGUF`.
             let best_mode = quants.len() == 1 && quants[0].eq_ignore_ascii_case("best");
             if found_candidates.is_empty() {
-                base_config_meta = fetch_hf_config_json_meta(&client, &token, &repo).await.ok().flatten();
+                base_config_meta = fetch_hf_config_json_meta(&client, &token, &repo)
+                    .await
+                    .ok()
+                    .flatten();
                 let mut repo_parts = repo.split('/');
                 let base_org = repo_parts.next().unwrap_or("");
                 let short_name = repo_parts.next().unwrap_or(&repo);
@@ -225,47 +234,55 @@ pub async fn resolve_model_artifacts(
                 }
                 for cand_repo in &target_repos {
                     if let Ok(cands) = fetch_repo_gguf_candidates(&client, &token, cand_repo).await
-                        && !cands.is_empty() {
-                            if best_mode {
-                                // Prefer a trusted repo offering a real quant menu (>= 3 quants)
-                                // over a single-file repo (e.g., Q8_0-only), keeping the richest
-                                // fallback seen so far.
-                                if cands.len() >= 3 {
-                                    info!(base = %repo, gguf_repo = %cand_repo, count = cands.len(), "resolved trusted GGUF repo");
-                                    found_candidates = cands;
-                                    break;
-                                } else if cands.len() > found_candidates.len() {
-                                    found_candidates = cands;
-                                }
-                            } else {
-                                let has_match = quants
-                                    .iter()
-                                    .any(|q| select_candidate_for_quant(&cands, q).is_some());
-                                if has_match {
-                                    info!(base = %repo, gguf_repo = %cand_repo, count = cands.len(), "resolved trusted GGUF repo");
-                                    found_candidates = cands;
-                                    break;
-                                } else if found_candidates.is_empty() {
-                                    found_candidates = cands;
-                                }
+                        && !cands.is_empty()
+                    {
+                        if best_mode {
+                            // Prefer a trusted repo offering a real quant menu (>= 3 quants)
+                            // over a single-file repo (e.g., Q8_0-only), keeping the richest
+                            // fallback seen so far.
+                            if cands.len() >= 3 {
+                                info!(base = %repo, gguf_repo = %cand_repo, count = cands.len(), "resolved trusted GGUF repo");
+                                found_candidates = cands;
+                                break;
+                            } else if cands.len() > found_candidates.len() {
+                                found_candidates = cands;
+                            }
+                        } else {
+                            let has_match = quants
+                                .iter()
+                                .any(|q| select_candidate_for_quant(&cands, q).is_some());
+                            if has_match {
+                                info!(base = %repo, gguf_repo = %cand_repo, count = cands.len(), "resolved trusted GGUF repo");
+                                found_candidates = cands;
+                                break;
+                            } else if found_candidates.is_empty() {
+                                found_candidates = cands;
                             }
                         }
+                    }
                 }
                 // 3. Fallback: general HF Hub search with gguf filter
                 if found_candidates.is_empty()
-                    && let Ok(search_repos) = search_hf_gguf_repos(&client, &token, short_name, &cfg.trusted_quantizers).await {
-                        for cand_repo in search_repos {
-                            if let Ok(cands) = fetch_repo_gguf_candidates(&client, &token, &cand_repo).await
-                                && !cands.is_empty() {
-                                    found_candidates = cands;
-                                    break;
-                                }
+                    && let Ok(search_repos) =
+                        search_hf_gguf_repos(&client, &token, short_name, &cfg.trusted_quantizers)
+                            .await
+                {
+                    for cand_repo in search_repos {
+                        if let Ok(cands) =
+                            fetch_repo_gguf_candidates(&client, &token, &cand_repo).await
+                            && !cands.is_empty()
+                        {
+                            found_candidates = cands;
+                            break;
                         }
                     }
+                }
             }
 
             if found_candidates.is_empty() {
-                bail!("no GGUF artifacts found for '{repo}' (checked base repo and trusted quantizers)");
+                bail!(
+                    "no GGUF artifacts found for '{repo}' (checked base repo and trusted quantizers)"
+                );
             }
 
             let mut artifacts = Vec::new();
@@ -298,15 +315,31 @@ pub async fn resolve_model_artifacts(
                 };
                 if let Some(ref base_m) = base_config_meta {
                     let m = shared_gmeta.get_or_insert_with(GgufMeta::default);
-                    if m.n_layers.is_none() { m.n_layers = base_m.n_layers; }
-                    if m.kv_layers.is_none() { m.kv_layers = base_m.kv_layers; }
-                    if m.n_kv_heads.is_none() { m.n_kv_heads = base_m.n_kv_heads; }
-                    if m.head_dim.is_none() { m.head_dim = base_m.head_dim; }
-                    if m.kv_latent_dim.is_none() { m.kv_latent_dim = base_m.kv_latent_dim; }
-                    if m.context_length.is_none() { m.context_length = base_m.context_length; }
+                    if m.n_layers.is_none() {
+                        m.n_layers = base_m.n_layers;
+                    }
+                    if m.kv_layers.is_none() {
+                        m.kv_layers = base_m.kv_layers;
+                    }
+                    if m.n_kv_heads.is_none() {
+                        m.n_kv_heads = base_m.n_kv_heads;
+                    }
+                    if m.head_dim.is_none() {
+                        m.head_dim = base_m.head_dim;
+                    }
+                    if m.kv_latent_dim.is_none() {
+                        m.kv_latent_dim = base_m.kv_latent_dim;
+                    }
+                    if m.context_length.is_none() {
+                        m.context_length = base_m.context_length;
+                    }
                 }
                 for cand in ranked_cands {
-                    let id = compute_artifact_id(&cand.hf_repo, &cand.commit_sha, &cand.primary_filename);
+                    let id = compute_artifact_id(
+                        &cand.hf_repo,
+                        &cand.commit_sha,
+                        &cand.primary_filename,
+                    );
                     if !seen_ids.insert(id.clone()) {
                         continue;
                     }
@@ -332,23 +365,45 @@ pub async fn resolve_model_artifacts(
                         warn!(repo = %repo, quant = %q, "requested quantization not found in resolved GGUF repo");
                         continue;
                     };
-                    let id = compute_artifact_id(&cand.hf_repo, &cand.commit_sha, &cand.primary_filename);
+                    let id = compute_artifact_id(
+                        &cand.hf_repo,
+                        &cand.commit_sha,
+                        &cand.primary_filename,
+                    );
                     if !seen_ids.insert(id.clone()) {
                         continue;
                     }
 
                     // Read GGUF header via HTTP Range request (first 256 KiB) for exact KV cache & template hash
-                    let mut gmeta = fetch_remote_gguf_header(&client, &token, &cand.hf_repo, &cand.commit_sha, &cand.primary_filename)
-                        .await
-                        .ok();
+                    let mut gmeta = fetch_remote_gguf_header(
+                        &client,
+                        &token,
+                        &cand.hf_repo,
+                        &cand.commit_sha,
+                        &cand.primary_filename,
+                    )
+                    .await
+                    .ok();
                     if let Some(ref base_m) = base_config_meta {
                         let m = gmeta.get_or_insert_with(GgufMeta::default);
-                        if m.n_layers.is_none() { m.n_layers = base_m.n_layers; }
-                        if m.kv_layers.is_none() { m.kv_layers = base_m.kv_layers; }
-                        if m.n_kv_heads.is_none() { m.n_kv_heads = base_m.n_kv_heads; }
-                        if m.head_dim.is_none() { m.head_dim = base_m.head_dim; }
-                        if m.kv_latent_dim.is_none() { m.kv_latent_dim = base_m.kv_latent_dim; }
-                        if m.context_length.is_none() { m.context_length = base_m.context_length; }
+                        if m.n_layers.is_none() {
+                            m.n_layers = base_m.n_layers;
+                        }
+                        if m.kv_layers.is_none() {
+                            m.kv_layers = base_m.kv_layers;
+                        }
+                        if m.n_kv_heads.is_none() {
+                            m.n_kv_heads = base_m.n_kv_heads;
+                        }
+                        if m.head_dim.is_none() {
+                            m.head_dim = base_m.head_dim;
+                        }
+                        if m.kv_latent_dim.is_none() {
+                            m.kv_latent_dim = base_m.kv_latent_dim;
+                        }
+                        if m.context_length.is_none() {
+                            m.context_length = base_m.context_length;
+                        }
                     }
 
                     artifacts.push(ArtifactRecord {
@@ -394,7 +449,8 @@ async fn fetch_repo_gguf_candidates(
     let info: HfModelInfo = resp.json().await?;
     let commit_sha = info.sha.unwrap_or_else(|| "main".to_string());
 
-    let tree_url = format!("https://huggingface.co/api/models/{repo}/tree/{commit_sha}?recursive=1");
+    let tree_url =
+        format!("https://huggingface.co/api/models/{repo}/tree/{commit_sha}?recursive=1");
     let tree_resp = apply_auth(client.get(&tree_url), token).send().await?;
     if !tree_resp.status().is_success() {
         bail!("HF tree lookup {} returned {}", repo, tree_resp.status());
@@ -438,10 +494,17 @@ fn group_gguf_entries(
     for (_stem, mut files) in groups {
         files.sort_by(|a, b| a.path.cmp(&b.path));
         let primary = &files[0];
-        let quant = detect_quant_from_filename(&primary.path).unwrap_or_else(|| "UNKNOWN".to_string());
+        let quant =
+            detect_quant_from_filename(&primary.path).unwrap_or_else(|| "UNKNOWN".to_string());
         let total_size: u64 = files
             .iter()
-            .map(|f| f.lfs.as_ref().map(|l| l.size).filter(|&s| s > 0).unwrap_or(f.size))
+            .map(|f| {
+                f.lfs
+                    .as_ref()
+                    .map(|l| l.size)
+                    .filter(|&s| s > 0)
+                    .unwrap_or(f.size)
+            })
             .sum();
         let shard_files = if files.len() > 1 {
             files.iter().map(|f| f.path.clone()).collect()
@@ -473,20 +536,21 @@ fn group_gguf_entries(
 fn strip_shard_suffix(path: &str) -> String {
     // Matches `...-00001-of-00002.gguf`
     if let Some(base) = path.strip_suffix(".gguf")
-        && let Some(idx) = base.rfind("-of-") {
-            let before_of = &base[..idx];
-            if let Some(dash) = before_of.rfind('-') {
-                let num1 = &before_of[dash + 1..];
-                let num2 = &base[idx + 4..];
-                if num1.len() == 5
-                    && num2.len() == 5
-                    && num1.chars().all(|c| c.is_ascii_digit())
-                    && num2.chars().all(|c| c.is_ascii_digit())
-                {
-                    return format!("{}.gguf", &before_of[..dash]);
-                }
+        && let Some(idx) = base.rfind("-of-")
+    {
+        let before_of = &base[..idx];
+        if let Some(dash) = before_of.rfind('-') {
+            let num1 = &before_of[dash + 1..];
+            let num2 = &base[idx + 4..];
+            if num1.len() == 5
+                && num2.len() == 5
+                && num1.chars().all(|c| c.is_ascii_digit())
+                && num2.chars().all(|c| c.is_ascii_digit())
+            {
+                return format!("{}.gguf", &before_of[..dash]);
             }
         }
+    }
     path.to_string()
 }
 
@@ -524,22 +588,77 @@ pub fn detect_quant_from_filename(filename: &str) -> Option<String> {
     let upper = filename.to_ascii_uppercase();
     // Order longest/most-specific patterns first
     const KNOWN: &[&str] = &[
-        "UD-Q8_K_XL", "UD-Q8_K_L",
-        "UD-Q6_K_XL", "UD-Q6_K_L", "UD-Q6_K_M", "UD-Q6_K",
-        "UD-Q5_K_XL", "UD-Q5_K_M", "UD-Q5_K_S",
-        "UD-Q4_K_XL", "UD-Q4_K_M", "UD-Q4_K_S",
-        "UD-IQ4_NL", "UD-IQ4_XS",
-        "UD-Q3_K_XL", "UD-Q3_K_M", "UD-Q3_K_S",
-        "UD-IQ3_XXS", "UD-IQ3_XS", "UD-IQ3_M", "UD-IQ3_S",
-        "UD-Q2_K_XL", "UD-Q2_0", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M",
-        "UD-IQ1_M", "UD-IQ1_S",
-        "MXFP4_MOE", "MXFP4", "NVFP4",
-        "IQ4_NL", "IQ4_XS", "IQ3_XXS", "IQ3_XS", "IQ3_M", "IQ3_S",
-        "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ1_M", "IQ1_S",
-        "Q8_0", "Q6_K_L", "Q6_K", "Q5_K_M", "Q5_K_S", "Q5_K_L", "Q5_0", "Q5_1",
-        "Q4_K_M", "Q4_K_S", "Q4_K_L", "Q4_K", "Q4_0", "Q4_1",
-        "Q3_K_XL", "Q3_K_L", "Q3_K_M", "Q3_K_S",
-        "Q2_K_L", "Q2_K_S", "Q2_K", "Q2_0", "Q1_0", "FP8", "BF16", "F16", "F32",
+        "UD-Q8_K_XL",
+        "UD-Q8_K_L",
+        "UD-Q6_K_XL",
+        "UD-Q6_K_L",
+        "UD-Q6_K_M",
+        "UD-Q6_K",
+        "UD-Q5_K_XL",
+        "UD-Q5_K_M",
+        "UD-Q5_K_S",
+        "UD-Q4_K_XL",
+        "UD-Q4_K_M",
+        "UD-Q4_K_S",
+        "UD-IQ4_NL",
+        "UD-IQ4_XS",
+        "UD-Q3_K_XL",
+        "UD-Q3_K_M",
+        "UD-Q3_K_S",
+        "UD-IQ3_XXS",
+        "UD-IQ3_XS",
+        "UD-IQ3_M",
+        "UD-IQ3_S",
+        "UD-Q2_K_XL",
+        "UD-Q2_0",
+        "UD-IQ2_XXS",
+        "UD-IQ2_XS",
+        "UD-IQ2_S",
+        "UD-IQ2_M",
+        "UD-IQ1_M",
+        "UD-IQ1_S",
+        "MXFP4_MOE",
+        "MXFP4",
+        "NVFP4",
+        "IQ4_NL",
+        "IQ4_XS",
+        "IQ3_XXS",
+        "IQ3_XS",
+        "IQ3_M",
+        "IQ3_S",
+        "IQ2_XXS",
+        "IQ2_XS",
+        "IQ2_S",
+        "IQ2_M",
+        "IQ1_M",
+        "IQ1_S",
+        "Q8_0",
+        "Q6_K_L",
+        "Q6_K",
+        "Q5_K_M",
+        "Q5_K_S",
+        "Q5_K_L",
+        "Q5_0",
+        "Q5_1",
+        "Q4_K_M",
+        "Q4_K_S",
+        "Q4_K_L",
+        "Q4_K",
+        "Q4_0",
+        "Q4_1",
+        "Q3_K_XL",
+        "Q3_K_L",
+        "Q3_K_M",
+        "Q3_K_S",
+        "Q2_K_L",
+        "Q2_K_S",
+        "Q2_K",
+        "Q2_0",
+        "Q1_0",
+        "FP8",
+        "BF16",
+        "F16",
+        "F32",
     ];
     for &pat in KNOWN {
         if upper.contains(pat) {
@@ -598,8 +717,14 @@ async fn fetch_hf_config_json_meta(
 pub fn parse_hf_config_json(root: &serde_json::Value) -> GgufMeta {
     // Multimodal checkpoints (Qwen3.5/3.6/3.8, Gemma-4, Devstral-2, Inkling-2) nest LLM
     // geometry under `text_config`.
-    let v = root.get("text_config").filter(|x| x.is_object()).unwrap_or(root);
-    let n_layers = v.get("num_hidden_layers").and_then(|x| x.as_u64()).map(|x| x as u32);
+    let v = root
+        .get("text_config")
+        .filter(|x| x.is_object())
+        .unwrap_or(root);
+    let n_layers = v
+        .get("num_hidden_layers")
+        .and_then(|x| x.as_u64())
+        .map(|x| x as u32);
     // Hybrid linear/sliding-window models list per-layer types; only `full_attention`
     // layers maintain an O(ctx) KV cache.
     let kv_layers = v
@@ -710,7 +835,9 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
         match vtype {
             // UINT32
             4 => {
-                let Ok(v) = read_u32(&mut cur) else { break; };
+                let Ok(v) = read_u32(&mut cur) else {
+                    break;
+                };
                 if key.ends_with(".block_count") {
                     meta.n_layers = Some(v);
                 } else if key.ends_with(".attention.head_count_kv") {
@@ -731,7 +858,9 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
             }
             // STRING
             8 => {
-                let Ok(s) = read_gguf_str(&mut cur) else { break; };
+                let Ok(s) = read_gguf_str(&mut cur) else {
+                    break;
+                };
                 if key == "general.architecture" {
                     arch = s.clone();
                     meta.architecture = Some(s);
@@ -743,8 +872,12 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
             }
             // ARRAY: parse per-layer KV head arrays (hybrid Mamba/MoE/looped) and SWA patterns
             9 => {
-                let Ok(elem_ty) = read_u32(&mut cur) else { break; };
-                let Ok(count) = read_u64(&mut cur) else { break; };
+                let Ok(elem_ty) = read_u32(&mut cur) else {
+                    break;
+                };
+                let Ok(count) = read_u64(&mut cur) else {
+                    break;
+                };
                 if count <= 512
                     && (elem_ty == 4 || elem_ty == 5)
                     && (key.ends_with(".attention.head_count_kv")
@@ -816,17 +949,19 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
 
     if meta.kv_layers.is_none()
         && let (Some(n), Some(iv)) = (meta.n_layers, full_attention_interval)
-            && iv > 1 {
-                meta.kv_layers = Some(n.div_ceil(iv));
-            }
+        && iv > 1
+    {
+        meta.kv_layers = Some(n.div_ceil(iv));
+    }
     if let Some(full) = swa_full_layers {
         meta.kv_layers = Some(meta.kv_layers.map_or(full, |existing| existing.min(full)));
     }
     if meta.head_dim.is_none()
         && let (Some(emb), Some(hc)) = (embedding_len, head_count)
-            && hc > 0 {
-                meta.head_dim = Some(emb / hc);
-            }
+        && hc > 0
+    {
+        meta.head_dim = Some(emb / hc);
+    }
     if meta.n_kv_heads.is_none() {
         meta.n_kv_heads = head_count;
     }
@@ -858,7 +993,10 @@ fn read_gguf_str(c: &mut Cursor<&[u8]>) -> Result<String> {
 
 fn skip_gguf_value(c: &mut Cursor<&[u8]>, vtype: u32) -> Result<()> {
     let skip_bytes = |cur: &mut Cursor<&[u8]>, n: u64| -> Result<()> {
-        let pos = cur.position().checked_add(n).ok_or_else(|| anyhow::anyhow!("overflow"))?;
+        let pos = cur
+            .position()
+            .checked_add(n)
+            .ok_or_else(|| anyhow::anyhow!("overflow"))?;
         if pos as usize > cur.get_ref().len() {
             bail!("eof");
         }
@@ -866,9 +1004,9 @@ fn skip_gguf_value(c: &mut Cursor<&[u8]>, vtype: u32) -> Result<()> {
         Ok(())
     };
     match vtype {
-        0 | 1 | 7 => skip_bytes(c, 1),       // u8, i8, bool
-        2 | 3 => skip_bytes(c, 2),           // u16, i16
-        4..=6 => skip_bytes(c, 4),       // u32, i32, f32
+        0 | 1 | 7 => skip_bytes(c, 1), // u8, i8, bool
+        2 | 3 => skip_bytes(c, 2),     // u16, i16
+        4..=6 => skip_bytes(c, 4),     // u32, i32, f32
         8 => {
             let len = read_u64(c)?;
             skip_bytes(c, len)
@@ -884,7 +1022,7 @@ fn skip_gguf_value(c: &mut Cursor<&[u8]>, vtype: u32) -> Result<()> {
             }
             Ok(())
         }
-        10..=12 => skip_bytes(c, 8),    // u64, i64, f64
+        10..=12 => skip_bytes(c, 8), // u64, i64, f64
         _ => bail!("unknown gguf type {vtype}"),
     }
 }
@@ -902,7 +1040,8 @@ fn fadvise_dontneed(file: &File, offset: u64, len: u64) {
 }
 
 fn sha256_file(path: &Path) -> Result<String> {
-    let mut f = File::open(path).with_context(|| format!("opening {} for sha256", path.display()))?;
+    let mut f =
+        File::open(path).with_context(|| format!("opening {} for sha256", path.display()))?;
     let mut hasher = Sha256::new();
     let mut buf = vec![0u8; 1024 * 1024];
     loop {
@@ -1077,7 +1216,8 @@ async fn run_artifact_download(
     // don't double-count sparse/partial `.part` files against the storage cap.
     let existing_art_bytes = dir_size_bytes(&st.cfg.models_cache_dir().join(&art.id));
     let remaining_bytes = art.size_bytes.saturating_sub(existing_art_bytes);
-    let budget = ensure_disk_budget_for_download(st, remaining_bytes, protected_artifact_id, mode).await?;
+    let budget =
+        ensure_disk_budget_for_download(st, remaining_bytes, protected_artifact_id, mode).await?;
 
     let art_dir = st.cfg.models_cache_dir().join(&art.id);
     fs::create_dir_all(&art_dir)?;
@@ -1159,18 +1299,21 @@ async fn run_artifact_download(
             // Verify SHA-256 against pinned LFS OID for primary single-file artifact
             if rel_file == &art.filename {
                 let p_hash = part_path.clone();
-                let computed_sha = tokio::task::spawn_blocking(move || sha256_file(&p_hash)).await??;
+                let computed_sha =
+                    tokio::task::spawn_blocking(move || sha256_file(&p_hash)).await??;
                 if let Some(ref expected_oid) = art.sha256
-                    && expected_oid.len() == 64 && !expected_oid.eq_ignore_ascii_case(&computed_sha) {
-                        let _ = fs::remove_file(&part_path);
-                        let _ = fs::remove_file(&done_path);
-                        bail!(
-                            "SHA-256 mismatch for {}: expected {}, got {}",
-                            rel_file,
-                            expected_oid,
-                            computed_sha
-                        );
-                    }
+                    && expected_oid.len() == 64
+                    && !expected_oid.eq_ignore_ascii_case(&computed_sha)
+                {
+                    let _ = fs::remove_file(&part_path);
+                    let _ = fs::remove_file(&done_path);
+                    bail!(
+                        "SHA-256 mismatch for {}: expected {}, got {}",
+                        rel_file,
+                        expected_oid,
+                        computed_sha
+                    );
+                }
                 primary_sha = Some(computed_sha);
             }
 
@@ -1796,7 +1939,8 @@ async fn download_file_single_stream(
             let bytes = match chunk {
                 Ok(b) => b,
                 Err(e) => {
-                    stream_err = Some(anyhow::Error::new(e).context(format!("streaming {rel_file}")));
+                    stream_err =
+                        Some(anyhow::Error::new(e).context(format!("streaming {rel_file}")));
                     break;
                 }
             };
@@ -1806,7 +1950,11 @@ async fn download_file_single_stream(
 
             if file_written.saturating_sub(last_fadvise_offset) >= FADVISE_STRIDE {
                 let _ = file.flush();
-                fadvise_dontneed(&file, last_fadvise_offset, file_written - last_fadvise_offset);
+                fadvise_dontneed(
+                    &file,
+                    last_fadvise_offset,
+                    file_written - last_fadvise_offset,
+                );
                 last_fadvise_offset = file_written;
             }
 
@@ -1842,7 +1990,11 @@ async fn download_file_single_stream(
         }
         file.flush()?;
         file.sync_all()?;
-        fadvise_dontneed(&file, last_fadvise_offset, file_written.saturating_sub(last_fadvise_offset));
+        fadvise_dontneed(
+            &file,
+            last_fadvise_offset,
+            file_written.saturating_sub(last_fadvise_offset),
+        );
         drop(file);
 
         if let Some(err) = stream_err {
@@ -1930,10 +2082,12 @@ async fn ensure_disk_budget_for_download(
             let mut list = Vec::new();
             for a in arts {
                 if let Some(ref lp) = a.local_path
-                    && a.hf_repo != "local" && Path::new(lp).exists() {
-                        let rc = db_ro::artifact_active_refcount(conn, &a.id)?;
-                        list.push((rc, a));
-                    }
+                    && a.hf_repo != "local"
+                    && Path::new(lp).exists()
+                {
+                    let rc = db_ro::artifact_active_refcount(conn, &a.id)?;
+                    list.push((rc, a));
+                }
             }
             Ok(list)
         })
@@ -2069,18 +2223,19 @@ pub fn sweep_partial_downloads(cfg: &MsConfig) {
         for e in entries.flatten() {
             let p = e.path();
             if p.is_dir()
-                && let Ok(sub) = fs::read_dir(&p) {
-                    for f in sub.flatten() {
-                        let fp = f.path();
-                        let fname = fp.file_name().and_then(|x| x.to_str()).unwrap_or("");
-                        if fname.ends_with(".part")
-                            || fname.ends_with(".part.done")
-                            || fname.ends_with(".done.tmp")
-                        {
-                            let _ = fs::remove_file(&fp);
-                        }
+                && let Ok(sub) = fs::read_dir(&p)
+            {
+                for f in sub.flatten() {
+                    let fp = f.path();
+                    let fname = fp.file_name().and_then(|x| x.to_str()).unwrap_or("");
+                    if fname.ends_with(".part")
+                        || fname.ends_with(".part.done")
+                        || fname.ends_with(".done.tmp")
+                    {
+                        let _ = fs::remove_file(&fp);
                     }
                 }
+            }
         }
     }
 }
@@ -2308,14 +2463,38 @@ mod tests {
 
     #[test]
     fn detects_late_2026_quants_and_parses_hybrid_gguf_headers() {
-        assert_eq!(detect_quant_from_filename("Flint-v1.1-NVFP4.gguf").as_deref(), Some("NVFP4"));
-        assert_eq!(detect_quant_from_filename("Ergo-MXFP4-00001-of-00007.gguf").as_deref(), Some("MXFP4"));
-        assert_eq!(detect_quant_from_filename("Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf").as_deref(), Some("Q4_K"));
-        assert_eq!(detect_quant_from_filename("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf").as_deref(), Some("Q4_K_M"));
-        assert_eq!(detect_quant_from_filename("Qwen4-35B-A3B-UD-Q4_K_XL.gguf").as_deref(), Some("UD-Q4_K_XL"));
-        assert_eq!(detect_quant_from_filename("Qwen3.8-Flash-Next-UD-Q2_0.gguf").as_deref(), Some("UD-Q2_0"));
-        assert_eq!(detect_quant_from_filename("Qwen4-35B-A3B-UD-IQ2_S.gguf").as_deref(), Some("UD-IQ2_S"));
-        assert_eq!(detect_quant_from_filename("Qwen4-35B-A3B-Q6_K_L.gguf").as_deref(), Some("Q6_K_L"));
+        assert_eq!(
+            detect_quant_from_filename("Flint-v1.1-NVFP4.gguf").as_deref(),
+            Some("NVFP4")
+        );
+        assert_eq!(
+            detect_quant_from_filename("Ergo-MXFP4-00001-of-00007.gguf").as_deref(),
+            Some("MXFP4")
+        );
+        assert_eq!(
+            detect_quant_from_filename("Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf").as_deref(),
+            Some("Q4_K")
+        );
+        assert_eq!(
+            detect_quant_from_filename("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf").as_deref(),
+            Some("Q4_K_M")
+        );
+        assert_eq!(
+            detect_quant_from_filename("Qwen4-35B-A3B-UD-Q4_K_XL.gguf").as_deref(),
+            Some("UD-Q4_K_XL")
+        );
+        assert_eq!(
+            detect_quant_from_filename("Qwen3.8-Flash-Next-UD-Q2_0.gguf").as_deref(),
+            Some("UD-Q2_0")
+        );
+        assert_eq!(
+            detect_quant_from_filename("Qwen4-35B-A3B-UD-IQ2_S.gguf").as_deref(),
+            Some("UD-IQ2_S")
+        );
+        assert_eq!(
+            detect_quant_from_filename("Qwen4-35B-A3B-Q6_K_L.gguf").as_deref(),
+            Some("Q6_K_L")
+        );
         assert!(ms_core::scoring::quant_rank("NVFP4") >= 40);
         assert!(ms_core::scoring::quant_rank("Q4_K") >= 40);
 
@@ -2559,7 +2738,8 @@ mod tests {
         // 2. Resume test: corrupt chunk 2 in .part and mark chunks {0,1,3,4} done in .part.done;
         //    only 1 HTTP Range request should be made to repair chunk 2!
         let f = OpenOptions::new().write(true).open(&part_path).unwrap();
-        f.write_all_at(&vec![0u8; 64 * 1024], 2 * 64 * 1024).unwrap();
+        f.write_all_at(&vec![0u8; 64 * 1024], 2 * 64 * 1024)
+            .unwrap();
         drop(f);
         let partial_state = ChunkDoneState {
             total_len: payload.len() as u64,

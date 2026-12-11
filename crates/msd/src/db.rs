@@ -740,14 +740,27 @@ mod tests {
         assert_eq!(cfgs[0].quantization.as_deref(), Some("Q4_K_M"));
 
         // Bug #3 repro: re-enqueuing a previously dropped/error config must transition it back to Queued
-        db.update_config_status("c1".into(), ConfigStatus::Dropped, None, Some("user dropped".into()))
-            .await
-            .unwrap();
+        db.update_config_status(
+            "c1".into(),
+            ConfigStatus::Dropped,
+            None,
+            Some("user dropped".into()),
+        )
+        .await
+        .unwrap();
         let mut requeued = cfgs[0].clone();
         requeued.status = ConfigStatus::Queued;
         requeued.skip_or_fail_reason = None;
         db.upsert_config(requeued).await.unwrap();
-        let after = db.read(|c| db_ro::get_config(c, "c1")).await.unwrap().unwrap();
-        assert_eq!(after.status, ConfigStatus::Queued, "re-added dropped config must re-queue");
+        let after = db
+            .read(|c| db_ro::get_config(c, "c1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            after.status,
+            ConfigStatus::Queued,
+            "re-added dropped config must re-queue"
+        );
     }
 }

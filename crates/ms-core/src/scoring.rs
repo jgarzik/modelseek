@@ -167,7 +167,8 @@ pub fn score_configs(
                     if mean_pass >= 0.5 {
                         l1_passed_tasks += 1;
                     }
-                    l1_failed_runs += truns.iter().filter(|r| r.passed != Some(true)).count() as u32;
+                    l1_failed_runs +=
+                        truns.iter().filter(|r| r.passed != Some(true)).count() as u32;
                 }
                 TaskLevel::L2 => {
                     l2_attempted += 1;
@@ -202,9 +203,10 @@ pub fn score_configs(
 
         for r in cfg_runs {
             if let Some(w) = r.wall_secs
-                && w > 0.0 {
-                    total_wall_secs += w;
-                }
+                && w > 0.0
+            {
+                total_wall_secs += w;
+            }
             if r.passed == Some(true) {
                 total_success_runs += 1;
                 if let Some(task) = task_map.get(r.task_id.as_str()) {
@@ -447,7 +449,10 @@ pub fn quant_rank(q: &str) -> u32 {
     }
 }
 
-pub fn build_quant_cliff_reports(model_query: &str, all_scores: &[ConfigScore]) -> Vec<QuantCliffReport> {
+pub fn build_quant_cliff_reports(
+    model_query: &str,
+    all_scores: &[ConfigScore],
+) -> Vec<QuantCliffReport> {
     let q_lower = model_query.to_ascii_lowercase();
     let mut by_group: HashMap<(String, HardwareTarget), Vec<&ConfigScore>> = HashMap::new();
     for s in all_scores {
@@ -476,19 +481,23 @@ pub fn build_quant_cliff_reports(model_query: &str, all_scores: &[ConfigScore]) 
                 flags.push("L1_FAIL");
             }
             if let Some(best_acc) = prev_best_acc
-                && best_acc - s.weighted_score_norm >= 0.15 {
-                    flags.push("ACC_CLIFF");
-                }
+                && best_acc - s.weighted_score_norm >= 0.15
+            {
+                flags.push("ACC_CLIFF");
+            }
             if let (Some(best_tool), Some(cur_tool)) = (prev_best_tool, s.tool_call_validity_rate)
-                && best_tool - cur_tool >= 0.10 {
-                    flags.push("TOOL_CLIFF");
-                }
+                && best_tool - cur_tool >= 0.10
+            {
+                flags.push("TOOL_CLIFF");
+            }
             if let (Some(best_tps), Some(cur_tps)) = (prev_best_tps, s.tokens_per_success)
-                && cur_tps >= best_tps * 1.35 {
-                    flags.push("TOKEN_BLOAT");
-                }
+                && cur_tps >= best_tps * 1.35
+            {
+                flags.push("TOKEN_BLOAT");
+            }
 
-            prev_best_acc = Some(prev_best_acc.map_or(s.weighted_score_norm, |v| v.max(s.weighted_score_norm)));
+            prev_best_acc =
+                Some(prev_best_acc.map_or(s.weighted_score_norm, |v| v.max(s.weighted_score_norm)));
             if let Some(cur_tool) = s.tool_call_validity_rate {
                 prev_best_tool = Some(prev_best_tool.map_or(cur_tool, |v| v.max(cur_tool)));
             }
@@ -519,7 +528,11 @@ pub fn build_quant_cliff_reports(model_query: &str, all_scores: &[ConfigScore]) 
             rows,
         });
     }
-    reports.sort_by(|a, b| a.model_id.cmp(&b.model_id).then_with(|| a.device.cmp(&b.device)));
+    reports.sort_by(|a, b| {
+        a.model_id
+            .cmp(&b.model_id)
+            .then_with(|| a.device.cmp(&b.device))
+    });
     reports
 }
 
@@ -574,7 +587,14 @@ mod tests {
         }
     }
 
-    fn mk_run(cfg: &str, task: &str, passed: bool, decode: f64, wall: f64, out_toks: u64) -> RunRecord {
+    fn mk_run(
+        cfg: &str,
+        task: &str,
+        passed: bool,
+        decode: f64,
+        wall: f64,
+        out_toks: u64,
+    ) -> RunRecord {
         RunRecord {
             id: format!("{cfg}-{task}"),
             config_id: cfg.into(),
@@ -675,7 +695,11 @@ mod tests {
         all.extend(disq.clone());
         let reports = build_quant_cliff_reports("Qwen3-Coder", &all);
         assert_eq!(reports.len(), 1);
-        let q4 = reports[0].rows.iter().find(|r| r.quantization == "Q4_K_M").unwrap();
+        let q4 = reports[0]
+            .rows
+            .iter()
+            .find(|r| r.quantization == "Q4_K_M")
+            .unwrap();
         assert!(q4.cliff_flag.as_deref().unwrap_or("").contains("ACC_CLIFF"));
     }
 }

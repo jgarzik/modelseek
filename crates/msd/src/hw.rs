@@ -60,8 +60,7 @@ pub fn compute_storage_budget(
     const HARD_MIN_RESERVE: u64 = 15 * GIB;
     const AUTO_CACHE_CAP: u64 = 200 * GIB;
 
-    let pct_floor = ((fs_total_bytes as u128)
-        .saturating_mul(cfg.min_free_disk_pct.min(50) as u128)
+    let pct_floor = ((fs_total_bytes as u128).saturating_mul(cfg.min_free_disk_pct.min(50) as u128)
         / 100) as u64;
     let min_free_bytes = pct_floor
         .max(cfg.min_free_disk_gb.saturating_mul(GIB))
@@ -123,7 +122,10 @@ pub fn check_docker_root_headroom(profile: &HardwareProfile, cfg: &MsConfig) -> 
             bail!(
                 "Docker root '{}' has only {:.2} GiB free (minimum required: {} GiB). \
                  Run `sudo ./scripts/relocate-docker-to-home.sh` to move Docker onto /home.",
-                profile.docker_root_dir.as_deref().unwrap_or("/var/lib/docker"),
+                profile
+                    .docker_root_dir
+                    .as_deref()
+                    .unwrap_or("/var/lib/docker"),
                 free as f64 / GIB as f64,
                 cfg.min_docker_free_gb
             );
@@ -296,12 +298,13 @@ fn read_cpu_model() -> Option<String> {
     let raw = fs::read_to_string("/proc/cpuinfo").ok()?;
     for line in raw.lines() {
         if let Some(rest) = line.strip_prefix("model name")
-            && let Some((_, val)) = rest.split_once(':') {
-                let s = val.trim();
-                if !s.is_empty() {
-                    return Some(s.to_string());
-                }
+            && let Some((_, val)) = rest.split_once(':')
+        {
+            let s = val.trim();
+            if !s.is_empty() {
+                return Some(s.to_string());
             }
+        }
     }
     None
 }
@@ -334,16 +337,17 @@ async fn probe_docker_info() -> (Option<String>, bool) {
 
 fn probe_nvidia() -> Option<(String, u64, String)> {
     if let Ok(nvml) = nvml_wrapper::Nvml::init()
-        && let Ok(dev) = nvml.device_by_index(0) {
-            let name = dev.name().unwrap_or_else(|_| "NVIDIA GPU".to_string());
-            let mem = dev.memory_info().map(|m| m.total).unwrap_or(0);
-            let drv = nvml
-                .sys_driver_version()
-                .unwrap_or_else(|_| "unknown".to_string());
-            if mem > 0 {
-                return Some((name, mem, drv));
-            }
+        && let Ok(dev) = nvml.device_by_index(0)
+    {
+        let name = dev.name().unwrap_or_else(|_| "NVIDIA GPU".to_string());
+        let mem = dev.memory_info().map(|m| m.total).unwrap_or(0);
+        let drv = nvml
+            .sys_driver_version()
+            .unwrap_or_else(|_| "unknown".to_string());
+        if mem > 0 {
+            return Some((name, mem, drv));
         }
+    }
     // Fallback to nvidia-smi CLI
     let out = Command::new("nvidia-smi")
         .args([
@@ -457,7 +461,8 @@ pub fn evaluate_hybrid_feasibility(
     }
 
     // Combined VRAM + host RAM budget leaving OS/sandbox/build headroom.
-    let budget_bytes = ((dev.memory_bytes as f64 * 0.85) + (profile.ram_bytes as f64 * 0.80)) as u64;
+    let budget_bytes =
+        ((dev.memory_bytes as f64 * 0.85) + (profile.ram_bytes as f64 * 0.80)) as u64;
     evaluate_with_budget(
         budget_bytes,
         "skipped:hybrid_oom",
@@ -690,7 +695,13 @@ mod tests {
             "q8_0",
         );
         assert!(
-            matches!(f_q4_nv, Feasibility::Feasible { context_size: 131_072..=262_144, .. }),
+            matches!(
+                f_q4_nv,
+                Feasibility::Feasible {
+                    context_size: 131_072..=262_144,
+                    ..
+                }
+            ),
             "expected >=128K fit on 32 GiB GPU, got {f_q4_nv:?}"
         );
 
@@ -704,7 +715,9 @@ mod tests {
             &cfg,
             "q8_0",
         );
-        assert!(matches!(f_q8_nv, Feasibility::Skipped { ref reason } if reason.starts_with("skipped:vram_oom")));
+        assert!(
+            matches!(f_q8_nv, Feasibility::Skipped { ref reason } if reason.starts_with("skipped:vram_oom"))
+        );
 
         // Q8_0 fits on CPU & Intel iGPU (64 GiB RAM) at 256K
         let f_q8_cpu = evaluate_feasibility(
@@ -716,7 +729,13 @@ mod tests {
             &cfg,
             "q8_0",
         );
-        assert!(matches!(f_q8_cpu, Feasibility::Feasible { context_size: 262_144, .. }));
+        assert!(matches!(
+            f_q8_cpu,
+            Feasibility::Feasible {
+                context_size: 262_144,
+                ..
+            }
+        ));
 
         // NPU is skipped in MVP
         let f_npu = evaluate_feasibility(
@@ -728,7 +747,9 @@ mod tests {
             &cfg,
             "q8_0",
         );
-        assert!(matches!(f_npu, Feasibility::Skipped { ref reason } if reason == "skipped:unsupported_backend_device"));
+        assert!(
+            matches!(f_npu, Feasibility::Skipped { ref reason } if reason == "skipped:unsupported_backend_device")
+        );
     }
 
     #[test]
@@ -758,7 +779,13 @@ mod tests {
             "q8_0",
         );
         assert!(
-            matches!(f_hybrid_attn, Feasibility::Feasible { context_size: 262_144, .. }),
+            matches!(
+                f_hybrid_attn,
+                Feasibility::Feasible {
+                    context_size: 262_144,
+                    ..
+                }
+            ),
             "expected 256K full-GPU fit for hybrid-attention model, got {f_hybrid_attn:?}"
         );
 
@@ -809,7 +836,13 @@ mod tests {
             "q8_0",
         );
         assert!(
-            matches!(f_hyb, Feasibility::Feasible { context_size: 262_144, .. }),
+            matches!(
+                f_hyb,
+                Feasibility::Feasible {
+                    context_size: 262_144,
+                    ..
+                }
+            ),
             "expected 256K hybrid offload fit, got {f_hyb:?}"
         );
     }

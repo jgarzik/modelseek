@@ -23,10 +23,7 @@ pub struct TelemetrySamplerHandle {
 }
 
 impl TelemetrySamplerHandle {
-    pub fn start(
-        docker: Option<Docker>,
-        inference_container_id: Option<String>,
-    ) -> Self {
+    pub fn start(docker: Option<Docker>, inference_container_id: Option<String>) -> Self {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = stop.clone();
 
@@ -59,22 +56,24 @@ impl TelemetrySamplerHandle {
                 }
 
                 if let Some(ref nv) = nvml
-                    && let Ok(dev) = nv.device_by_index(0) {
-                        if let Ok(mem) = dev.memory_info() {
-                            let vgib = mem.used as f64 / GIB;
-                            peak_vram = Some(peak_vram.map_or(vgib, |cur| cur.max(vgib)));
-                        }
-                        if let Ok(mw) = dev.power_usage() {
-                            gpu_energy_wh += (mw as f64 / 1000.0) * dt_hours;
-                            has_gpu_energy = true;
-                        }
+                    && let Ok(dev) = nv.device_by_index(0)
+                {
+                    if let Ok(mem) = dev.memory_info() {
+                        let vgib = mem.used as f64 / GIB;
+                        peak_vram = Some(peak_vram.map_or(vgib, |cur| cur.max(vgib)));
                     }
+                    if let Ok(mw) = dev.power_usage() {
+                        gpu_energy_wh += (mw as f64 / 1000.0) * dt_hours;
+                        has_gpu_energy = true;
+                    }
+                }
 
                 if let (Some(d), Some(cid)) = (&docker, &inference_container_id)
-                    && let Some(rss_bytes) = sample_container_rss(d, cid).await {
-                        let rgib = rss_bytes as f64 / GIB;
-                        peak_inf_rss = Some(peak_inf_rss.map_or(rgib, |cur| cur.max(rgib)));
-                    }
+                    && let Some(rss_bytes) = sample_container_rss(d, cid).await
+                {
+                    let rgib = rss_bytes as f64 / GIB;
+                    peak_inf_rss = Some(peak_inf_rss.map_or(rgib, |cur| cur.max(rgib)));
+                }
 
                 if stop_bg.load(Ordering::Relaxed) {
                     break;
@@ -202,9 +201,10 @@ pub async fn wait_nvidia_vram_reclaimed(timeout: Duration) {
     while Instant::now() < deadline {
         if let Ok(dev) = nvml.device_by_index(0)
             && let Ok(m) = dev.memory_info()
-                && m.used <= 2 * 1024 * 1024 * 1024 {
-                    return;
-                }
+            && m.used <= 2 * 1024 * 1024 * 1024
+        {
+            return;
+        }
         tokio::time::sleep(Duration::from_millis(250)).await;
     }
 }

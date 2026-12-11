@@ -255,14 +255,15 @@ async fn inspect_run(
             let config = db_ro::get_config(conn, &run.config_id)?;
             let task = db_ro::get_task(conn, &run.task_id)?;
             let requests = db_ro::list_llm_requests(conn, &run.id)?;
-            let patch_diff = run
-                .artifact_dir
-                .as_deref()
-                .and_then(|d| std::fs::read_to_string(std::path::Path::new(d).join("patch.diff")).ok());
+            let patch_diff = run.artifact_dir.as_deref().and_then(|d| {
+                std::fs::read_to_string(std::path::Path::new(d).join("patch.diff")).ok()
+            });
             let eval_log_tail = run
                 .artifact_dir
                 .as_deref()
-                .and_then(|d| read_text_plain_or_zst(&std::path::Path::new(d).join("eval.log"), Some(80)).ok())
+                .and_then(|d| {
+                    read_text_plain_or_zst(&std::path::Path::new(d).join("eval.log"), Some(80)).ok()
+                })
                 .flatten();
             Ok(Some(InspectRunResponse {
                 run,
@@ -303,7 +304,8 @@ async fn quant_cliff(
                     limit: None,
                 },
             )?;
-            let (_, mut qual, disq) = score_configs(&cfgs, &tasks, &runs, l1_min, SortMode::Accuracy);
+            let (_, mut qual, disq) =
+                score_configs(&cfgs, &tasks, &runs, l1_min, SortMode::Accuracy);
             qual.extend(disq);
             Ok(build_quant_cliff_reports(&model, &qual))
         })
@@ -328,10 +330,7 @@ async fn get_run_logs(
     st.touch_activity();
     let stream_filter = match q.stream.as_deref() {
         None | Some("all") => None,
-        Some(s) => Some(
-            LogStream::from_str(s)
-                .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?,
-        ),
+        Some(s) => Some(LogStream::from_str(s).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?),
     };
     let follow = q.follow.unwrap_or(false);
     let after_seq = q.after_seq;
@@ -374,11 +373,17 @@ async fn get_run_logs(
                         return None;
                     }
                     if let Some(sf) = stream_filter
-                        && ev.stream != sf && ev.eof_status.is_none() {
-                            return None;
-                        }
+                        && ev.stream != sf
+                        && ev.eof_status.is_none()
+                    {
+                        return None;
+                    }
                     let id = ev.seq.to_string();
-                    let event_name = if ev.eof_status.is_some() { "eof" } else { "log" };
+                    let event_name = if ev.eof_status.is_some() {
+                        "eof"
+                    } else {
+                        "log"
+                    };
                     let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
                     Some(Ok(Event::default().id(id).event(event_name).data(data)))
                 }
@@ -415,7 +420,9 @@ async fn get_config_logs(
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .unwrap_or_default();
-    Ok(Json(serde_json::json!({ "config_id": config_id, "log": text })))
+    Ok(Json(
+        serde_json::json!({ "config_id": config_id, "log": text }),
+    ))
 }
 
 async fn get_suites(State(st): State<Arc<DaemonState>>) -> Result<Json<SuitesResponse>, ApiError> {

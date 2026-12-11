@@ -348,7 +348,9 @@ async fn main() -> Result<()> {
             println!("Run `msc watch` or `msc status` to follow progress.");
         }
         Cmd::Status => {
-            let winner = load_winner_summary(&cfg, SortMode::Accuracy, None).ok().flatten();
+            let winner = load_winner_summary(&cfg, SortMode::Accuracy, None)
+                .ok()
+                .flatten();
             if client.is_daemon_running().await {
                 let st: StatusResponse = client.get_json("/v1/status").await?;
                 render::print_status(&st, winner.as_ref());
@@ -396,20 +398,19 @@ async fn main() -> Result<()> {
             if let Some(h) = hw {
                 filtered_cfgs.retain(|c| c.device == h);
             }
-            let (_, qualified, disqualified) = score_configs(
-                &filtered_cfgs,
-                &tasks,
-                &runs,
-                cfg.l1_min_pass_rate,
-                sort,
-            );
+            let (_, qualified, disqualified) =
+                score_configs(&filtered_cfgs, &tasks, &runs, cfg.l1_min_pass_rate, sort);
 
             let (target_cfg, scored_opt) = if let Some(ref cid) = config_id {
                 let found = all_cfgs
                     .iter()
                     .find(|c| c.id == *cid || c.id.starts_with(cid.as_str()))
                     .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("config '{cid}' not found (run `msc leaderboard --ids` to list IDs)"))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "config '{cid}' not found (run `msc leaderboard --ids` to list IDs)"
+                        )
+                    })?;
                 let sc = qualified
                     .iter()
                     .chain(disqualified.iter())
@@ -425,12 +426,16 @@ async fn main() -> Result<()> {
                 let found = all_cfgs
                     .into_iter()
                     .find(|c| c.id == champ.config_id)
-                    .ok_or_else(|| anyhow::anyhow!("winning config {} missing from DB", champ.config_id))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("winning config {} missing from DB", champ.config_id)
+                    })?;
                 (found, Some(champ))
             };
 
-            let artifact = db_ro::get_artifact(&conn, &target_cfg.artifact_id)?
-                .ok_or_else(|| anyhow::anyhow!("artifact {} missing from DB", target_cfg.artifact_id))?;
+            let artifact =
+                db_ro::get_artifact(&conn, &target_cfg.artifact_id)?.ok_or_else(|| {
+                    anyhow::anyhow!("artifact {} missing from DB", target_cfg.artifact_id)
+                })?;
             let hw_profile = db_ro::get_latest_hw_profile(&conn)?;
             let opts = export::ExportOptions {
                 port,
@@ -456,7 +461,9 @@ async fn main() -> Result<()> {
             if !client.is_daemon_running().await {
                 if !wait {
                     let st = offline_status(&cfg)?;
-                    let winner = load_winner_summary(&cfg, SortMode::Accuracy, None).ok().flatten();
+                    let winner = load_winner_summary(&cfg, SortMode::Accuracy, None)
+                        .ok()
+                        .flatten();
                     render::print_status(&st, winner.as_ref());
                     if winner.is_some() {
                         render::print_completion_banner(winner.as_ref());
@@ -475,7 +482,9 @@ async fn main() -> Result<()> {
                 if stay_attached {
                     println!("Watching msd live events (Ctrl+C to detach)...");
                 } else {
-                    println!("Watching msd live events (Ctrl+C to detach; exits automatically when queue drains)...");
+                    println!(
+                        "Watching msd live events (Ctrl+C to detach; exits automatically when queue drains)..."
+                    );
                 }
 
                 let sse_res = client
@@ -557,14 +566,18 @@ async fn main() -> Result<()> {
                     .unwrap_or(true);
 
                 if (saw_idle_transition || saw_snapshot_idle) && drained {
-                    let winner = load_winner_summary(&cfg, SortMode::Accuracy, None).ok().flatten();
+                    let winner = load_winner_summary(&cfg, SortMode::Accuracy, None)
+                        .ok()
+                        .flatten();
                     render::print_completion_banner(winner.as_ref());
                     if !stay_attached {
                         return Ok(());
                     }
                 } else if !client.is_daemon_running().await {
                     // Clean SSE EOF because daemon idled out and shut down
-                    let winner = load_winner_summary(&cfg, SortMode::Accuracy, None).ok().flatten();
+                    let winner = load_winner_summary(&cfg, SortMode::Accuracy, None)
+                        .ok()
+                        .flatten();
                     render::print_completion_banner(winner.as_ref());
                     return Ok(());
                 } else if !stay_attached && (saw_idle_transition || saw_snapshot_idle) && !drained {
@@ -717,7 +730,11 @@ async fn main() -> Result<()> {
                 LeaderboardResponse {
                     total_suite_weight,
                     qualified,
-                    disqualified: if show_disqualified { disqualified } else { vec![] },
+                    disqualified: if show_disqualified {
+                        disqualified
+                    } else {
+                        vec![]
+                    },
                 }
             } else {
                 LeaderboardResponse {
@@ -778,10 +795,9 @@ async fn main() -> Result<()> {
                 let config = db_ro::get_config(&conn, &run.config_id)?;
                 let task = db_ro::get_task(&conn, &run.task_id)?;
                 let requests = db_ro::list_llm_requests(&conn, &run.id)?;
-                let patch_diff = run
-                    .artifact_dir
-                    .as_deref()
-                    .and_then(|d| std::fs::read_to_string(std::path::Path::new(d).join("patch.diff")).ok());
+                let patch_diff = run.artifact_dir.as_deref().and_then(|d| {
+                    std::fs::read_to_string(std::path::Path::new(d).join("patch.diff")).ok()
+                });
                 let eval_log_tail = run
                     .artifact_dir
                     .as_deref()
@@ -867,7 +883,8 @@ async fn main() -> Result<()> {
                 } else {
                     Some(LogStream::from_str(&stream).map_err(|e| anyhow::anyhow!(e))?)
                 };
-                let events = read_run_log_events(&cfg.runs_dir().join(&target_run), sf, None, tail)?;
+                let events =
+                    read_run_log_events(&cfg.runs_dir().join(&target_run), sf, None, tail)?;
                 for ev in &events {
                     render::print_log_event(ev, raw);
                 }
@@ -893,8 +910,13 @@ async fn main() -> Result<()> {
                             limit: None,
                         },
                     )?;
-                    let (_, mut qual, disq) =
-                        score_configs(&cfgs, &tasks, &runs, cfg.l1_min_pass_rate, SortMode::Accuracy);
+                    let (_, mut qual, disq) = score_configs(
+                        &cfgs,
+                        &tasks,
+                        &runs,
+                        cfg.l1_min_pass_rate,
+                        SortMode::Accuracy,
+                    );
                     qual.extend(disq);
                     QuantCliffResponse {
                         reports: build_quant_cliff_reports(&model, &qual),
@@ -1073,7 +1095,13 @@ fn offline_status(cfg: &MsConfig) -> Result<StatusResponse> {
             limit: None,
         },
     )?;
-    let (_, qualified, _) = score_configs(&cfgs, &tasks, &runs, cfg.l1_min_pass_rate, SortMode::Accuracy);
+    let (_, qualified, _) = score_configs(
+        &cfgs,
+        &tasks,
+        &runs,
+        cfg.l1_min_pass_rate,
+        SortMode::Accuracy,
+    );
     Ok(StatusResponse {
         daemon_running: false,
         snapshot: None,

@@ -102,15 +102,27 @@ pub async fn run_sandbox(
     // Optional pre-clock setup.sh inside isolated container
     let setup_script = fixture_dir.join("setup.sh");
     if setup_script.exists() {
-        run_setup_script(docker, &image, run_id, &setup_script, &repo_dir, &tmp_dir, &home_dir, &vol_dir)
-            .await?;
+        run_setup_script(
+            docker,
+            &image,
+            run_id,
+            &setup_script,
+            &repo_dir,
+            &tmp_dir,
+            &home_dir,
+            &vol_dir,
+        )
+        .await?;
     }
 
     let mut binds = vec![
         format!("{}:/workspace:rw", repo_dir.display()),
         format!("{}:/tmp:rw", tmp_dir.display()),
         format!("{}:/home/agent:rw", home_dir.display()),
-        format!("{}:/home/agent/.config/opencode/opencode.json:ro", oc_cfg_path.display()),
+        format!(
+            "{}:/home/agent/.config/opencode/opencode.json:ro",
+            oc_cfg_path.display()
+        ),
         format!("{}:/run/ms/prompt.md:ro", prompt_path.display()),
         format!("{}:/run/ms/sock:rw", proxy_sock_dir.display()),
     ];
@@ -200,9 +212,13 @@ pub async fn run_sandbox(
                         }
                         if (line.contains("compaction") || line.contains("compact"))
                             && let Ok(v) = serde_json::from_str::<serde_json::Value>(line)
-                                && v.get("type").and_then(|t| t.as_str()).map(|t| t.contains("compact")).unwrap_or(false) {
-                                    cc_bg.fetch_add(1, Ordering::Relaxed);
-                                }
+                            && v.get("type")
+                                .and_then(|t| t.as_str())
+                                .map(|t| t.contains("compact"))
+                                .unwrap_or(false)
+                        {
+                            cc_bg.fetch_add(1, Ordering::Relaxed);
+                        }
                         if (line.contains("\"edit\"") || line.contains("patch"))
                             && (line.contains("\"error\"") || line.contains("not found in content"))
                         {
@@ -304,7 +320,10 @@ async fn run_setup_script(
         role: "sandbox-setup".to_string(),
         image: image.to_string(),
         entrypoint: Some(vec!["/bin/sh".to_string()]),
-        cmd: Some(vec!["/run/ms/setup.sh".to_string(), "/workspace".to_string()]),
+        cmd: Some(vec![
+            "/run/ms/setup.sh".to_string(),
+            "/workspace".to_string(),
+        ]),
         env: vec![
             "CARGO_NET_OFFLINE=true".to_string(),
             "CARGO_TARGET_DIR=/tmp/cargo-target".to_string(),
@@ -458,11 +477,7 @@ mod tests {
             "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
         )
         .unwrap();
-        fs::write(
-            fixture.join("repo/src/lib.rs"),
-            "pub fn f() -> i32 { 1 }\n",
-        )
-        .unwrap();
+        fs::write(fixture.join("repo/src/lib.rs"), "pub fn f() -> i32 { 1 }\n").unwrap();
 
         let sand_repo = tmp.path().join("sand_repo");
         materialize_clean_repo(&fixture, &sand_repo).unwrap();
@@ -470,11 +485,22 @@ mod tests {
         // Simulate agent editing src/lib.rs AND compiling a scratch ELF binary + generating Cargo.lock
         fs::write(sand_repo.join("src/lib.rs"), "pub fn f() -> i32 { 42 }\n").unwrap();
         fs::write(sand_repo.join("Cargo.lock"), "# generated lock\n").unwrap();
-        fs::write(sand_repo.join("scratch_bin"), b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00binary_payload").unwrap();
+        fs::write(
+            sand_repo.join("scratch_bin"),
+            b"\x7fELF\x02\x01\x01\x00\x00\x00\x00\x00binary_payload",
+        )
+        .unwrap();
 
         let (patch, files) = extract_git_patch(&sand_repo).unwrap();
-        assert_eq!(files, vec!["src/lib.rs"], "scratch binaries and Cargo.lock must be excluded from patch");
-        assert!(!patch.contains("Binary files"), "patch must not contain non-applicable binary diff lines");
+        assert_eq!(
+            files,
+            vec!["src/lib.rs"],
+            "scratch binaries and Cargo.lock must be excluded from patch"
+        );
+        assert!(
+            !patch.contains("Binary files"),
+            "patch must not contain non-applicable binary diff lines"
+        );
 
         // Verify evaluator can cleanly apply the extracted patch to a fresh repo
         let eval_repo = tmp.path().join("eval_repo");
@@ -494,7 +520,12 @@ mod tests {
             eprintln!("skipping docker test: docker unavailable");
             return;
         };
-        if docker.raw().inspect_image("modelseek/sandbox-dev:v1").await.is_err() {
+        if docker
+            .raw()
+            .inspect_image("modelseek/sandbox-dev:v1")
+            .await
+            .is_err()
+        {
             eprintln!("skipping docker test: modelseek/sandbox-dev:v1 not built");
             return;
         }
@@ -685,7 +716,8 @@ mod tests {
 
         let cfg = MsConfig::default();
         let hub = Arc::new(RunLogHub::default());
-        let lw = RunLogWriter::create("e2e-1".into(), run_dir.clone(), 64 * 1024 * 1024, hub).unwrap();
+        let lw =
+            RunLogWriter::create("e2e-1".into(), run_dir.clone(), 64 * 1024 * 1024, hub).unwrap();
 
         let sand = run_sandbox(
             &docker,
@@ -709,8 +741,16 @@ mod tests {
         .unwrap();
 
         let proxy_sum = proxy.stop_and_summarize().await;
-        assert_eq!(sand.status, RunStatus::Completed, "sandbox stderr: {}", fs::read_to_string(run_dir.join("sandbox_stderr.log")).unwrap_or_default());
-        assert!(proxy_sum.total_requests >= 1, "proxy should see OpenCode requests");
+        assert_eq!(
+            sand.status,
+            RunStatus::Completed,
+            "sandbox stderr: {}",
+            fs::read_to_string(run_dir.join("sandbox_stderr.log")).unwrap_or_default()
+        );
+        assert!(
+            proxy_sum.total_requests >= 1,
+            "proxy should see OpenCode requests"
+        );
         assert!(
             sand.patch_diff.contains("a + b"),
             "patch should contain fix, got: {}\nevents:\n{}\nstderr:\n{}",
@@ -739,6 +779,9 @@ mod tests {
 
         // Verify work_dir is completely clean (zero leftover sand_*/eval_* dirs)
         let leftover: Vec<_> = fs::read_dir(&work_dir).unwrap().collect();
-        assert!(leftover.is_empty(), "work_dir should be empty after RAII teardown");
+        assert!(
+            leftover.is_empty(),
+            "work_dir should be empty after RAII teardown"
+        );
     }
 }

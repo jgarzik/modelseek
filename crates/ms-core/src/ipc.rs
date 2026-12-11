@@ -1,6 +1,6 @@
 use crate::scoring::{ConfigScore, QuantCliffReport, SortMode};
 use crate::types::{
-    ConfigRecord, ExecMode, HardwareProfile, HardwareTarget, LlmRequestRecord, LiveSnapshot,
+    ConfigRecord, ExecMode, HardwareProfile, HardwareTarget, LiveSnapshot, LlmRequestRecord,
     ModelRecord, RunRecord, TaskLevel, TaskRecord,
 };
 use serde::{Deserialize, Serialize};

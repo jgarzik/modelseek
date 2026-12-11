@@ -284,7 +284,9 @@ pub fn print_completion_banner(winner: Option<&WinnerSummary>) {
     println!("=== Qualification Complete ===");
     match winner {
         Some(w) => print_winner(w, "text"),
-        None => println!("All queued work finished, but no configurations passed the L1 gate. Run `msc leaderboard` to inspect results."),
+        None => println!(
+            "All queued work finished, but no configurations passed the L1 gate. Run `msc leaderboard` to inspect results."
+        ),
     }
 }
 
@@ -352,7 +354,9 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool)
             return;
         }
         "csv" => {
-            println!("rank,pareto,config_id,model,quant,device,ctx,l1,l2,l3,w_score_pct,decode_tok_s,prefill_tok_s,pts_per_hr,mem_gib,qualified");
+            println!(
+                "rank,pareto,config_id,model,quant,device,ctx,l1,l2,l3,w_score_pct,decode_tok_s,prefill_tok_s,pts_per_hr,mem_gib,qualified"
+            );
             for (idx, s) in lb.qualified.iter().enumerate() {
                 let mem = s.peak_vram_gib.or(s.peak_ram_gib).unwrap_or(0.0);
                 println!(
@@ -402,8 +406,12 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool)
             return;
         }
         "md" | "markdown" => {
-            println!("| RANK | PARETO | CONFIG | CTX | L1 | L2 | L3 | W-SCORE | DEC t/s | PRE t/s | PTS/HR | MEM |");
-            println!("| ---: | :---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |");
+            println!(
+                "| RANK | PARETO | CONFIG | CTX | L1 | L2 | L3 | W-SCORE | DEC t/s | PRE t/s | PTS/HR | MEM |"
+            );
+            println!(
+                "| ---: | :---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+            );
             for (idx, s) in lb.qualified.iter().enumerate() {
                 let star = if s.is_pareto { "★" } else { "" };
                 let mem = s
@@ -421,8 +429,16 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool)
                     s.context_size / 1024,
                     s.l1_passed,
                     s.l1_total,
-                    if s.l2_attempted > 0 { format!("{}/{}", s.l2_passed, s.l2_total) } else { "---".into() },
-                    if s.l3_attempted > 0 { format!("{}/{}", s.l3_passed, s.l3_total) } else { "---".into() },
+                    if s.l2_attempted > 0 {
+                        format!("{}/{}", s.l2_passed, s.l2_total)
+                    } else {
+                        "---".into()
+                    },
+                    if s.l3_attempted > 0 {
+                        format!("{}/{}", s.l3_passed, s.l3_total)
+                    } else {
+                        "---".into()
+                    },
                     s.weighted_score_norm * 100.0,
                     if s.in_progress { "*" } else { "" },
                     s.decode_tok_s,
@@ -547,7 +563,12 @@ pub fn print_runs(runs: &[RunRecord]) {
 
 pub fn print_inspect(resp: &InspectRunResponse) {
     let r = &resp.run;
-    println!("Run: {} | Status: {} | Passed: {:?}", r.id, r.status.as_str(), r.passed);
+    println!(
+        "Run: {} | Status: {} | Passed: {:?}",
+        r.id,
+        r.status.as_str(),
+        r.passed
+    );
     if let Some(ref c) = resp.config {
         println!(
             "Config: {} | {} {} @ {} | ctx={} | kv={} | backend={}",
@@ -607,34 +628,56 @@ pub fn print_inspect(resp: &InspectRunResponse) {
         for q in &resp.requests {
             t.add_row(vec![
                 q.seq_idx.to_string(),
-                q.http_status.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                q.ttft_ms.map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into()),
-                q.duration_ms.map(|v| format!("{v:.0}")).unwrap_or_else(|| "-".into()),
-                q.prompt_tokens.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                q.completion_tokens.map(|v| v.to_string()).unwrap_or_else(|| "-".into()),
-                q.prefill_tok_s.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into()),
-                q.decode_tok_s.map(|v| format!("{v:.1}")).unwrap_or_else(|| "-".into()),
-                q.tool_calls_count.map(|v| v.to_string()).unwrap_or_else(|| "0".into()),
-                if q.malformed_tool_call { "YES".into() } else { "".into() },
+                q.http_status
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                q.ttft_ms
+                    .map(|v| format!("{v:.0}"))
+                    .unwrap_or_else(|| "-".into()),
+                q.duration_ms
+                    .map(|v| format!("{v:.0}"))
+                    .unwrap_or_else(|| "-".into()),
+                q.prompt_tokens
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                q.completion_tokens
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                q.prefill_tok_s
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_else(|| "-".into()),
+                q.decode_tok_s
+                    .map(|v| format!("{v:.1}"))
+                    .unwrap_or_else(|| "-".into()),
+                q.tool_calls_count
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "0".into()),
+                if q.malformed_tool_call {
+                    "YES".into()
+                } else {
+                    "".into()
+                },
             ]);
         }
         println!("{t}");
     }
 
     if let Some(ref diff) = resp.patch_diff
-        && !diff.trim().is_empty() {
-            println!("\nPatch Diff ({} bytes):", diff.len());
-            for line in diff.lines().take(60) {
-                println!("  {line}");
-            }
+        && !diff.trim().is_empty()
+    {
+        println!("\nPatch Diff ({} bytes):", diff.len());
+        for line in diff.lines().take(60) {
+            println!("  {line}");
         }
+    }
     if let Some(ref eval_log) = resp.eval_log_tail
-        && !eval_log.trim().is_empty() {
-            println!("\nEvaluator Output (tail):");
-            for line in eval_log.lines().take(40) {
-                println!("  {line}");
-            }
+        && !eval_log.trim().is_empty()
+    {
+        println!("\nEvaluator Output (tail):");
+        for line in eval_log.lines().take(40) {
+            println!("  {line}");
         }
+    }
 }
 
 pub fn print_quant_cliff(resp: &QuantCliffResponse) {
@@ -643,17 +686,31 @@ pub fn print_quant_cliff(resp: &QuantCliffResponse) {
         return;
     }
     for rep in &resp.reports {
-        println!("\n=== Quantization Cliff: {} @ {} ===", rep.model_id, rep.device);
+        println!(
+            "\n=== Quantization Cliff: {} @ {} ===",
+            rep.model_id, rep.device
+        );
         let mut t = Table::new();
         t.load_preset(UTF8_FULL_CONDENSED);
         t.set_header(vec![
-            "QUANT", "L1", "W-SCORE", "ATTEMPTED", "TOOL_OK", "DEC t/s", "TOK/SUCC", "PTS/HR",
+            "QUANT",
+            "L1",
+            "W-SCORE",
+            "ATTEMPTED",
+            "TOOL_OK",
+            "DEC t/s",
+            "TOK/SUCC",
+            "PTS/HR",
             "CLIFF",
         ]);
         for r in &rep.rows {
             t.add_row(vec![
                 r.quantization.clone(),
-                if r.l1_gate_passed { "PASS".into() } else { "FAIL".into() },
+                if r.l1_gate_passed {
+                    "PASS".into()
+                } else {
+                    "FAIL".into()
+                },
                 format!("{:.1}%", r.weighted_score_norm * 100.0),
                 format!("{:.1}%", r.attempted_weighted_pass_rate * 100.0),
                 r.tool_call_validity_rate

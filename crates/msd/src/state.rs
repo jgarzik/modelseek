@@ -104,10 +104,9 @@ impl DaemonState {
     pub fn set_phase(&self, phase: ActivePhase) {
         let now = Utc::now().timestamp_millis();
         self.update_live_phase(phase.clone());
-        let _ = self.events_tx.send(DaemonEvent::PhaseChanged {
-            ts_ms: now,
-            phase,
-        });
+        let _ = self
+            .events_tx
+            .send(DaemonEvent::PhaseChanged { ts_ms: now, phase });
     }
 
     pub fn current_snapshot(&self) -> LiveSnapshot {
@@ -116,8 +115,9 @@ impl DaemonState {
 
     pub fn active_run_id(&self) -> Option<String> {
         match &self.snapshot_rx.borrow().phase {
-            ActivePhase::RunningSandbox { run_id, .. }
-            | ActivePhase::Evaluating { run_id, .. } => Some(run_id.clone()),
+            ActivePhase::RunningSandbox { run_id, .. } | ActivePhase::Evaluating { run_id, .. } => {
+                Some(run_id.clone())
+            }
             _ => None,
         }
     }

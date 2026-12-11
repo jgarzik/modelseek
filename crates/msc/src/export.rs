@@ -265,7 +265,9 @@ pub fn render_dockerfile(
         );
         out.push_str("#    add `-e HF_TOKEN=\"$HF_TOKEN\"` if the repository is gated)\n");
     }
-    out.push_str("# Note: qualified with --parallel 1; increasing --parallel scales KV VRAM linearly.\n");
+    out.push_str(
+        "# Note: qualified with --parallel 1; increasing --parallel scales KV VRAM linearly.\n",
+    );
     out.push_str("# Verify:\n");
     out.push_str(&format!("#   curl http://127.0.0.1:{port}/v1/models\n\n"));
 

@@ -88,10 +88,8 @@ impl RunningInference {
         docker.ensure_image(&image, hw_profile, cfg).await?;
 
         let host_port = pick_free_loopback_port()?;
-        let work_guard = WorkDirGuard::create(
-            cfg.work_dir()
-                .join(format!("inf_{}", config_rec.id)),
-        )?;
+        let work_guard =
+            WorkDirGuard::create(cfg.work_dir().join(format!("inf_{}", config_rec.id)))?;
         let tmp_dir = work_guard.path().join("tmp");
         let vol_dir = work_guard.path().join("vols");
         fs::create_dir_all(&tmp_dir)?;
@@ -148,9 +146,10 @@ impl RunningInference {
                         }
                     }
                     if let Ok(guard) = run_log_bg.lock()
-                        && let Some(ref lw) = *guard {
-                            lw.append(LogStream::Inference, line);
-                        }
+                        && let Some(ref lw) = *guard
+                    {
+                        lw.append(LogStream::Inference, line);
+                    }
                 }
                 let _ = inf_file.flush();
             }
@@ -199,7 +198,9 @@ impl RunningInference {
 
     pub async fn stop(mut self, docker: &DockerCtl, compress_log: bool) {
         self.attach_run_log(None);
-        docker.stop_and_remove_container(&self.container_id, 10).await;
+        docker
+            .stop_and_remove_container(&self.container_id, 10)
+            .await;
         if let Some(t) = self.log_task.take() {
             let _ = tokio::time::timeout(Duration::from_secs(3), t).await;
         }

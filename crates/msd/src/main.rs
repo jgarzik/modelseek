@@ -29,7 +29,11 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing::{error, info, warn};
 
 #[derive(Debug, Parser)]
-#[command(name = "msd", version, about = "ModelSeek background qualification daemon")]
+#[command(
+    name = "msd",
+    version,
+    about = "ModelSeek background qualification daemon"
+)]
 struct Args {
     /// Run detached in the background (setsid + log to data_root/logs/msd.log)
     #[arg(long)]
@@ -116,7 +120,10 @@ fn main() -> Result<()> {
         let _ = nix::unistd::setsid();
     }
 
-    init_logging(args.daemon && !args.foreground, &cfg.logs_dir().join("msd.log"))?;
+    init_logging(
+        args.daemon && !args.foreground,
+        &cfg.logs_dir().join("msd.log"),
+    )?;
 
     let _lock = acquire_instance_lock(&cfg.lock_path())?;
     fs::write(cfg.pid_path(), format!("{}\n", std::process::id()))?;
@@ -142,7 +149,10 @@ async fn run_daemon(cfg: MsConfig) -> Result<()> {
     let db = db::Db::open(cfg.db_path())?;
     let (rec_runs, rec_cfgs) = db.recover_crashed_state().await?;
     if rec_runs > 0 || rec_cfgs > 0 {
-        warn!(rec_runs, rec_cfgs, "recovered interrupted state from prior crash");
+        warn!(
+            rec_runs,
+            rec_cfgs, "recovered interrupted state from prior crash"
+        );
     }
 
     // Sweep orphaned ephemeral work directories and partial downloads from prior crash
@@ -173,9 +183,14 @@ async fn run_daemon(cfg: MsConfig) -> Result<()> {
     // Reap any orphaned Docker containers/networks from prior crashed instances
     if let Ok(docker_ctl) = docker::DockerCtl::connect(st.boot_id.clone())
         && let Ok((rc, rn)) = docker_ctl.reap_orphans().await
-            && (rc > 0 || rn > 0) {
-                warn!(containers = rc, networks = rn, "reaped orphaned modelseek docker resources");
-            }
+        && (rc > 0 || rn > 0)
+    {
+        warn!(
+            containers = rc,
+            networks = rn,
+            "reaped orphaned modelseek docker resources"
+        );
+    }
 
     // Bind Unix domain socket (chmod 0600)
     let sock_path = cfg.socket_path();
