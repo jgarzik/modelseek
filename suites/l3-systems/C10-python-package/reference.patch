@@ -1,0 +1,276 @@
+diff --git a/cadence/describe.py b/cadence/describe.py
+index 1ba9775..04b74c0 100644
+--- a/cadence/describe.py
++++ b/cadence/describe.py
+@@ -94,12 +94,27 @@ def _limit_phrase(rule):
+     return ""
+ 
+ 
++_ROLL_WORDS = {
++    "FOLLOWING": "following",
++    "PRECEDING": "preceding",
++    "MODFOLLOWING": "modified following",
++}
++
++
+ def _calendar_phrase(rule):
+     if rule.excal is None:
+         return ""
++    if rule.roll != "NONE":
++        return ", with holidays from '%s'" % rule.excal
+     return ", excluding holidays in '%s'" % rule.excal
+ 
+ 
++def _roll_phrase(rule):
++    if rule.roll == "NONE":
++        return ""
++    return ", adjusted to the %s business day" % _ROLL_WORDS[rule.roll]
++
++
+ def describe(rule):
+     """Return a one-line English description of a validated ``rule``."""
+     text = _every(rule)
+@@ -109,4 +124,5 @@ def describe(rule):
+     text += ", starting " + rule.dtstart.isoformat()
+     text += _limit_phrase(rule)
+     text += _calendar_phrase(rule)
++    text += _roll_phrase(rule)
+     return text
+diff --git a/cadence/engine.py b/cadence/engine.py
+index 9b51ce3..0902447 100644
+--- a/cadence/engine.py
++++ b/cadence/engine.py
+@@ -16,6 +16,15 @@ calendar, candidates whose date is a holiday in that calendar are dropped
+ (dropped candidates do not count towards ``COUNT``).  ``COUNT`` limits the
+ number of occurrences produced.
+ 
++Business-day adjustment (``ROLL``)
++----------------------------------
++With ``ROLL`` other than ``NONE`` occurrences falling on a weekend or on a
++holiday of the ``EXCAL`` calendar are moved to a neighbouring business day
++instead of being dropped (``FOLLOWING``, ``PRECEDING`` or ``MODFOLLOWING``).
++``DTSTART``/``UNTIL`` still apply to the nominal candidates; rolled
++occurrences that do not move past the previously emitted one are dropped,
++and ``COUNT`` counts what is emitted.
++
+ Rules without ``COUNT`` can be queried at an arbitrary point in time without
+ replaying the series from ``DTSTART``: the engine jumps straight to the
+ period containing the requested moment.
+@@ -30,6 +39,9 @@ from .validate import validate
+ #: Give up after this many consecutive periods without any candidate.
+ MAX_EMPTY_PERIODS = 5000
+ 
++#: Maximum number of days an occurrence may be moved by ``ROLL``.
++ROLL_LIMIT = 31
++
+ 
+ def _first_period(rule):
+     return rule.dtstart
+@@ -131,11 +143,44 @@ class Schedule:
+     def _excluded(self, candidate):
+         return self.calendar is not None and self.calendar.is_holiday(candidate.date())
+ 
++    def _is_business_day(self, date):
++        if date.weekday() >= 5:
++            return False
++        return self.calendar is None or not self.calendar.is_holiday(date)
++
++    def _search(self, candidate, direction):
++        for offset in range(1, ROLL_LIMIT + 1):
++            moved = candidate.add_days(direction * offset)
++            if self._is_business_day(moved.date()):
++                return moved
++        raise ScheduleError("no business day within %d days of %s"
++                            % (ROLL_LIMIT, candidate.isoformat()))
++
++    def _roll(self, candidate):
++        if self._is_business_day(candidate.date()):
++            return candidate
++        mode = self.rule.roll
++        if mode == "PRECEDING":
++            return self._search(candidate, -1)
++        moved = self._search(candidate, 1)
++        if mode == "MODFOLLOWING" and moved.month != candidate.month:
++            return self._search(candidate, -1)
++        return moved
++
+     def _occurrences_from(self, period):
++        if self.rule.roll == "NONE":
++            for candidate in self._candidates(period):
++                if self._excluded(candidate):
++                    continue
++                yield candidate
++            return
++        last = None
+         for candidate in self._candidates(period):
+-            if self._excluded(candidate):
++            rolled = self._roll(candidate)
++            if last is not None and rolled <= last:
+                 continue
+-            yield candidate
++            last = rolled
++            yield rolled
+ 
+     # -- public API --------------------------------------------------
+     def __iter__(self):
+@@ -166,6 +211,11 @@ class Schedule:
+         """Occurrences in order, beginning no later than the first one >= ``moment``."""
+         if self.rule.count is not None:
+             return iter(self)
++        if self.rule.roll != "NONE":
++            # A rolled occurrence may lie up to ROLL_LIMIT days after its
++            # nominal time, so start looking that much earlier.
++            if moment.date().ordinal() > ROLL_LIMIT + 1:
++                moment = moment.add_days(-(ROLL_LIMIT + 1))
+         return self._occurrences_from(_seek_period(self.rule, moment))
+ 
+     def next_after(self, moment):
+diff --git a/cadence/expand.py b/cadence/expand.py
+index c1ad3b9..a3b0ba5 100644
+--- a/cadence/expand.py
++++ b/cadence/expand.py
+@@ -79,7 +79,7 @@ def _expand_yearly(rule, period):
+     months = sorted(rule.bymonth) if rule.bymonth else [period.month]
+     dates = []
+     for month in months:
+-        for day in month_days(rule, period.year, month, period.day):
++        for day in month_days(rule, period.year, month, rule.dtstart.day):
+             dates.append((period.year, month, day))
+     return _at_times(rule, dates)
+ 
+@@ -88,7 +88,8 @@ def _expand_monthly(rule, period):
+     if rule.bymonth and period.month not in rule.bymonth:
+         return []
+     dates = [(period.year, period.month, day)
+-             for day in month_days(rule, period.year, period.month, period.day)]
++             for day in month_days(rule, period.year, period.month,
++                                     rule.dtstart.day)]
+     return _at_times(rule, dates)
+ 
+ 
+diff --git a/cadence/parser.py b/cadence/parser.py
+index 30aa7b7..4040e4e 100644
+--- a/cadence/parser.py
++++ b/cadence/parser.py
+@@ -93,6 +93,7 @@ KEY_TABLE = {
+     "BYMINUTE": ("byminute", _int_list),
+     "WKST": ("wkst", _weekday),
+     "EXCAL": ("excal", _calendar_name),
++    "ROLL": ("roll", _word),
+ }
+ 
+ #: rule field -> KEY
+diff --git a/cadence/rule.py b/cadence/rule.py
+index bf9668e..16e663e 100644
+--- a/cadence/rule.py
++++ b/cadence/rule.py
+@@ -22,6 +22,7 @@ FIELDS = (
+     "byminute",
+     "wkst",
+     "excal",
++    "roll",
+ )
+ 
+ #: Fields holding tuples of values.
+@@ -40,6 +41,7 @@ DEFAULTS = {
+     "byminute": (),
+     "wkst": 0,
+     "excal": None,
++    "roll": "NONE",
+ }
+ 
+ 
+@@ -49,7 +51,8 @@ class Rule:
+     ``dtstart`` and ``until`` are :class:`~cadence.civil.DateTime` values,
+     ``byday`` holds :class:`~cadence.tokens.WeekdaySpec` objects, ``wkst``
+     is a weekday index (0 = Monday) and ``excal`` names a holiday calendar
+-    whose dates are excluded from the schedule.
++    whose dates are excluded from the schedule (or, when ``roll`` is not
++    ``"NONE"``, treated as non-business days occurrences are moved off).
+     """
+ 
+     __slots__ = FIELDS
+diff --git a/cadence/serialize.py b/cadence/serialize.py
+index ba5f70b..bf35c42 100644
+--- a/cadence/serialize.py
++++ b/cadence/serialize.py
+@@ -3,7 +3,7 @@
+ ``to_string`` produces the *canonical* text form: keys appear in the order
+ of :data:`KEY_ORDER`, values that equal their defaults are omitted
+ (``INTERVAL=1``, ``WKST=MO``, empty lists, unset ``COUNT``/``UNTIL``/
+-``EXCAL``) and datetimes use the compact ``YYYYMMDDTHHMM`` form.  Parsing the
++``EXCAL``, ``ROLL=NONE``) and datetimes use the compact ``YYYYMMDDTHHMM`` form.  Parsing the
+ canonical form always yields an equal rule.
+ 
+ ``to_dict`` / ``from_dict`` convert to and from plain dictionaries suitable
+@@ -31,6 +31,7 @@ KEY_ORDER = (
+     "BYMINUTE",
+     "WKST",
+     "EXCAL",
++    "ROLL",
+ )
+ 
+ _ALWAYS = ("dtstart", "freq")
+@@ -128,6 +129,9 @@ def from_dict(data):
+         elif field == "excal":
+             _expect(isinstance(value, str), field, "expected a string")
+             values[field] = value.lower()
++        elif field == "roll":
++            _expect(isinstance(value, str), field, "expected a string")
++            values[field] = value.upper()
+         else:  # pragma: no cover - every field is handled above
+             values[field] = value
+     return Rule(**values)
+diff --git a/cadence/tokens.py b/cadence/tokens.py
+index 1fdabf7..228d8f1 100644
+--- a/cadence/tokens.py
++++ b/cadence/tokens.py
+@@ -4,6 +4,8 @@ from .errors import ParseError
+ 
+ FREQUENCIES = ("HOURLY", "DAILY", "WEEKLY", "MONTHLY", "YEARLY")
+ 
++ROLL_MODES = ("NONE", "FOLLOWING", "PRECEDING", "MODFOLLOWING")
++
+ WEEKDAY_CODES = ("MO", "TU", "WE", "TH", "FR", "SA", "SU")
+ WEEKDAY_NAMES = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday",
+                  "Saturday", "Sunday")
+diff --git a/cadence/validate.py b/cadence/validate.py
+index d03f481..bb7e0ad 100644
+--- a/cadence/validate.py
++++ b/cadence/validate.py
+@@ -7,7 +7,7 @@ fields use the textual key names (``"UNTIL"``, ``"BYDAY"`` ...).
+ """
+ 
+ from .errors import Issue, ValidationError
+-from .tokens import FREQUENCIES
++from .tokens import FREQUENCIES, ROLL_MODES
+ 
+ _RANGES = {
+     "bymonth": ("BYMONTH", 1, 12),
+@@ -82,6 +82,18 @@ def _check_combinations(rule, issues):
+         issues.append(Issue("BYDAY", "ordinals cannot be combined with BYMONTHDAY"))
+ 
+ 
++def _check_roll(rule, issues):
++    if rule.roll not in ROLL_MODES:
++        issues.append(Issue("ROLL", "unknown roll mode %r" % (rule.roll,)))
++        return
++    if rule.roll == "NONE":
++        return
++    if rule.freq == "HOURLY":
++        issues.append(Issue("ROLL", "not allowed in HOURLY rules"))
++    if len(rule.byhour) > 1 or len(rule.byminute) > 1:
++        issues.append(Issue("ROLL", "requires a single time of day"))
++
++
+ def _check_calendar(rule, registry, issues):
+     if rule.excal is not None and registry is not None and rule.excal not in registry:
+         issues.append(Issue("EXCAL", "unknown calendar %r" % rule.excal))
+@@ -98,6 +110,7 @@ def check(rule, registry=None):
+     _check_bounds(rule, issues)
+     _check_lists(rule, issues)
+     _check_combinations(rule, issues)
++    _check_roll(rule, issues)
+     _check_calendar(rule, registry, issues)
+     return issues
+ 

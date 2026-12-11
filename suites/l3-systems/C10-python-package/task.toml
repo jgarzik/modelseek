@@ -1,0 +1,6 @@
+id = "C10-python-package"
+level = "L3"
+category = "python"
+weight = 5
+timeout_secs = 1200
+allowed_paths = ["cadence/**", "tests/**"]
