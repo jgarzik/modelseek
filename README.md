@@ -202,6 +202,10 @@ Optional configuration lives at `$XDG_CONFIG_HOME/modelseek/config.toml` (`~/.co
 - `MODELSEEK_RUNTIME_DIR` — runtime socket/lock directory (default `$XDG_RUNTIME_DIR/modelseek`)
 - `MODELSEEK_ALLOW_ROOT_FS=1` — permit storing data on the `/` filesystem
 - `MODELSEEK_SUITES_DIR` — built-in suites directory (default: `suites/` next to the binaries)
+- `MODELSEEK_ENABLED_DEVICES=gpu:nvidia` — devices msd may run and download for (comma list;
+  config key `enabled_devices = ["gpu:nvidia"]`; default: all). Configs on other devices stay
+  queued, shown as "device disabled" in `msc queue`, and resume when the device is re-enabled.
+  Takes effect at the next daemon start.
 
 Independent instances (distinct `MODELSEEK_DATA_ROOT` + `MODELSEEK_RUNTIME_DIR`) can run side by
 side, e.g. a development daemon validating fixtures next to a live campaign: each only reaps

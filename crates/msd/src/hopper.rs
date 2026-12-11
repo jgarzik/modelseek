@@ -659,6 +659,15 @@ pub struct WarmContext<'a> {
     pub stage: u32,
 }
 
+/// Configs on devices msd may use (`enabled_devices`; empty = all). Others stay queued but
+/// are neither scheduled nor prefetched for.
+fn on_enabled_devices(configs: Vec<ConfigRecord>, enabled: &[HardwareTarget]) -> Vec<ConfigRecord> {
+    configs
+        .into_iter()
+        .filter(|c| enabled.is_empty() || enabled.contains(&c.device))
+        .collect()
+}
+
 /// The active tasks the scheduler may pick from (all but quarantined ones).
 fn schedulable_tasks(tasks: Vec<TaskRecord>, quarantined: &HashSet<String>) -> Vec<TaskRecord> {
     tasks
@@ -1228,10 +1237,11 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
             .lock()
             .map(|q| q.clone())
             .unwrap_or_default();
+        let devices = st.cfg.enabled_devices.clone();
         let next_res = st
             .db
             .read(move |conn| {
-                let configs = db_ro::list_configs(conn)?;
+                let configs = on_enabled_devices(db_ro::list_configs(conn)?, &devices);
                 let tasks = schedulable_tasks(db_ro::list_tasks(conn)?, &quarantined);
                 let runs = db_ro::list_runs(
                     conn,
@@ -1630,10 +1640,11 @@ pub async fn run_prefetch_worker(st: Arc<DaemonState>) {
 
         let active_aid = st.active_artifact_id.read().await.clone();
         let max_pf = st.cfg.max_prefetch_models;
+        let devices = st.cfg.enabled_devices.clone();
         let next_art_res = st
             .db
             .read(move |conn| {
-                let configs = db_ro::list_configs(conn)?;
+                let configs = on_enabled_devices(db_ro::list_configs(conn)?, &devices);
                 let arts = db_ro::list_artifacts(conn)?;
                 let cached: HashSet<String> = arts
                     .iter()
@@ -2545,6 +2556,61 @@ mod tests {
             select_next_work_unit(&cfgs, &usable, &runs, &HashSet::new(), None, None, 3).is_none(),
             "the quarantined task is never picked"
         );
+    }
+
+    #[test]
+    fn disabled_devices_are_never_scheduled_or_prefetched() {
+        // Same artifact on iGPU and CPU only (like the Uncensored Q5_K_M), plus a CUDA config
+        // of another artifact at lower priority.
+        let mut cfgs = vec![
+            mk_cfg(
+                "igpu",
+                "shared",
+                HardwareTarget::GpuIntel,
+                1,
+                ConfigStatus::Queued,
+                200,
+            ),
+            mk_cfg(
+                "cpu",
+                "shared",
+                HardwareTarget::Cpu,
+                1,
+                ConfigStatus::Queued,
+                200,
+            ),
+            mk_cfg(
+                "cuda",
+                "other",
+                HardwareTarget::GpuNvidia,
+                1,
+                ConfigStatus::Queued,
+                100,
+            ),
+        ];
+        let enabled = [HardwareTarget::GpuNvidia];
+        cfgs = on_enabled_devices(cfgs, &enabled);
+        let tasks = vec![mk_task("A01", TaskLevel::L1)];
+        let wu = select_next_work_unit(&cfgs, &tasks, &[], &HashSet::new(), None, None, 3).unwrap();
+        assert_eq!(wu.config_id, "cuda");
+        assert_eq!(
+            select_next_prefetch_artifact(&cfgs, &HashSet::new(), Some("other"), 2),
+            None,
+            "the iGPU/CPU-only artifact must not be downloaded"
+        );
+        // empty list = all devices
+        let all = on_enabled_devices(
+            vec![mk_cfg(
+                "cpu",
+                "shared",
+                HardwareTarget::Cpu,
+                1,
+                ConfigStatus::Queued,
+                200,
+            )],
+            &[],
+        );
+        assert_eq!(all.len(), 1);
     }
 
     #[test]
