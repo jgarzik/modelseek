@@ -764,6 +764,131 @@ fn next_task_for_config(
     None
 }
 
+/// L1+L2 weighted pass rate (over attempted runs) of every non-disqualified config that has
+/// finished all L2 tasks, best first.
+fn stage2_scores(
+    all_cfgs: &[ConfigRecord],
+    tasks: &[TaskRecord],
+    runs: &[RunRecord],
+) -> Vec<(String, f64)> {
+    let l2_ids: HashSet<&str> = tasks
+        .iter()
+        .filter(|t| t.level == TaskLevel::L2)
+        .map(|t| t.id.as_str())
+        .collect();
+    let task_w: HashMap<&str, u32> = tasks.iter().map(|t| (t.id.as_str(), t.weight)).collect();
+    let mut scores: Vec<(String, f64)> = Vec::new();
+    for c in all_cfgs {
+        let cr: Vec<&RunRecord> = runs
+            .iter()
+            .filter(|r| r.config_id == c.id && r.status.is_finished())
+            .collect();
+        let c_l2_done = cr
+            .iter()
+            .filter(|r| l2_ids.contains(r.task_id.as_str()))
+            .count();
+        if c_l2_done >= l2_ids.len() && c.status != ConfigStatus::Disqualified {
+            let mut w_pass = 0.0;
+            let mut w_tot = 0.0;
+            for r in cr {
+                let w = f64::from(*task_w.get(r.task_id.as_str()).unwrap_or(&1));
+                w_tot += w;
+                if r.passed == Some(true) {
+                    w_pass += w;
+                }
+            }
+            scores.push((c.id.clone(), if w_tot > 0.0 { w_pass / w_tot } else { 0.0 }));
+        }
+    }
+    scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scores
+}
+
+/// `(rank, score, leader_score)` of `config_id` within `scores` (rank is 0-based;
+/// `usize::MAX` if absent).
+fn stage2_standing(config_id: &str, scores: &[(String, f64)]) -> (usize, f64, f64) {
+    let leader = scores.first().map(|x| x.1).unwrap_or(0.0);
+    match scores.iter().position(|(id, _)| id == config_id) {
+        Some(rank) => (rank, scores[rank].1, leader),
+        None => (usize::MAX, 0.0, leader),
+    }
+}
+
+/// Stage 2 -> Stage 3 gate: top-K, or within `margin` of the leader.
+fn stage2_qualifies(rank: usize, score: f64, leader: f64, top_k: usize, margin: f64) -> bool {
+    rank < top_k || (leader - score) <= margin
+}
+
+/// Configs that finished as `Completed` at Stage 2 because no L3 tasks existed then, and
+/// that qualify for Stage 3 now that L3 tasks are registered. Brute-force configs always
+/// qualify; staged configs must pass the normal Stage-2 gate.
+pub fn stage3_retro_promotions(
+    all_cfgs: &[ConfigRecord],
+    tasks: &[TaskRecord],
+    runs: &[RunRecord],
+    top_k: usize,
+    margin: f64,
+) -> Vec<String> {
+    if !tasks.iter().any(|t| t.level == TaskLevel::L3) {
+        return Vec::new();
+    }
+    let scores = stage2_scores(all_cfgs, tasks, runs);
+    all_cfgs
+        .iter()
+        .filter(|c| c.status == ConfigStatus::Completed && c.stage == 2)
+        .filter(|c| {
+            c.exec_mode == ExecMode::BruteForce || {
+                let (rank, score, leader) = stage2_standing(&c.id, &scores);
+                stage2_qualifies(rank, score, leader, top_k, margin)
+            }
+        })
+        .map(|c| c.id.clone())
+        .collect()
+}
+
+/// Re-open Stage-2 finishers for Stage 3 after L3 tasks appear (run once at startup, after
+/// suite sync). Returns the number of configs promoted.
+pub async fn retro_promote_into_stage3(
+    db: &crate::db::Db,
+    cfg: &ms_core::config::MsConfig,
+) -> Result<usize> {
+    let (all_cfgs, tasks, runs) = db
+        .read(|conn| {
+            Ok((
+                db_ro::list_configs(conn)?,
+                db_ro::list_tasks(conn)?,
+                db_ro::list_runs(
+                    conn,
+                    &RunsQuery {
+                        model_id: None,
+                        config_id: None,
+                        status: None,
+                        level: None,
+                        limit: None,
+                    },
+                )?,
+            ))
+        })
+        .await?;
+    let ids = stage3_retro_promotions(
+        &all_cfgs,
+        &tasks,
+        &runs,
+        cfg.stage2_top_k,
+        cfg.stage2_leader_margin,
+    );
+    for id in &ids {
+        db.update_config_status(id.clone(), ConfigStatus::PassedL2, Some(3), None)
+            .await?;
+        if let Some(c) = all_cfgs.iter().find(|c| &c.id == id) {
+            db.update_model_status(c.model_id.clone(), ModelStatus::Active, None)
+                .await?;
+        }
+        info!(config_id = %id, "promoted Stage-2 finisher into Stage 3 (L3 tasks now registered)");
+    }
+    Ok(ids.len())
+}
+
 /// Evaluate stage completion, L1 fail-fast early-abort, Stage 2 pruning, and terminal transitions.
 async fn evaluate_stage_transitions(st: &Arc<DaemonState>, config_id: &str) -> Result<bool> {
     let cfg_l1_fail_fast = st.cfg.l1_fail_fast_failures;
@@ -940,45 +1065,10 @@ async fn evaluate_stage_transitions(st: &Arc<DaemonState>, config_id: &str) -> R
                 return Ok(false);
             }
 
-            // Compute L1+L2 attempted weighted pass rate for all configs that finished L2
-            let mut l2_scores: Vec<(String, f64)> = Vec::new();
-            let task_w: HashMap<&str, u32> =
-                tasks.iter().map(|t| (t.id.as_str(), t.weight)).collect();
-            for c in &all_cfgs {
-                let cr: Vec<&RunRecord> = runs
-                    .iter()
-                    .filter(|r| r.config_id == c.id && r.status.is_finished())
-                    .collect();
-                let c_l2_done = cr
-                    .iter()
-                    .filter(|r| l2_ids.contains(r.task_id.as_str()))
-                    .count();
-                if c_l2_done >= l2_tasks.len() && c.status != ConfigStatus::Disqualified {
-                    let mut w_pass = 0.0;
-                    let mut w_tot = 0.0;
-                    for r in cr {
-                        let w = *task_w.get(r.task_id.as_str()).unwrap_or(&1) as f64;
-                        w_tot += w;
-                        if r.passed == Some(true) {
-                            w_pass += w;
-                        }
-                    }
-                    l2_scores.push((c.id.clone(), if w_tot > 0.0 { w_pass / w_tot } else { 0.0 }));
-                }
-            }
-            l2_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            let leader = l2_scores.first().map(|x| x.1).unwrap_or(0.0);
-            let rank = l2_scores
-                .iter()
-                .position(|(id, _)| id == &cfg_rec.id)
-                .unwrap_or(usize::MAX);
-            let my_score = l2_scores
-                .iter()
-                .find(|(id, _)| id == &cfg_rec.id)
-                .map(|x| x.1)
-                .unwrap_or(0.0);
+            let scores = stage2_scores(&all_cfgs, &tasks, &runs);
+            let (rank, my_score, leader) = stage2_standing(&cfg_rec.id, &scores);
 
-            if rank < cfg_top_k || (leader - my_score) <= cfg_margin {
+            if stage2_qualifies(rank, my_score, leader, cfg_top_k, cfg_margin) {
                 st.db
                     .update_config_status(cfg_rec.id.clone(), ConfigStatus::PassedL2, Some(3), None)
                     .await?;
@@ -2229,5 +2319,133 @@ mod tests {
             select_next_prefetch_artifact(&fifo_cfgs, &HashSet::new(), None, 2).as_deref(),
             Some("zzz-early")
         );
+    }
+
+    fn mk_run(cfg: &str, task: &str, passed: bool) -> RunRecord {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("run-{cfg}-{task}"),
+            "config_id": cfg,
+            "task_id": task,
+            "repeat_idx": 0,
+            "opencode_version": "test",
+            "opencode_sha256": "test",
+            "status": RunStatus::Completed,
+            "passed": passed,
+            "logs_compressed": false,
+        }))
+        .unwrap()
+    }
+
+    /// L1 + L2 suite where config `id` passes `l2_pass` of 4 L2 tasks (and all L1).
+    fn runs_for(id: &str, l2_pass: usize) -> Vec<RunRecord> {
+        let mut v = vec![mk_run(id, "A01", true)];
+        for i in 0..4 {
+            v.push(mk_run(id, &format!("B0{i}"), i < l2_pass));
+        }
+        v
+    }
+
+    fn suite(with_l3: bool) -> Vec<TaskRecord> {
+        let mut t = vec![mk_task("A01", TaskLevel::L1)];
+        for i in 0..4 {
+            t.push(mk_task(&format!("B0{i}"), TaskLevel::L2));
+        }
+        if with_l3 {
+            t.push(mk_task("C01", TaskLevel::L3));
+        }
+        t
+    }
+
+    #[test]
+    fn retro_promotion_requires_l3_tasks() {
+        let cfgs = vec![mk_cfg(
+            "a",
+            "art",
+            HardwareTarget::Cpu,
+            2,
+            ConfigStatus::Completed,
+            100,
+        )];
+        let runs = runs_for("a", 4);
+        assert!(stage3_retro_promotions(&cfgs, &suite(false), &runs, 3, 0.15).is_empty());
+        assert_eq!(
+            stage3_retro_promotions(&cfgs, &suite(true), &runs, 3, 0.15),
+            vec!["a".to_string()]
+        );
+    }
+
+    #[test]
+    fn retro_promotion_applies_top_k_and_margin_gate() {
+        let mut cfgs = Vec::new();
+        let mut runs = Vec::new();
+        // Leader 100%; "close" within margin; "far" outside both top-K(=1) and margin.
+        for (id, l2) in [("lead", 4), ("close", 4), ("far", 0)] {
+            cfgs.push(mk_cfg(
+                id,
+                "art",
+                HardwareTarget::Cpu,
+                2,
+                ConfigStatus::Completed,
+                100,
+            ));
+            runs.extend(runs_for(id, l2));
+        }
+        let mut got = stage3_retro_promotions(&cfgs, &suite(true), &runs, 1, 0.15);
+        got.sort();
+        assert_eq!(got, vec!["close".to_string(), "lead".to_string()]);
+    }
+
+    #[test]
+    fn retro_promotion_skips_non_completed_and_brute_force_always_qualifies() {
+        let mut cfgs = vec![
+            mk_cfg(
+                "lead",
+                "art",
+                HardwareTarget::Cpu,
+                2,
+                ConfigStatus::Completed,
+                100,
+            ),
+            mk_cfg(
+                "dq",
+                "art",
+                HardwareTarget::Cpu,
+                1,
+                ConfigStatus::Disqualified,
+                100,
+            ),
+            mk_cfg(
+                "pruned",
+                "art",
+                HardwareTarget::Cpu,
+                2,
+                ConfigStatus::Pruned,
+                100,
+            ),
+            mk_cfg(
+                "s3done",
+                "art",
+                HardwareTarget::Cpu,
+                3,
+                ConfigStatus::Completed,
+                100,
+            ),
+            mk_cfg(
+                "bf",
+                "art",
+                HardwareTarget::Cpu,
+                2,
+                ConfigStatus::Completed,
+                100,
+            ),
+        ];
+        cfgs[4].exec_mode = ExecMode::BruteForce;
+        let mut runs = runs_for("lead", 4);
+        runs.extend(runs_for("bf", 0));
+        runs.extend(runs_for("pruned", 0));
+        runs.extend(runs_for("s3done", 4));
+        let mut got = stage3_retro_promotions(&cfgs, &suite(true), &runs, 1, 0.0);
+        got.sort();
+        assert_eq!(got, vec!["bf".to_string(), "lead".to_string()]);
     }
 }

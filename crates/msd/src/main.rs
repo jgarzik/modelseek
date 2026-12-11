@@ -177,6 +177,14 @@ async fn run_daemon(cfg: MsConfig) -> Result<()> {
     if let Err(e) = suites::sync_all_suites(&cfg, &db).await {
         warn!(error = %e, "failed to sync task suites on startup");
     }
+    match hopper::retro_promote_into_stage3(&db, &cfg).await {
+        Ok(0) => {}
+        Ok(n) => info!(
+            configs = n,
+            "re-opened Stage-2 finishers for newly registered L3 tasks"
+        ),
+        Err(e) => warn!(error = %e, "failed to evaluate Stage-3 retro-promotion"),
+    }
 
     let st = state::DaemonState::new(cfg.clone(), db, hw_profile, hw_warnings);
 
