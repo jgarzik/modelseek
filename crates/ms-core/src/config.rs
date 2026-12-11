@@ -70,6 +70,13 @@ pub struct MsConfig {
     pub max_turns_l1: u32,
     pub max_turns_l2: u32,
     pub max_turns_l3: u32,
+    /// Normalized run clock (see msd budget.rs): LLM time is charged as if the model ran at
+    /// these speeds (or real time, if shorter), so a task's timeout_secs gives slower models
+    /// the same amount of work.
+    pub llm_ref_prefill_tok_s: f64,
+    pub llm_ref_decode_tok_s: f64,
+    /// Hard real-time cap on a run, as a multiple of the task's timeout_secs.
+    pub run_wall_cap_factor: f64,
 
     // Artifact discovery & auth
     pub trusted_quantizers: Vec<String>,
@@ -128,6 +135,9 @@ impl Default for MsConfig {
             max_turns_l1: 40,
             max_turns_l2: 80,
             max_turns_l3: 150,
+            llm_ref_prefill_tok_s: 2000.0,
+            llm_ref_decode_tok_s: 250.0,
+            run_wall_cap_factor: 4.0,
 
             trusted_quantizers: vec![
                 "ggml-org".to_string(),

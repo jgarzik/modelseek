@@ -544,6 +544,7 @@ impl Db {
     /// Move runs into `superseded_runs` (with their LLM request records, as JSON) so their
     /// tasks count as not run and are scheduled again. One transaction; unknown ids are
     /// skipped. Returns how many runs were moved.
+    #[allow(dead_code)] // used by the timed-out-run re-run pass (next commit)
     pub async fn supersede_runs(&self, run_ids: Vec<String>, reason: String) -> Result<usize> {
         self.write(move |conn| {
             let tx = conn.transaction()?;

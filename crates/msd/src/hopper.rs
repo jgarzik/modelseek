@@ -1930,6 +1930,8 @@ async fn execute_single_run(
         TaskLevel::L2 => st.cfg.max_turns_l2,
         TaskLevel::L3 => st.cfg.max_turns_l3,
     };
+    let clock =
+        crate::budget::RunClock::new(st.cfg.llm_ref_prefill_tok_s, st.cfg.llm_ref_decode_tok_s);
     let proxy = RunProxyHandle::start(
         run_id.clone(),
         proxy_sock,
@@ -1947,6 +1949,7 @@ async fn execute_single_run(
         },
         Some(st.db.clone()),
         Some(turn_cb),
+        Some(clock.clone()),
     )
     .await?;
 
@@ -1980,6 +1983,8 @@ async fn execute_single_run(
         loaded.meta.sandbox_image.as_deref(),
         &loaded.meta.allowed_paths,
         task_rec.timeout_secs,
+        Some(clock.clone()),
+        st.cfg.run_wall_cap_factor,
         proxy.loop_abort_notify.clone(),
         Some(st.active_cancel.clone()),
         Some(log_writer.clone()),
@@ -1990,6 +1995,7 @@ async fn execute_single_run(
     let telem = sampler.stop().await;
     drop(sock_guard);
 
+    let charged_secs = sand_res.as_ref().ok().and_then(|s| s.charged_secs);
     let (sand_status, patch_diff, unrelated_files, failed_edits, compactions) = match sand_res {
         Ok(s) => {
             log_writer.append(
@@ -2049,6 +2055,8 @@ async fn execute_single_run(
 
     let passed = eval_outcome.as_ref().map(|o| o.passed()).unwrap_or(false);
     run_rec.status = sand_status;
+    run_rec.budget_policy = Some(crate::budget::POLICY.to_string());
+    run_rec.charged_secs = charged_secs;
     run_rec.finished_at = Some(Utc::now().to_rfc3339());
     run_rec.wall_secs = Some(wall_secs);
     run_rec.ttft_p50_ms = proxy_sum.ttft_p50_ms;

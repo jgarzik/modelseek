@@ -1,5 +1,6 @@
 mod artifacts;
 mod backend;
+mod budget;
 mod db;
 mod docker;
 mod evaluator;
