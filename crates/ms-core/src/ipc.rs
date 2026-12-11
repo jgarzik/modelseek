@@ -1,6 +1,6 @@
 use crate::scoring::{ConfigScore, QuantCliffReport, SortMode};
 use crate::types::{
-    ConfigRecord, ExecMode, HardwareProfile, HardwareTarget, LlmRequestRecord, LiveSnapshot,
+    ConfigRecord, ExecMode, HardwareProfile, HardwareTarget, LiveSnapshot, LlmRequestRecord,
     ModelRecord, RunRecord, TaskLevel, TaskRecord,
 };
 use serde::{Deserialize, Serialize};
@@ -10,6 +10,12 @@ pub struct HealthResponse {
     pub ok: bool,
     pub version: String,
     pub pid: u32,
+    /// The msd binary on disk was rebuilt/replaced after this daemon started.
+    #[serde(default)]
+    pub binary_stale: bool,
+    /// A drained shutdown is pending (waiting for the in-flight run to finish).
+    #[serde(default)]
+    pub draining: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -112,6 +118,9 @@ pub struct InspectRunResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SuitesResponse {
     pub tasks: Vec<TaskRecord>,
+    /// On-disk fixtures not yet active (new or changed); they activate at the next daemon start.
+    #[serde(default)]
+    pub pending: Vec<TaskRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

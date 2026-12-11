@@ -85,15 +85,7 @@ pub async fn enqueue_models(
 
         tokio::spawn(async move {
             resolve_and_expand_model(
-                st_bg,
-                model_id,
-                spec,
-                quants_req,
-                hw_req,
-                ctx_req,
-                kv_req,
-                priority,
-                exec_mode,
+                st_bg, model_id, spec, quants_req, hw_req, ctx_req, kv_req, priority, exec_mode,
                 no_start,
             )
             .await;
@@ -123,17 +115,20 @@ async fn resolve_and_expand_model(
     exec_mode: ExecMode,
     no_start: bool,
 ) {
-    let artifacts = match artifacts::resolve_model_artifacts(&st.cfg, &model_id, &source_spec, &quants_req).await {
-        Ok(a) => a,
-        Err(e) => {
-            error!(model_id = %model_id, error = %e, "artifact resolution failed");
-            let _ = st
-                .db
-                .update_model_status(model_id, ModelStatus::Error, Some(e.to_string()))
-                .await;
-            return;
-        }
-    };
+    let artifacts =
+        match artifacts::resolve_model_artifacts(&st.cfg, &model_id, &source_spec, &quants_req)
+            .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                error!(model_id = %model_id, error = %e, "artifact resolution failed");
+                let _ = st
+                    .db
+                    .update_model_status(model_id, ModelStatus::Error, Some(e.to_string()))
+                    .await;
+                return;
+            }
+        };
 
     let hw_profile = st.hw_profile.read().await.clone();
     let targets: Vec<HardwareTarget> = hw_req.unwrap_or_else(|| {
@@ -231,7 +226,10 @@ async fn resolve_and_expand_model(
                     backend_image_digest: image_name,
                     context_size,
                     runtime_params,
-                    chat_template_hash: art.gguf_meta.as_ref().and_then(|m| m.chat_template_hash.clone()),
+                    chat_template_hash: art
+                        .gguf_meta
+                        .as_ref()
+                        .and_then(|m| m.chat_template_hash.clone()),
                     exec_mode,
                     stage: 1,
                     status: init_status,
@@ -288,7 +286,7 @@ async fn resolve_and_expand_model(
                     &kv_cache_type,
                 );
 
-                let (context_size, status, reason) = match feas {
+                let (context_size, status, reason, hybrid) = match feas {
                     Feasibility::Feasible { context_size, .. } => {
                         feasible_count += 1;
                         let init_status = if no_start {
@@ -296,28 +294,68 @@ async fn resolve_and_expand_model(
                         } else {
                             ConfigStatus::Queued
                         };
-                        (context_size, init_status, None)
+                        (context_size, init_status, None, false)
                     }
                     Feasibility::Skipped { reason } => {
-                        skipped_count += 1;
-                        (
-                            explicit_ctx.unwrap_or(st.cfg.default_ctx),
-                            ConfigStatus::Skipped,
-                            Some(reason),
-                        )
+                        // On NVIDIA dGPU, fall back to hybrid GPU+CPU offload (`--fit on`)
+                        // when an explicit quant exceeds VRAM alone (e.g. large MoE or PLE models).
+                        let hyb = if target == HardwareTarget::GpuNvidia {
+                            Some(evaluate_hybrid_feasibility(
+                                &hw_profile,
+                                target,
+                                art.size_bytes,
+                                art.gguf_meta.as_ref(),
+                                explicit_ctx,
+                                &st.cfg,
+                                &kv_cache_type,
+                            ))
+                        } else {
+                            None
+                        };
+                        match hyb {
+                            Some(Feasibility::Feasible { context_size, .. }) => {
+                                feasible_count += 1;
+                                let init_status = if no_start {
+                                    ConfigStatus::Paused
+                                } else {
+                                    ConfigStatus::Queued
+                                };
+                                info!(
+                                    model_id = %model_id,
+                                    target = %target,
+                                    quant = %art.quantization,
+                                    ctx = context_size,
+                                    "explicit quant exceeds VRAM; enabling hybrid GPU+CPU --fit on"
+                                );
+                                (context_size, init_status, None, true)
+                            }
+                            _ => {
+                                skipped_count += 1;
+                                (
+                                    explicit_ctx.unwrap_or(st.cfg.default_ctx),
+                                    ConfigStatus::Skipped,
+                                    Some(reason),
+                                    false,
+                                )
+                            }
+                        }
                     }
                 };
 
                 let runtime_params = RuntimeParams {
                     kv_cache_type: kv_cache_type.clone(),
                     flash_attn,
-                    threads: if target == HardwareTarget::Cpu {
+                    threads: if target == HardwareTarget::Cpu || hybrid {
                         Some(recommended_cpu_threads(hw_profile.cpu_cores))
                     } else {
                         None
                     },
-                    ngl: if target == HardwareTarget::Cpu { 0 } else { 999 },
-                    hybrid_offload: false,
+                    ngl: if target == HardwareTarget::Cpu || hybrid {
+                        0
+                    } else {
+                        999
+                    },
+                    hybrid_offload: hybrid,
                     temperature: st.cfg.default_temperature,
                     top_p: st.cfg.default_top_p,
                     seed: st.cfg.default_seed,
@@ -343,7 +381,10 @@ async fn resolve_and_expand_model(
                     backend_image_digest: image_name,
                     context_size,
                     runtime_params,
-                    chat_template_hash: art.gguf_meta.as_ref().and_then(|m| m.chat_template_hash.clone()),
+                    chat_template_hash: art
+                        .gguf_meta
+                        .as_ref()
+                        .and_then(|m| m.chat_template_hash.clone()),
                     exec_mode,
                     stage: 1,
                     status,
@@ -421,7 +462,9 @@ pub fn select_best_artifact_for_device<'a>(
         model_max.map_or(base, |m| base.min(m))
     };
 
-    let try_full = |min_rank: u32, min_ctx_fn: &dyn Fn(&ArtifactRecord) -> u32| -> Option<(&'a ArtifactRecord, u32, bool)> {
+    let try_full = |min_rank: u32,
+                    min_ctx_fn: &dyn Fn(&ArtifactRecord) -> u32|
+     -> Option<(&'a ArtifactRecord, u32, bool)> {
         for art in &ranked {
             if target == HardwareTarget::GpuNvidia
                 && ms_core::scoring::quant_rank(&art.quantization) < min_rank
@@ -445,7 +488,9 @@ pub fn select_best_artifact_for_device<'a>(
         None
     };
 
-    let try_hybrid = |min_rank: u32, min_ctx_fn: &dyn Fn(&ArtifactRecord) -> u32| -> Option<(&'a ArtifactRecord, u32, bool)> {
+    let try_hybrid = |min_rank: u32,
+                      min_ctx_fn: &dyn Fn(&ArtifactRecord) -> u32|
+     -> Option<(&'a ArtifactRecord, u32, bool)> {
         if target != HardwareTarget::GpuNvidia {
             return None;
         }
@@ -516,7 +561,11 @@ pub async fn patch_model(
             st.db
                 .set_model_configs_status(
                     model_id.to_string(),
-                    vec![ConfigStatus::Queued, ConfigStatus::PassedL1, ConfigStatus::PassedL2],
+                    vec![
+                        ConfigStatus::Queued,
+                        ConfigStatus::PassedL1,
+                        ConfigStatus::PassedL2,
+                    ],
                     ConfigStatus::Paused,
                 )
                 .await?;
@@ -615,10 +664,7 @@ pub fn select_next_work_unit(
     last_artifact_id: Option<&str>,
     stage3_repeats: u32,
 ) -> Option<WorkUnit> {
-    let runnable: Vec<&ConfigRecord> = configs
-        .iter()
-        .filter(|c| c.status.is_runnable())
-        .collect();
+    let runnable: Vec<&ConfigRecord> = configs.iter().filter(|c| c.status.is_runnable()).collect();
     if runnable.is_empty() || tasks.is_empty() {
         return None;
     }
@@ -718,11 +764,141 @@ fn next_task_for_config(
     None
 }
 
+/// L1+L2 weighted pass rate (over attempted runs) of every non-disqualified config that has
+/// finished all L2 tasks, best first.
+fn stage2_scores(
+    all_cfgs: &[ConfigRecord],
+    tasks: &[TaskRecord],
+    runs: &[RunRecord],
+) -> Vec<(String, f64)> {
+    let l2_ids: HashSet<&str> = tasks
+        .iter()
+        .filter(|t| t.level == TaskLevel::L2)
+        .map(|t| t.id.as_str())
+        .collect();
+    let task_w: HashMap<&str, u32> = tasks.iter().map(|t| (t.id.as_str(), t.weight)).collect();
+    let mut scores: Vec<(String, f64)> = Vec::new();
+    for c in all_cfgs {
+        let cr: Vec<&RunRecord> = runs
+            .iter()
+            .filter(|r| r.config_id == c.id && r.status.is_finished())
+            .collect();
+        let c_l2_done = cr
+            .iter()
+            .filter(|r| l2_ids.contains(r.task_id.as_str()))
+            .count();
+        if c_l2_done >= l2_ids.len() && c.status != ConfigStatus::Disqualified {
+            let mut w_pass = 0.0;
+            let mut w_tot = 0.0;
+            for r in cr {
+                let w = f64::from(*task_w.get(r.task_id.as_str()).unwrap_or(&1));
+                w_tot += w;
+                if r.passed == Some(true) {
+                    w_pass += w;
+                }
+            }
+            scores.push((c.id.clone(), if w_tot > 0.0 { w_pass / w_tot } else { 0.0 }));
+        }
+    }
+    scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scores
+}
+
+/// `(rank, score, leader_score)` of `config_id` within `scores` (rank is 0-based;
+/// `usize::MAX` if absent).
+fn stage2_standing(config_id: &str, scores: &[(String, f64)]) -> (usize, f64, f64) {
+    let leader = scores.first().map(|x| x.1).unwrap_or(0.0);
+    match scores.iter().position(|(id, _)| id == config_id) {
+        Some(rank) => (rank, scores[rank].1, leader),
+        None => (usize::MAX, 0.0, leader),
+    }
+}
+
+/// Stage 2 -> Stage 3 gate: top-K, or within `margin` of the leader.
+fn stage2_qualifies(rank: usize, score: f64, leader: f64, top_k: usize, margin: f64) -> bool {
+    rank < top_k || (leader - score) <= margin
+}
+
+/// Configs to (re-)open for Stage 3 after the L3 task set changed:
+/// - `Completed` at Stage 2 because no L3 tasks existed then, and passing the normal
+///   Stage-2 gate now (brute-force configs always qualify);
+/// - `Completed` at Stage 3 but missing runs for L3 tasks registered since (the L3 suite
+///   grew), so they finish the new tasks instead of being ranked with gaps.
+pub fn stage3_retro_promotions(
+    all_cfgs: &[ConfigRecord],
+    tasks: &[TaskRecord],
+    runs: &[RunRecord],
+    top_k: usize,
+    margin: f64,
+    stage3_repeats: u32,
+) -> Vec<String> {
+    if !tasks.iter().any(|t| t.level == TaskLevel::L3) {
+        return Vec::new();
+    }
+    let scores = stage2_scores(all_cfgs, tasks, runs);
+    all_cfgs
+        .iter()
+        .filter(|c| c.status == ConfigStatus::Completed)
+        .filter(|c| match c.stage {
+            2 => {
+                c.exec_mode == ExecMode::BruteForce || {
+                    let (rank, score, leader) = stage2_standing(&c.id, &scores);
+                    stage2_qualifies(rank, score, leader, top_k, margin)
+                }
+            }
+            3 => next_task_for_config(c, tasks, runs, stage3_repeats).is_some(),
+            _ => false,
+        })
+        .map(|c| c.id.clone())
+        .collect()
+}
+
+/// Re-open Stage-2 finishers for Stage 3 after L3 tasks appear (run once at startup, after
+/// suite sync). Returns the number of configs promoted.
+pub async fn retro_promote_into_stage3(
+    db: &crate::db::Db,
+    cfg: &ms_core::config::MsConfig,
+) -> Result<usize> {
+    let (all_cfgs, tasks, runs) = db
+        .read(|conn| {
+            Ok((
+                db_ro::list_configs(conn)?,
+                db_ro::list_tasks(conn)?,
+                db_ro::list_runs(
+                    conn,
+                    &RunsQuery {
+                        model_id: None,
+                        config_id: None,
+                        status: None,
+                        level: None,
+                        limit: None,
+                    },
+                )?,
+            ))
+        })
+        .await?;
+    let ids = stage3_retro_promotions(
+        &all_cfgs,
+        &tasks,
+        &runs,
+        cfg.stage2_top_k,
+        cfg.stage2_leader_margin,
+        cfg.stage3_repeats,
+    );
+    for id in &ids {
+        db.update_config_status(id.clone(), ConfigStatus::PassedL2, Some(3), None)
+            .await?;
+        if let Some(c) = all_cfgs.iter().find(|c| &c.id == id) {
+            db.update_model_status(c.model_id.clone(), ModelStatus::Active, None)
+                .await?;
+        }
+        info!(config_id = %id, "re-opened config for Stage 3 (L3 task set changed)");
+    }
+    Ok(ids.len())
+}
+
 /// Evaluate stage completion, L1 fail-fast early-abort, Stage 2 pruning, and terminal transitions.
-async fn evaluate_stage_transitions(
-    st: &Arc<DaemonState>,
-    config_id: &str,
-) -> Result<bool> {
+async fn evaluate_stage_transitions(st: &Arc<DaemonState>, config_id: &str) -> Result<bool> {
     let cfg_l1_fail_fast = st.cfg.l1_fail_fast_failures;
     let cfg_l1_min_rate = st.cfg.l1_min_pass_rate;
     let cfg_top_k = st.cfg.stage2_top_k;
@@ -835,7 +1011,12 @@ async fn evaluate_stage_transitions(
 
             if l2_tasks.is_empty() && l3_tasks.is_empty() {
                 st.db
-                    .update_config_status(cfg_rec.id.clone(), ConfigStatus::Completed, Some(1), None)
+                    .update_config_status(
+                        cfg_rec.id.clone(),
+                        ConfigStatus::Completed,
+                        Some(1),
+                        None,
+                    )
                     .await?;
                 return Ok(true);
             } else if !l2_tasks.is_empty() {
@@ -868,7 +1049,12 @@ async fn evaluate_stage_transitions(
         if l2_done >= l2_tasks.len() {
             if l3_tasks.is_empty() {
                 st.db
-                    .update_config_status(cfg_rec.id.clone(), ConfigStatus::Completed, Some(2), None)
+                    .update_config_status(
+                        cfg_rec.id.clone(),
+                        ConfigStatus::Completed,
+                        Some(2),
+                        None,
+                    )
                     .await?;
                 st.emit_event(DaemonEvent::ConfigTransition {
                     ts_ms: Utc::now().timestamp_millis(),
@@ -887,41 +1073,10 @@ async fn evaluate_stage_transitions(
                 return Ok(false);
             }
 
-            // Compute L1+L2 attempted weighted pass rate for all configs that finished L2
-            let mut l2_scores: Vec<(String, f64)> = Vec::new();
-            let task_w: HashMap<&str, u32> = tasks.iter().map(|t| (t.id.as_str(), t.weight)).collect();
-            for c in &all_cfgs {
-                let cr: Vec<&RunRecord> = runs
-                    .iter()
-                    .filter(|r| r.config_id == c.id && r.status.is_finished())
-                    .collect();
-                let c_l2_done = cr.iter().filter(|r| l2_ids.contains(r.task_id.as_str())).count();
-                if c_l2_done >= l2_tasks.len() && c.status != ConfigStatus::Disqualified {
-                    let mut w_pass = 0.0;
-                    let mut w_tot = 0.0;
-                    for r in cr {
-                        let w = *task_w.get(r.task_id.as_str()).unwrap_or(&1) as f64;
-                        w_tot += w;
-                        if r.passed == Some(true) {
-                            w_pass += w;
-                        }
-                    }
-                    l2_scores.push((c.id.clone(), if w_tot > 0.0 { w_pass / w_tot } else { 0.0 }));
-                }
-            }
-            l2_scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
-            let leader = l2_scores.first().map(|x| x.1).unwrap_or(0.0);
-            let rank = l2_scores
-                .iter()
-                .position(|(id, _)| id == &cfg_rec.id)
-                .unwrap_or(usize::MAX);
-            let my_score = l2_scores
-                .iter()
-                .find(|(id, _)| id == &cfg_rec.id)
-                .map(|x| x.1)
-                .unwrap_or(0.0);
+            let scores = stage2_scores(&all_cfgs, &tasks, &runs);
+            let (rank, my_score, leader) = stage2_standing(&cfg_rec.id, &scores);
 
-            if rank < cfg_top_k || (leader - my_score) <= cfg_margin {
+            if stage2_qualifies(rank, my_score, leader, cfg_top_k, cfg_margin) {
                 st.db
                     .update_config_status(cfg_rec.id.clone(), ConfigStatus::PassedL2, Some(3), None)
                     .await?;
@@ -996,7 +1151,7 @@ async fn update_parent_model_completion(st: &Arc<DaemonState>, model_id: &str) {
 
 /// Main strict serial qualification worker loop (1 inference container + 1 run at a time).
 pub async fn run_serial_worker(st: Arc<DaemonState>) {
-    let docker = match DockerCtl::connect(st.boot_id.clone()) {
+    let docker = match DockerCtl::connect(st.boot_id.clone(), &st.cfg.data_root) {
         Ok(d) => d,
         Err(e) => {
             error!(error = %e, "docker connection failed; serial qualification worker disabled");
@@ -1125,7 +1280,10 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
         // Record active artifact so background prefetcher protects it and wakes for X+1
         *st.active_artifact_id.write().await = Some(cfg_rec.artifact_id.clone());
         if !st.cfg.prefetch_during_cpu_runs
-            && matches!(cfg_rec.device, HardwareTarget::Cpu | HardwareTarget::GpuIntel)
+            && matches!(
+                cfg_rec.device,
+                HardwareTarget::Cpu | HardwareTarget::GpuIntel
+            )
         {
             st.prefetch_cancel.notify_waiters();
         }
@@ -1202,7 +1360,9 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
             st.schedule_notify.notify_waiters();
 
             let hw_profile = st.hw_profile.read().await.clone();
-            match RunningInference::start(&docker, &st.cfg, &hw_profile, &cfg_rec, &model_path).await {
+            match RunningInference::start(&docker, &st.cfg, &hw_profile, &cfg_rec, &model_path)
+                .await
+            {
                 Ok(inf) => {
                     info!(
                         config_id = %cfg_rec.id,
@@ -1240,15 +1400,26 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
         }
 
         // Execute the single atomic (config, task, repeat) run
+        st.run_in_progress.store(true, Ordering::SeqCst);
+        if st.drain_requested.load(Ordering::SeqCst) {
+            // A drain raced in after the last boundary check: don't start new work.
+            st.run_in_progress.store(false, Ordering::SeqCst);
+            st.request_shutdown();
+            break;
+        }
         if let Some(ref inf) = warm_inf
-            && let Err(e) = execute_single_run(&st, &docker, inf, &cfg_rec, &task_rec, next_wu.repeat_idx).await {
-                error!(
-                    config_id = %cfg_rec.id,
-                    task_id = %task_rec.id,
-                    error = %e,
-                    "run execution error"
-                );
-            }
+            && let Err(e) =
+                execute_single_run(&st, &docker, inf, &cfg_rec, &task_rec, next_wu.repeat_idx).await
+        {
+            error!(
+                config_id = %cfg_rec.id,
+                task_id = %task_rec.id,
+                error = %e,
+                "run execution error"
+            );
+        }
+
+        st.run_in_progress.store(false, Ordering::SeqCst);
 
         // Restore runnable status before stage evaluation so evaluate_stage_transitions sees clean state
         let restore_status = match next_wu.stage {
@@ -1258,7 +1429,12 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
         };
         let _ = st
             .db
-            .update_config_status(cfg_rec.id.clone(), restore_status, Some(next_wu.stage), None)
+            .update_config_status(
+                cfg_rec.id.clone(),
+                restore_status,
+                Some(next_wu.stage),
+                None,
+            )
             .await;
 
         let became_terminal = evaluate_stage_transitions(&st, &cfg_rec.id)
@@ -1276,6 +1452,13 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
             }
             update_parent_model_completion(&st, &cfg_rec.model_id).await;
             let _ = artifacts::reap_unreferenced_models(&st, None).await;
+        }
+
+        // Drained shutdown: the in-flight run is recorded and stage state is consistent.
+        if st.drain_requested.load(Ordering::SeqCst) {
+            info!("drain requested; in-flight run finished, shutting down");
+            st.request_shutdown();
+            break;
         }
     }
 
@@ -1297,10 +1480,8 @@ pub fn select_next_prefetch_artifact(
     if max_prefetch_models == 0 {
         return None;
     }
-    let mut runnable: Vec<&ConfigRecord> = configs
-        .iter()
-        .filter(|c| c.status.is_runnable())
-        .collect();
+    let mut runnable: Vec<&ConfigRecord> =
+        configs.iter().filter(|c| c.status.is_runnable()).collect();
     runnable.sort_by(|a, b| {
         let a_stage = active_stage(a);
         let b_stage = active_stage(b);
@@ -1369,7 +1550,10 @@ pub async fn run_prefetch_worker(st: Arc<DaemonState>) {
         // Only prefetch once an active model is loaded/running/evaluating (don't compete with
         // foreground download of the current model X on the same network link!)
         let foreground_downloading = matches!(active_phase, ActivePhase::Downloading { .. });
-        let idle = matches!(active_phase, ActivePhase::Idle { .. } | ActivePhase::Paused { .. });
+        let idle = matches!(
+            active_phase,
+            ActivePhase::Idle { .. } | ActivePhase::Paused { .. }
+        );
 
         if pause_for_cpu || foreground_downloading || idle {
             tokio::select! {
@@ -1408,12 +1592,9 @@ pub async fn run_prefetch_worker(st: Arc<DaemonState>) {
                     })
                     .map(|a| a.id.clone())
                     .collect();
-                let Some(next_id) = select_next_prefetch_artifact(
-                    &configs,
-                    &cached,
-                    active_aid.as_deref(),
-                    max_pf,
-                ) else {
+                let Some(next_id) =
+                    select_next_prefetch_artifact(&configs, &cached, active_aid.as_deref(), max_pf)
+                else {
                     return Ok(None);
                 };
                 Ok(arts.into_iter().find(|a| a.id == next_id))
@@ -1616,7 +1797,11 @@ async fn execute_single_run(
             tn.completion_tokens.unwrap_or(0),
             tn.tool_calls,
             tn.malformed,
-            if tn.loop_triggered { " loop_guard=ABORT" } else { "" },
+            if tn.loop_triggered {
+                " loop_guard=ABORT"
+            } else {
+                ""
+            },
         );
         lw_cb.append(LogStream::Proxy, msg);
         st_cb.update_live_phase(ActivePhase::RunningSandbox {
@@ -1680,10 +1865,8 @@ async fn execute_single_run(
         timeout_s: task_rec.timeout_secs,
     });
 
-    let sampler = TelemetrySamplerHandle::start(
-        Some(docker.raw().clone()),
-        Some(inf.container_id.clone()),
-    );
+    let sampler =
+        TelemetrySamplerHandle::start(Some(docker.raw().clone()), Some(inf.container_id.clone()));
 
     let sand_res = run_sandbox(
         docker,
@@ -1736,32 +1919,31 @@ async fn execute_single_run(
     };
 
     // Independent Evaluation (skip if daemon is shutting down or run was cancelled)
-    let eval_outcome = if sand_status == RunStatus::Cancelled
-        || st.shutting_down.load(Ordering::Relaxed)
-    {
-        None
-    } else {
-        st.set_phase(ActivePhase::Evaluating {
-            run_id: run_id.clone(),
-            config_id: cfg_rec.id.clone(),
-            task_id: task_rec.id.clone(),
-            elapsed_s: 0.0,
-        });
-        run_evaluator(
-            docker,
-            &st.cfg,
-            &run_id,
-            &loaded.dir,
-            &st.cfg.work_dir(),
-            Some(&patch_diff),
-            loaded.meta.sandbox_image.as_deref(),
-            Some(&run_dir.join("eval.log")),
-            Some(log_writer.clone()),
-            300,
-        )
-        .await
-        .ok()
-    };
+    let eval_outcome =
+        if sand_status == RunStatus::Cancelled || st.shutting_down.load(Ordering::Relaxed) {
+            None
+        } else {
+            st.set_phase(ActivePhase::Evaluating {
+                run_id: run_id.clone(),
+                config_id: cfg_rec.id.clone(),
+                task_id: task_rec.id.clone(),
+                elapsed_s: 0.0,
+            });
+            run_evaluator(
+                docker,
+                &st.cfg,
+                &run_id,
+                &loaded.dir,
+                &st.cfg.work_dir(),
+                Some(&patch_diff),
+                loaded.meta.sandbox_image.as_deref(),
+                Some(&run_dir.join("eval.log")),
+                Some(log_writer.clone()),
+                300,
+            )
+            .await
+            .ok()
+        };
 
     inf.attach_run_log(None);
     let inf_log_end = inf.current_log_offset();
@@ -1859,9 +2041,10 @@ fn canonical_model_id(spec: &str) -> String {
         }
     }
     if let Some((repo, _)) = s.split_once(':')
-        && repo.contains('/') {
-            return repo.to_string();
-        }
+        && repo.contains('/')
+    {
+        return repo.to_string();
+    }
     s.to_string()
 }
 
@@ -1879,7 +2062,14 @@ fn short_display_name(model_id: &str) -> String {
 mod tests {
     use super::*;
 
-    fn mk_cfg(id: &str, art: &str, dev: HardwareTarget, stage: u32, status: ConfigStatus, prio: i32) -> ConfigRecord {
+    fn mk_cfg(
+        id: &str,
+        art: &str,
+        dev: HardwareTarget,
+        stage: u32,
+        status: ConfigStatus,
+        prio: i32,
+    ) -> ConfigRecord {
         ConfigRecord {
             id: id.into(),
             hardware_profile_id: "hw".into(),
@@ -1929,8 +2119,22 @@ mod tests {
     fn scheduler_enforces_stage1_first_and_locality() {
         let tasks = vec![mk_task("A01", TaskLevel::L1), mk_task("B01", TaskLevel::L2)];
         let cfgs = vec![
-            mk_cfg("old_s2", "art1", HardwareTarget::GpuNvidia, 2, ConfigStatus::PassedL1, 100),
-            mk_cfg("new_s1", "art2", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 100),
+            mk_cfg(
+                "old_s2",
+                "art1",
+                HardwareTarget::GpuNvidia,
+                2,
+                ConfigStatus::PassedL1,
+                100,
+            ),
+            mk_cfg(
+                "new_s1",
+                "art2",
+                HardwareTarget::GpuNvidia,
+                1,
+                ConfigStatus::Queued,
+                100,
+            ),
         ];
 
         // When warm container is old_s2 at stage 2, locality finishes old_s2's current stage first
@@ -1964,19 +2168,39 @@ mod tests {
             3,
         )
         .unwrap();
-        assert_eq!(wu_boundary.config_id, "new_s1", "Stage-1 peer must preempt at stage boundary");
+        assert_eq!(
+            wu_boundary.config_id, "new_s1",
+            "Stage-1 peer must preempt at stage boundary"
+        );
 
         // When no warm container (stage boundary), Stage-1 newcomer preempts Stage-2 work!
-        let wu_cold = select_next_work_unit(&cfgs, &tasks, &[], &HashSet::new(), None, None, 3).unwrap();
+        let wu_cold =
+            select_next_work_unit(&cfgs, &tasks, &[], &HashSet::new(), None, None, 3).unwrap();
         assert_eq!(wu_cold.config_id, "new_s1");
         assert_eq!(wu_cold.stage, 1);
 
         // Artifact grouping: after finishing art1 on gpu:nvidia, prefer art1 on gpu:intel before art2 on gpu:nvidia
         let cfgs2 = vec![
-            mk_cfg("c_art1_intel", "art1", HardwareTarget::GpuIntel, 1, ConfigStatus::Queued, 100),
-            mk_cfg("c_art2_nv", "art2", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 100),
+            mk_cfg(
+                "c_art1_intel",
+                "art1",
+                HardwareTarget::GpuIntel,
+                1,
+                ConfigStatus::Queued,
+                100,
+            ),
+            mk_cfg(
+                "c_art2_nv",
+                "art2",
+                HardwareTarget::GpuNvidia,
+                1,
+                ConfigStatus::Queued,
+                100,
+            ),
         ];
-        let wu_art = select_next_work_unit(&cfgs2, &tasks, &[], &HashSet::new(), None, Some("art1"), 3).unwrap();
+        let wu_art =
+            select_next_work_unit(&cfgs2, &tasks, &[], &HashSet::new(), None, Some("art1"), 3)
+                .unwrap();
         assert_eq!(wu_art.config_id, "c_art1_intel");
 
         // Cache-aware scheduling: when old_s2's artifact IS already cached on disk and new_s1 is NOT,
@@ -1984,24 +2208,73 @@ mod tests {
         let mut cached = HashSet::new();
         cached.insert("art1".to_string());
         let wu_cached = select_next_work_unit(&cfgs, &tasks, &[], &cached, None, None, 3).unwrap();
-        assert_eq!(wu_cached.config_id, "old_s2", "cached Stage-2 config should finish before uncached equal-prio peer");
+        assert_eq!(
+            wu_cached.config_id, "old_s2",
+            "cached Stage-2 config should finish before uncached equal-prio peer"
+        );
 
         // Explicit high priority (--priority high) still preempts cached Stage-2 work!
         let cfgs_prio = vec![
-            mk_cfg("old_s2", "art1", HardwareTarget::GpuNvidia, 2, ConfigStatus::PassedL1, 100),
-            mk_cfg("urgent_s1", "art2", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 200),
+            mk_cfg(
+                "old_s2",
+                "art1",
+                HardwareTarget::GpuNvidia,
+                2,
+                ConfigStatus::PassedL1,
+                100,
+            ),
+            mk_cfg(
+                "urgent_s1",
+                "art2",
+                HardwareTarget::GpuNvidia,
+                1,
+                ConfigStatus::Queued,
+                200,
+            ),
         ];
-        let wu_urgent = select_next_work_unit(&cfgs_prio, &tasks, &[], &cached, None, None, 3).unwrap();
-        assert_eq!(wu_urgent.config_id, "urgent_s1", "explicit high priority must preempt cached Stage-2");
+        let wu_urgent =
+            select_next_work_unit(&cfgs_prio, &tasks, &[], &cached, None, None, 3).unwrap();
+        assert_eq!(
+            wu_urgent.config_id, "urgent_s1",
+            "explicit high priority must preempt cached Stage-2"
+        );
     }
 
     #[test]
     fn prefetch_selector_respects_order_and_lookahead_cap() {
         let cfgs = vec![
-            mk_cfg("c1", "art1", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 100),
-            mk_cfg("c2", "art2", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 100),
-            mk_cfg("c3", "art3", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 100),
-            mk_cfg("c4", "art4", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 100),
+            mk_cfg(
+                "c1",
+                "art1",
+                HardwareTarget::GpuNvidia,
+                1,
+                ConfigStatus::Queued,
+                100,
+            ),
+            mk_cfg(
+                "c2",
+                "art2",
+                HardwareTarget::GpuNvidia,
+                1,
+                ConfigStatus::Queued,
+                100,
+            ),
+            mk_cfg(
+                "c3",
+                "art3",
+                HardwareTarget::GpuNvidia,
+                1,
+                ConfigStatus::Queued,
+                100,
+            ),
+            mk_cfg(
+                "c4",
+                "art4",
+                HardwareTarget::GpuNvidia,
+                1,
+                ConfigStatus::Queued,
+                100,
+            ),
         ];
         let mut cached = HashSet::new();
         cached.insert("art1".to_string());
@@ -2027,17 +2300,194 @@ mod tests {
         );
 
         // Verify execution order and prefetch order agree on FIFO created_at even when artifact_id hashes sort oppositely
-        let mut c_early = mk_cfg("c_early", "zzz-early", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 100);
+        let mut c_early = mk_cfg(
+            "c_early",
+            "zzz-early",
+            HardwareTarget::GpuNvidia,
+            1,
+            ConfigStatus::Queued,
+            100,
+        );
         c_early.created_at = "2026-01-01T00:00:01Z".into();
-        let mut c_late = mk_cfg("c_late", "aaa-late", HardwareTarget::GpuNvidia, 1, ConfigStatus::Queued, 100);
+        let mut c_late = mk_cfg(
+            "c_late",
+            "aaa-late",
+            HardwareTarget::GpuNvidia,
+            1,
+            ConfigStatus::Queued,
+            100,
+        );
         c_late.created_at = "2026-01-01T00:00:02Z".into();
         let tasks = vec![mk_task("A01", TaskLevel::L1)];
         let fifo_cfgs = vec![c_late, c_early];
-        let wu = select_next_work_unit(&fifo_cfgs, &tasks, &[], &HashSet::new(), None, None, 3).unwrap();
+        let wu =
+            select_next_work_unit(&fifo_cfgs, &tasks, &[], &HashSet::new(), None, None, 3).unwrap();
         assert_eq!(wu.config_id, "c_early");
         assert_eq!(
             select_next_prefetch_artifact(&fifo_cfgs, &HashSet::new(), None, 2).as_deref(),
             Some("zzz-early")
+        );
+    }
+
+    fn mk_run(cfg: &str, task: &str, passed: bool) -> RunRecord {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("run-{cfg}-{task}"),
+            "config_id": cfg,
+            "task_id": task,
+            "repeat_idx": 0,
+            "opencode_version": "test",
+            "opencode_sha256": "test",
+            "status": RunStatus::Completed,
+            "passed": passed,
+            "logs_compressed": false,
+        }))
+        .unwrap()
+    }
+
+    /// L1 + L2 suite where config `id` passes `l2_pass` of 4 L2 tasks (and all L1).
+    fn runs_for(id: &str, l2_pass: usize) -> Vec<RunRecord> {
+        let mut v = vec![mk_run(id, "A01", true)];
+        for i in 0..4 {
+            v.push(mk_run(id, &format!("B0{i}"), i < l2_pass));
+        }
+        v
+    }
+
+    fn suite(with_l3: bool) -> Vec<TaskRecord> {
+        let mut t = vec![mk_task("A01", TaskLevel::L1)];
+        for i in 0..4 {
+            t.push(mk_task(&format!("B0{i}"), TaskLevel::L2));
+        }
+        if with_l3 {
+            t.push(mk_task("C01", TaskLevel::L3));
+        }
+        t
+    }
+
+    #[test]
+    fn retro_promotion_requires_l3_tasks() {
+        let cfgs = vec![mk_cfg(
+            "a",
+            "art",
+            HardwareTarget::Cpu,
+            2,
+            ConfigStatus::Completed,
+            100,
+        )];
+        let runs = runs_for("a", 4);
+        assert!(stage3_retro_promotions(&cfgs, &suite(false), &runs, 3, 0.15, 3).is_empty());
+        assert_eq!(
+            stage3_retro_promotions(&cfgs, &suite(true), &runs, 3, 0.15, 3),
+            vec!["a".to_string()]
+        );
+    }
+
+    #[test]
+    fn retro_promotion_applies_top_k_and_margin_gate() {
+        let mut cfgs = Vec::new();
+        let mut runs = Vec::new();
+        // Leader 100%; "close" within margin; "far" outside both top-K(=1) and margin.
+        for (id, l2) in [("lead", 4), ("close", 4), ("far", 0)] {
+            cfgs.push(mk_cfg(
+                id,
+                "art",
+                HardwareTarget::Cpu,
+                2,
+                ConfigStatus::Completed,
+                100,
+            ));
+            runs.extend(runs_for(id, l2));
+        }
+        let mut got = stage3_retro_promotions(&cfgs, &suite(true), &runs, 1, 0.15, 3);
+        got.sort();
+        assert_eq!(got, vec!["close".to_string(), "lead".to_string()]);
+    }
+
+    #[test]
+    fn retro_promotion_skips_non_completed_and_brute_force_always_qualifies() {
+        let mut cfgs = vec![
+            mk_cfg(
+                "lead",
+                "art",
+                HardwareTarget::Cpu,
+                2,
+                ConfigStatus::Completed,
+                100,
+            ),
+            mk_cfg(
+                "dq",
+                "art",
+                HardwareTarget::Cpu,
+                1,
+                ConfigStatus::Disqualified,
+                100,
+            ),
+            mk_cfg(
+                "pruned",
+                "art",
+                HardwareTarget::Cpu,
+                2,
+                ConfigStatus::Pruned,
+                100,
+            ),
+            mk_cfg(
+                "s3done",
+                "art",
+                HardwareTarget::Cpu,
+                3,
+                ConfigStatus::Completed,
+                100,
+            ),
+            mk_cfg(
+                "bf",
+                "art",
+                HardwareTarget::Cpu,
+                2,
+                ConfigStatus::Completed,
+                100,
+            ),
+        ];
+        cfgs[4].exec_mode = ExecMode::BruteForce;
+        let mut runs = runs_for("lead", 4);
+        runs.extend(runs_for("bf", 0));
+        runs.extend(runs_for("pruned", 0));
+        runs.extend(runs_for("s3done", 4));
+        for rep in 0..3 {
+            let mut r = mk_run("s3done", "C01", true);
+            r.repeat_idx = rep;
+            r.id = format!("run-s3done-C01-{rep}");
+            runs.push(r);
+        }
+        let mut got = stage3_retro_promotions(&cfgs, &suite(true), &runs, 1, 0.0, 3);
+        got.sort();
+        assert_eq!(got, vec!["bf".to_string(), "lead".to_string()]);
+    }
+
+    #[test]
+    fn retro_promotion_reopens_stage3_finishers_when_l3_suite_grows() {
+        let cfgs = vec![mk_cfg(
+            "s3",
+            "art",
+            HardwareTarget::Cpu,
+            3,
+            ConfigStatus::Completed,
+            100,
+        )];
+        let mut runs = runs_for("s3", 4);
+        for rep in 0..3 {
+            let mut r = mk_run("s3", "C01", true);
+            r.repeat_idx = rep;
+            r.id = format!("run-s3-C01-{rep}");
+            runs.push(r);
+        }
+        let mut tasks = suite(true);
+        // All registered L3 work done: stays completed.
+        assert!(stage3_retro_promotions(&cfgs, &tasks, &runs, 1, 0.0, 3).is_empty());
+        // A new L3 task appears: re-open to finish it.
+        tasks.push(mk_task("C02", TaskLevel::L3));
+        assert_eq!(
+            stage3_retro_promotions(&cfgs, &tasks, &runs, 1, 0.0, 3),
+            vec!["s3".to_string()]
         );
     }
 }

@@ -1,0 +1,1098 @@
+diff --git a/src/eval.rs b/src/eval.rs
+index bd1f37b..f25d880 100644
+--- a/src/eval.rs
++++ b/src/eval.rs
+@@ -1,6 +1,551 @@
+-use crate::parser::SelectStmt;
+-use crate::table::{Database, QueryResult, SqlError};
++use crate::parser::{AggFunc, BinOp, Expr, JoinKind, SelectItem, SelectStmt};
++use crate::table::{Database, QueryResult, SqlError, Value};
++use std::cmp::Ordering;
++use std::collections::HashMap;
+ 
+-pub fn execute_select(_db: &Database, _stmt: &SelectStmt) -> Result<QueryResult, SqlError> {
+-    Err(SqlError::Runtime("unimplemented executor".into()))
++#[derive(Debug, Clone)]
++struct ColMeta {
++    table_alias: String,
++    col_name: String,
++}
++
++#[derive(Debug, Clone)]
++struct Env {
++    cols: Vec<ColMeta>,
++}
++
++impl Env {
++    fn resolve(&self, table: Option<&str>, name: &str) -> Result<usize, SqlError> {
++        let mut hits = Vec::new();
++        for (i, c) in self.cols.iter().enumerate() {
++            if c.col_name == name {
++                if let Some(t) = table {
++                    if c.table_alias == t {
++                        hits.push(i);
++                    }
++                } else {
++                    hits.push(i);
++                }
++            }
++        }
++        match hits.len() {
++            0 => Err(SqlError::UnknownColumn(match table {
++                Some(t) => format!("{t}.{name}"),
++                None => name.to_string(),
++            })),
++            1 => Ok(hits[0]),
++            _ => Err(SqlError::AmbiguousColumn(name.to_string())),
++        }
++    }
++}
++
++fn has_aggregate(e: &Expr) -> bool {
++    match e {
++        Expr::Aggregate { .. } => true,
++        Expr::UnaryNeg(x) | Expr::Not(x) | Expr::IsNull { expr: x, .. } => has_aggregate(x),
++        Expr::Binary { left, right, .. } => has_aggregate(left) || has_aggregate(right),
++        Expr::Literal(_) | Expr::Column { .. } => false,
++    }
++}
++
++fn as_bool3(v: &Value) -> Result<Option<bool>, SqlError> {
++    match v {
++        Value::Bool(b) => Ok(Some(*b)),
++        Value::Null => Ok(None),
++        _ => Err(SqlError::Runtime(format!("expected boolean, got {v:?}"))),
++    }
++}
++
++fn cmp_values(a: &Value, b: &Value) -> Result<Option<Ordering>, SqlError> {
++    match (a, b) {
++        (Value::Null, _) | (_, Value::Null) => Ok(None),
++        (Value::Int(x), Value::Int(y)) => Ok(Some(x.cmp(y))),
++        (Value::Int(x), Value::Float(y)) => Ok((*x as f64).partial_cmp(y)),
++        (Value::Float(x), Value::Int(y)) => Ok(x.partial_cmp(&(*y as f64))),
++        (Value::Float(x), Value::Float(y)) => Ok(x.partial_cmp(y)),
++        (Value::Str(x), Value::Str(y)) => Ok(Some(x.cmp(y))),
++        (Value::Bool(x), Value::Bool(y)) => Ok(Some(x.cmp(y))),
++        _ => Err(SqlError::Runtime(format!("cannot compare {a:?} and {b:?}"))),
++    }
++}
++
++fn eval_arith(op: &BinOp, a: &Value, b: &Value) -> Result<Value, SqlError> {
++    if matches!(a, Value::Null) || matches!(b, Value::Null) {
++        return Ok(Value::Null);
++    }
++    match (a, b) {
++        (Value::Int(x), Value::Int(y)) => match op {
++            BinOp::Add => Ok(Value::Int(x + y)),
++            BinOp::Sub => Ok(Value::Int(x - y)),
++            BinOp::Mul => Ok(Value::Int(x * y)),
++            BinOp::Div => {
++                if *y == 0 { return Err(SqlError::Runtime("division by zero".into())); }
++                Ok(Value::Float(*x as f64 / *y as f64))
++            }
++            _ => unreachable!(),
++        },
++        (Value::Int(x), Value::Float(y)) => eval_arith_f(op, *x as f64, *y),
++        (Value::Float(x), Value::Int(y)) => eval_arith_f(op, *x, *y as f64),
++        (Value::Float(x), Value::Float(y)) => eval_arith_f(op, *x, *y),
++        _ => Err(SqlError::Runtime(format!("arithmetic on non-numeric {a:?}, {b:?}"))),
++    }
++}
++
++fn eval_arith_f(op: &BinOp, x: f64, y: f64) -> Result<Value, SqlError> {
++    match op {
++        BinOp::Add => Ok(Value::Float(x + y)),
++        BinOp::Sub => Ok(Value::Float(x - y)),
++        BinOp::Mul => Ok(Value::Float(x * y)),
++        BinOp::Div => {
++            if y == 0.0 { return Err(SqlError::Runtime("division by zero".into())); }
++            Ok(Value::Float(x / y))
++        }
++        _ => unreachable!(),
++    }
++}
++
++fn eval_expr_row(
++    e: &Expr,
++    env: &Env,
++    row: &[Value],
++    aliases: Option<&HashMap<String, Value>>,
++) -> Result<Value, SqlError> {
++    match e {
++        Expr::Literal(v) => Ok(v.clone()),
++        Expr::Column { table, name } => {
++            if table.is_none() {
++                if let Some(am) = aliases {
++                    if let Some(v) = am.get(name) {
++                        return Ok(v.clone());
++                    }
++                }
++            }
++            let idx = env.resolve(table.as_deref(), name)?;
++            Ok(row[idx].clone())
++        }
++        Expr::UnaryNeg(inner) => match eval_expr_row(inner, env, row, aliases)? {
++            Value::Null => Ok(Value::Null),
++            Value::Int(n) => Ok(Value::Int(-n)),
++            Value::Float(f) => Ok(Value::Float(-f)),
++            other => Err(SqlError::Runtime(format!("cannot negate {other:?}"))),
++        },
++        Expr::Not(inner) => match as_bool3(&eval_expr_row(inner, env, row, aliases)?)? {
++            None => Ok(Value::Null),
++            Some(b) => Ok(Value::Bool(!b)),
++        },
++        Expr::IsNull { expr, negated } => {
++            let v = eval_expr_row(expr, env, row, aliases)?;
++            let is_null = matches!(v, Value::Null);
++            Ok(Value::Bool(if *negated { !is_null } else { is_null }))
++        }
++        Expr::Binary { op, left, right } => match op {
++            BinOp::And => {
++                let l = as_bool3(&eval_expr_row(left, env, row, aliases)?)?;
++                let r = as_bool3(&eval_expr_row(right, env, row, aliases)?)?;
++                Ok(match (l, r) {
++                    (Some(false), _) | (_, Some(false)) => Value::Bool(false),
++                    (Some(true), Some(true)) => Value::Bool(true),
++                    _ => Value::Null,
++                })
++            }
++            BinOp::Or => {
++                let l = as_bool3(&eval_expr_row(left, env, row, aliases)?)?;
++                let r = as_bool3(&eval_expr_row(right, env, row, aliases)?)?;
++                Ok(match (l, r) {
++                    (Some(true), _) | (_, Some(true)) => Value::Bool(true),
++                    (Some(false), Some(false)) => Value::Bool(false),
++                    _ => Value::Null,
++                })
++            }
++            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
++                let l = eval_expr_row(left, env, row, aliases)?;
++                let r = eval_expr_row(right, env, row, aliases)?;
++                eval_arith(op, &l, &r)
++            }
++            BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => {
++                let l = eval_expr_row(left, env, row, aliases)?;
++                let r = eval_expr_row(right, env, row, aliases)?;
++                let ord = cmp_values(&l, &r)?;
++                Ok(match ord {
++                    None => Value::Null,
++                    Some(o) => Value::Bool(match op {
++                        BinOp::Eq => o == Ordering::Equal,
++                        BinOp::Neq => o != Ordering::Equal,
++                        BinOp::Lt => o == Ordering::Less,
++                        BinOp::Lte => o != Ordering::Greater,
++                        BinOp::Gt => o == Ordering::Greater,
++                        BinOp::Gte => o != Ordering::Less,
++                        _ => unreachable!(),
++                    }),
++                })
++            }
++        },
++        Expr::Aggregate { .. } => Err(SqlError::Runtime("aggregate outside group context".into())),
++    }
++}
++
++fn eval_expr_group(
++    e: &Expr,
++    env: &Env,
++    rows: &[&Vec<Value>],
++    aliases: Option<&HashMap<String, Value>>,
++) -> Result<Value, SqlError> {
++    match e {
++        Expr::Literal(v) => Ok(v.clone()),
++        Expr::Column { table, name } => {
++            if table.is_none() {
++                if let Some(am) = aliases {
++                    if let Some(v) = am.get(name) {
++                        return Ok(v.clone());
++                    }
++                }
++            }
++            let first = rows.first().ok_or_else(|| SqlError::Runtime("column in empty aggregate".into()))?;
++            let idx = env.resolve(table.as_deref(), name)?;
++            Ok(first[idx].clone())
++        }
++        Expr::UnaryNeg(inner) => match eval_expr_group(inner, env, rows, aliases)? {
++            Value::Null => Ok(Value::Null),
++            Value::Int(n) => Ok(Value::Int(-n)),
++            Value::Float(f) => Ok(Value::Float(-f)),
++            other => Err(SqlError::Runtime(format!("cannot negate {other:?}"))),
++        },
++        Expr::Not(inner) => match as_bool3(&eval_expr_group(inner, env, rows, aliases)?)? {
++            None => Ok(Value::Null),
++            Some(b) => Ok(Value::Bool(!b)),
++        },
++        Expr::IsNull { expr, negated } => {
++            let v = eval_expr_group(expr, env, rows, aliases)?;
++            let is_null = matches!(v, Value::Null);
++            Ok(Value::Bool(if *negated { !is_null } else { is_null }))
++        }
++        Expr::Binary { op, left, right } => match op {
++            BinOp::And => {
++                let l = as_bool3(&eval_expr_group(left, env, rows, aliases)?)?;
++                let r = as_bool3(&eval_expr_group(right, env, rows, aliases)?)?;
++                Ok(match (l, r) {
++                    (Some(false), _) | (_, Some(false)) => Value::Bool(false),
++                    (Some(true), Some(true)) => Value::Bool(true),
++                    _ => Value::Null,
++                })
++            }
++            BinOp::Or => {
++                let l = as_bool3(&eval_expr_group(left, env, rows, aliases)?)?;
++                let r = as_bool3(&eval_expr_group(right, env, rows, aliases)?)?;
++                Ok(match (l, r) {
++                    (Some(true), _) | (_, Some(true)) => Value::Bool(true),
++                    (Some(false), Some(false)) => Value::Bool(false),
++                    _ => Value::Null,
++                })
++            }
++            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div => {
++                let l = eval_expr_group(left, env, rows, aliases)?;
++                let r = eval_expr_group(right, env, rows, aliases)?;
++                eval_arith(op, &l, &r)
++            }
++            BinOp::Eq | BinOp::Neq | BinOp::Lt | BinOp::Lte | BinOp::Gt | BinOp::Gte => {
++                let l = eval_expr_group(left, env, rows, aliases)?;
++                let r = eval_expr_group(right, env, rows, aliases)?;
++                let ord = cmp_values(&l, &r)?;
++                Ok(match ord {
++                    None => Value::Null,
++                    Some(o) => Value::Bool(match op {
++                        BinOp::Eq => o == Ordering::Equal,
++                        BinOp::Neq => o != Ordering::Equal,
++                        BinOp::Lt => o == Ordering::Less,
++                        BinOp::Lte => o != Ordering::Greater,
++                        BinOp::Gt => o == Ordering::Greater,
++                        BinOp::Gte => o != Ordering::Less,
++                        _ => unreachable!(),
++                    }),
++                })
++            }
++        },
++        Expr::Aggregate { func, arg } => match func {
++            AggFunc::CountStar => Ok(Value::Int(rows.len() as i64)),
++            AggFunc::Count => {
++                let a = arg.as_ref().unwrap();
++                let mut cnt = 0i64;
++                for r in rows {
++                    if !matches!(eval_expr_row(a, env, r, None)?, Value::Null) {
++                        cnt += 1;
++                    }
++                }
++                Ok(Value::Int(cnt))
++            }
++            AggFunc::Sum => {
++                let a = arg.as_ref().unwrap();
++                let mut sum_i = 0i64;
++                let mut sum_f = 0.0f64;
++                let mut is_float = false;
++                let mut any = false;
++                for r in rows {
++                    match eval_expr_row(a, env, r, None)? {
++                        Value::Null => {}
++                        Value::Int(n) => {
++                            any = true;
++                            if is_float { sum_f += n as f64; } else { sum_i += n; }
++                        }
++                        Value::Float(f) => {
++                            any = true;
++                            if !is_float { is_float = true; sum_f = sum_i as f64; }
++                            sum_f += f;
++                        }
++                        other => return Err(SqlError::Runtime(format!("SUM on {other:?}"))),
++                    }
++                }
++                if !any { Ok(Value::Null) } else if is_float { Ok(Value::Float(sum_f)) } else { Ok(Value::Int(sum_i)) }
++            }
++            AggFunc::Avg => {
++                let a = arg.as_ref().unwrap();
++                let mut sum = 0.0f64;
++                let mut cnt = 0usize;
++                for r in rows {
++                    match eval_expr_row(a, env, r, None)? {
++                        Value::Null => {}
++                        Value::Int(n) => { sum += n as f64; cnt += 1; }
++                        Value::Float(f) => { sum += f; cnt += 1; }
++                        other => return Err(SqlError::Runtime(format!("AVG on {other:?}"))),
++                    }
++                }
++                if cnt == 0 { Ok(Value::Null) } else { Ok(Value::Float(sum / cnt as f64)) }
++            }
++            AggFunc::Min | AggFunc::Max => {
++                let a = arg.as_ref().unwrap();
++                let mut best: Option<Value> = None;
++                for r in rows {
++                    let v = eval_expr_row(a, env, r, None)?;
++                    if matches!(v, Value::Null) { continue; }
++                    best = Some(match best {
++                        None => v,
++                        Some(cur) => {
++                            let ord = cmp_values(&v, &cur)?.unwrap_or(Ordering::Equal);
++                            let take = if *func == AggFunc::Min { ord == Ordering::Less } else { ord == Ordering::Greater };
++                            if take { v } else { cur }
++                        }
++                    });
++                }
++                Ok(best.unwrap_or(Value::Null))
++            }
++        },
++    }
++}
++
++#[derive(Debug, Clone, PartialEq, Eq, Hash)]
++enum GroupKeyVal {
++    Null,
++    Int(i64),
++    FloatBits(u64),
++    Str(String),
++    Bool(bool),
++}
++
++fn to_group_key(v: &Value) -> GroupKeyVal {
++    match v {
++        Value::Null => GroupKeyVal::Null,
++        Value::Int(n) => GroupKeyVal::Int(*n),
++        Value::Float(f) => GroupKeyVal::FloatBits(f.to_bits()),
++        Value::Str(s) => GroupKeyVal::Str(s.clone()),
++        Value::Bool(b) => GroupKeyVal::Bool(*b),
++    }
++}
++
++fn default_col_name(expr: &Expr) -> String {
++    match expr {
++        Expr::Column { name, .. } => name.clone(),
++        _ => format!("{expr:?}"),
++    }
++}
++
++pub fn execute_select(db: &Database, stmt: &SelectStmt) -> Result<QueryResult, SqlError> {
++    let base_tbl = db
++        .tables
++        .get(&stmt.from.name)
++        .ok_or_else(|| SqlError::UnknownTable(stmt.from.name.clone()))?;
++    let base_alias = stmt.from.alias.clone().unwrap_or_else(|| base_tbl.name.clone());
++
++    let mut env = Env {
++        cols: base_tbl
++            .columns
++            .iter()
++            .map(|c| ColMeta { table_alias: base_alias.clone(), col_name: c.clone() })
++            .collect(),
++    };
++    let mut rows: Vec<Vec<Value>> = base_tbl.rows.clone();
++
++    for j in &stmt.joins {
++        let rt = db
++            .tables
++            .get(&j.table.name)
++            .ok_or_else(|| SqlError::UnknownTable(j.table.name.clone()))?;
++        let r_alias = j.table.alias.clone().unwrap_or_else(|| rt.name.clone());
++        let r_width = rt.columns.len();
++        for c in &rt.columns {
++            env.cols.push(ColMeta { table_alias: r_alias.clone(), col_name: c.clone() });
++        }
++        let mut joined = Vec::new();
++        for lr in &rows {
++            let mut matched = false;
++            for rr in &rt.rows {
++                let mut cand = Vec::with_capacity(lr.len() + r_width);
++                cand.extend_from_slice(lr);
++                cand.extend_from_slice(rr);
++                if eval_expr_row(&j.on, &env, &cand, None)? == Value::Bool(true) {
++                    matched = true;
++                    joined.push(cand);
++                }
++            }
++            if !matched && j.kind == JoinKind::Left {
++                let mut cand = Vec::with_capacity(lr.len() + r_width);
++                cand.extend_from_slice(lr);
++                cand.resize(lr.len() + r_width, Value::Null);
++                joined.push(cand);
++            }
++        }
++        rows = joined;
++    }
++
++    if let Some(ref w) = stmt.where_clause {
++        let mut filtered = Vec::new();
++        for r in rows {
++            if eval_expr_row(w, &env, &r, None)? == Value::Bool(true) {
++                filtered.push(r);
++            }
++        }
++        rows = filtered;
++    }
++
++    let is_grouped = !stmt.group_by.is_empty()
++        || stmt.having.is_some()
++        || stmt.items.iter().any(|it| match it {
++            SelectItem::Expr { expr, .. } => has_aggregate(expr),
++            SelectItem::Wildcard(_) => false,
++        });
++
++    // Build output schema (columns + expressions)
++    let mut out_cols: Vec<String> = Vec::new();
++    let mut out_exprs: Vec<(Expr, Option<String>)> = Vec::new();
++    for it in &stmt.items {
++        match it {
++            SelectItem::Wildcard(tbl_opt) => {
++                for c in &env.cols {
++                    if tbl_opt.as_deref().map_or(true, |t| c.table_alias == t) {
++                        out_cols.push(c.col_name.clone());
++                        out_exprs.push((
++                            Expr::Column { table: Some(c.table_alias.clone()), name: c.col_name.clone() },
++                            None,
++                        ));
++                    }
++                }
++            }
++            SelectItem::Expr { expr, alias } => {
++                let cname = alias.clone().unwrap_or_else(|| default_col_name(expr));
++                out_cols.push(cname);
++                out_exprs.push((expr.clone(), alias.clone()));
++            }
++        }
++    }
++
++    let mut result_with_keys: Vec<(Vec<Value>, Vec<Value>)> = Vec::new();
++
++    if is_grouped {
++        let mut groups: Vec<Vec<&Vec<Value>>> = Vec::new();
++        if stmt.group_by.is_empty() {
++            groups.push(rows.iter().collect());
++        } else {
++            let mut key_to_idx: HashMap<Vec<GroupKeyVal>, usize> = HashMap::new();
++            for r in &rows {
++                let mut key = Vec::with_capacity(stmt.group_by.len());
++                for ge in &stmt.group_by {
++                    key.push(to_group_key(&eval_expr_row(ge, &env, r, None)?));
++                }
++                if let Some(&gi) = key_to_idx.get(&key) {
++                    groups[gi].push(r);
++                } else {
++                    let gi = groups.len();
++                    key_to_idx.insert(key, gi);
++                    groups.push(vec![r]);
++                }
++            }
++        }
++
++        for grp in groups {
++            if let Some(ref hav) = stmt.having {
++                if eval_expr_group(hav, &env, &grp, None)? != Value::Bool(true) {
++                    continue;
++                }
++            }
++            let mut out_row = Vec::with_capacity(out_exprs.len());
++            let mut alias_map = HashMap::new();
++            for (expr, alias) in &out_exprs {
++                let v = eval_expr_group(expr, &env, &grp, None)?;
++                if let Some(a) = alias {
++                    alias_map.insert(a.clone(), v.clone());
++                }
++                out_row.push(v);
++            }
++            let mut sort_keys = Vec::with_capacity(stmt.order_by.len());
++            for ob in &stmt.order_by {
++                sort_keys.push(eval_expr_group(&ob.expr, &env, &grp, Some(&alias_map))?);
++            }
++            result_with_keys.push((out_row, sort_keys));
++        }
++    } else {
++        for r in &rows {
++            let mut out_row = Vec::with_capacity(out_exprs.len());
++            let mut alias_map = HashMap::new();
++            for (expr, alias) in &out_exprs {
++                let v = eval_expr_row(expr, &env, r, None)?;
++                if let Some(a) = alias {
++                    alias_map.insert(a.clone(), v.clone());
++                }
++                out_row.push(v);
++            }
++            let mut sort_keys = Vec::with_capacity(stmt.order_by.len());
++            for ob in &stmt.order_by {
++                sort_keys.push(eval_expr_row(&ob.expr, &env, r, Some(&alias_map))?);
++            }
++            result_with_keys.push((out_row, sort_keys));
++        }
++    }
++
++    if !stmt.order_by.is_empty() {
++        let mut sort_err: Option<SqlError> = None;
++        result_with_keys.sort_by(|a, b| {
++            for (idx, ob) in stmt.order_by.iter().enumerate() {
++                let va = &a.1[idx];
++                let vb = &b.1[idx];
++                let nulls_first = ob.nulls_first.unwrap_or(ob.desc);
++                let ord = match (va, vb) {
++                    (Value::Null, Value::Null) => Ordering::Equal,
++                    (Value::Null, _) => if nulls_first { Ordering::Less } else { Ordering::Greater },
++                    (_, Value::Null) => if nulls_first { Ordering::Greater } else { Ordering::Less },
++                    _ => match cmp_values(va, vb) {
++                        Ok(Some(o)) => if ob.desc { o.reverse() } else { o },
++                        Ok(None) => Ordering::Equal,
++                        Err(e) => { sort_err = Some(e); Ordering::Equal }
++                    },
++                };
++                if ord != Ordering::Equal {
++                    return ord;
++                }
++            }
++            Ordering::Equal
++        });
++        if let Some(e) = sort_err {
++            return Err(e);
++        }
++    }
++
++    let offset = stmt.offset.unwrap_or(0);
++    let mut final_rows: Vec<Vec<Value>> = result_with_keys
++        .into_iter()
++        .skip(offset)
++        .map(|(r, _)| r)
++        .collect();
++    if let Some(lim) = stmt.limit {
++        final_rows.truncate(lim);
++    }
++
++    Ok(QueryResult { columns: out_cols, rows: final_rows })
+ }
+diff --git a/src/lexer.rs b/src/lexer.rs
+index 942e3be..5819d6c 100644
+--- a/src/lexer.rs
++++ b/src/lexer.rs
+@@ -23,6 +23,110 @@ pub enum Token {
+     Semicolon,
+ }
+ 
+-pub fn tokenize(_sql: &str) -> Result<Vec<Token>, SqlError> {
+-    Err(SqlError::Syntax("unimplemented lexer".into()))
++pub fn tokenize(sql: &str) -> Result<Vec<Token>, SqlError> {
++    let bytes = sql.as_bytes();
++    let mut i = 0;
++    let mut out = Vec::new();
++    while i < bytes.len() {
++        let b = bytes[i];
++        if b.is_ascii_whitespace() {
++            i += 1;
++            continue;
++        }
++        match b {
++            b'*' => { out.push(Token::Star); i += 1; }
++            b',' => { out.push(Token::Comma); i += 1; }
++            b'.' => { out.push(Token::Dot); i += 1; }
++            b'(' => { out.push(Token::LParen); i += 1; }
++            b')' => { out.push(Token::RParen); i += 1; }
++            b'+' => { out.push(Token::Plus); i += 1; }
++            b'-' => {
++                if i + 1 < bytes.len() && bytes[i + 1] == b'-' {
++                    while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
++                } else {
++                    out.push(Token::Minus);
++                    i += 1;
++                }
++            }
++            b'/' => { out.push(Token::Slash); i += 1; }
++            b';' => { out.push(Token::Semicolon); i += 1; }
++            b'=' => { out.push(Token::Eq); i += 1; }
++            b'!' => {
++                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
++                    out.push(Token::Neq);
++                    i += 2;
++                } else {
++                    return Err(SqlError::Syntax("unexpected '!'".into()));
++                }
++            }
++            b'<' => {
++                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
++                    out.push(Token::Lte); i += 2;
++                } else if i + 1 < bytes.len() && bytes[i + 1] == b'>' {
++                    out.push(Token::Neq); i += 2;
++                } else {
++                    out.push(Token::Lt); i += 1;
++                }
++            }
++            b'>' => {
++                if i + 1 < bytes.len() && bytes[i + 1] == b'=' {
++                    out.push(Token::Gte); i += 2;
++                } else {
++                    out.push(Token::Gt); i += 1;
++                }
++            }
++            b'\'' => {
++                i += 1;
++                let mut s = String::new();
++                let mut closed = false;
++                while i < bytes.len() {
++                    if bytes[i] == b'\'' {
++                        if i + 1 < bytes.len() && bytes[i + 1] == b'\'' {
++                            s.push('\'');
++                            i += 2;
++                        } else {
++                            i += 1;
++                            closed = true;
++                            break;
++                        }
++                    } else {
++                        let ch = sql[i..].chars().next().unwrap();
++                        s.push(ch);
++                        i += ch.len_utf8();
++                    }
++                }
++                if !closed {
++                    return Err(SqlError::Syntax("unterminated string literal".into()));
++                }
++                out.push(Token::Str(s));
++            }
++            b'0'..=b'9' => {
++                let start = i;
++                let mut is_float = false;
++                while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
++                if i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
++                    is_float = true;
++                    i += 1;
++                    while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
++                }
++                let raw = &sql[start..i];
++                if is_float {
++                    let f: f64 = raw.parse().map_err(|_| SqlError::Syntax(format!("bad float {raw}")))?;
++                    out.push(Token::Float(f));
++                } else {
++                    let n: i64 = raw.parse().map_err(|_| SqlError::Syntax(format!("bad int {raw}")))?;
++                    out.push(Token::Int(n));
++                }
++            }
++            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
++                let start = i;
++                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
++                    i += 1;
++                }
++                out.push(Token::Ident(sql[start..i].to_string()));
++            }
++            _ => return Err(SqlError::Syntax(format!("unexpected char '{}'", b as char))),
++        }
++    }
++    Ok(out)
+ }
+diff --git a/src/parser.rs b/src/parser.rs
+index 3ed7711..1816c27 100644
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -1,9 +1,412 @@
+ use crate::lexer::Token;
+-use crate::table::SqlError;
++use crate::table::{SqlError, Value};
++
++#[derive(Debug, Clone, PartialEq)]
++pub enum BinOp {
++    Add, Sub, Mul, Div,
++    Eq, Neq, Lt, Lte, Gt, Gte,
++    And, Or,
++}
++
++#[derive(Debug, Clone, PartialEq)]
++pub enum AggFunc {
++    CountStar,
++    Count,
++    Sum,
++    Min,
++    Max,
++    Avg,
++}
++
++#[derive(Debug, Clone, PartialEq)]
++pub enum Expr {
++    Literal(Value),
++    Column { table: Option<String>, name: String },
++    UnaryNeg(Box<Expr>),
++    Not(Box<Expr>),
++    IsNull { expr: Box<Expr>, negated: bool },
++    Binary { op: BinOp, left: Box<Expr>, right: Box<Expr> },
++    Aggregate { func: AggFunc, arg: Option<Box<Expr>> },
++}
+ 
+ #[derive(Debug, Clone)]
+-pub struct SelectStmt;
++pub enum SelectItem {
++    Wildcard(Option<String>),
++    Expr { expr: Expr, alias: Option<String> },
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub enum JoinKind {
++    Inner,
++    Left,
++}
++
++#[derive(Debug, Clone)]
++pub struct TableRef {
++    pub name: String,
++    pub alias: Option<String>,
++}
++
++#[derive(Debug, Clone)]
++pub struct JoinClause {
++    pub kind: JoinKind,
++    pub table: TableRef,
++    pub on: Expr,
++}
++
++#[derive(Debug, Clone)]
++pub struct OrderByItem {
++    pub expr: Expr,
++    pub desc: bool,
++    pub nulls_first: Option<bool>,
++}
++
++#[derive(Debug, Clone)]
++pub struct SelectStmt {
++    pub items: Vec<SelectItem>,
++    pub from: TableRef,
++    pub joins: Vec<JoinClause>,
++    pub where_clause: Option<Expr>,
++    pub group_by: Vec<Expr>,
++    pub having: Option<Expr>,
++    pub order_by: Vec<OrderByItem>,
++    pub limit: Option<usize>,
++    pub offset: Option<usize>,
++}
++
++struct Parser<'a> {
++    toks: &'a [Token],
++    pos: usize,
++}
++
++const KEYWORDS: &[&str] = &[
++    "SELECT", "FROM", "WHERE", "JOIN", "INNER", "LEFT", "OUTER", "ON", "AS",
++    "GROUP", "BY", "HAVING", "ORDER", "ASC", "DESC", "NULLS", "FIRST", "LAST",
++    "LIMIT", "OFFSET", "AND", "OR", "NOT", "IS", "NULL", "TRUE", "FALSE",
++];
++
++impl<'a> Parser<'a> {
++    fn peek(&self) -> Option<&'a Token> { self.toks.get(self.pos) }
++    fn next(&mut self) -> Option<&'a Token> {
++        let t = self.toks.get(self.pos);
++        if t.is_some() { self.pos += 1; }
++        t
++    }
++    fn peek_kw(&self, kw: &str) -> bool {
++        matches!(self.peek(), Some(Token::Ident(s)) if s.eq_ignore_ascii_case(kw))
++    }
++    fn eat_kw(&mut self, kw: &str) -> bool {
++        if self.peek_kw(kw) { self.pos += 1; true } else { false }
++    }
++    fn expect_kw(&mut self, kw: &str) -> Result<(), SqlError> {
++        if self.eat_kw(kw) { Ok(()) } else { Err(SqlError::Syntax(format!("expected {kw}"))) }
++    }
++    fn expect_ident(&mut self) -> Result<String, SqlError> {
++        match self.next() {
++            Some(Token::Ident(s)) => Ok(s.clone()),
++            other => Err(SqlError::Syntax(format!("expected identifier, got {other:?}"))),
++        }
++    }
++    fn is_non_kw_ident(&self) -> bool {
++        match self.peek() {
++            Some(Token::Ident(s)) => !KEYWORDS.iter().any(|k| s.eq_ignore_ascii_case(k)),
++            _ => false,
++        }
++    }
++
++    fn parse_table_ref(&mut self) -> Result<TableRef, SqlError> {
++        let name = self.expect_ident()?;
++        let alias = if self.eat_kw("AS") {
++            Some(self.expect_ident()?)
++        } else if self.is_non_kw_ident() {
++            Some(self.expect_ident()?)
++        } else {
++            None
++        };
++        Ok(TableRef { name, alias })
++    }
++
++    fn parse_stmt(&mut self) -> Result<SelectStmt, SqlError> {
++        self.expect_kw("SELECT")?;
++        let mut items = Vec::new();
++        loop {
++            if matches!(self.peek(), Some(Token::Star)) {
++                self.next();
++                items.push(SelectItem::Wildcard(None));
++            } else if matches!(self.peek(), Some(Token::Ident(_)))
++                && matches!(self.toks.get(self.pos + 1), Some(Token::Dot))
++                && matches!(self.toks.get(self.pos + 2), Some(Token::Star))
++            {
++                let tbl = self.expect_ident()?;
++                self.next(); // .
++                self.next(); // *
++                items.push(SelectItem::Wildcard(Some(tbl)));
++            } else {
++                let expr = self.parse_expr()?;
++                let alias = if self.eat_kw("AS") {
++                    Some(self.expect_ident()?)
++                } else if self.is_non_kw_ident() {
++                    Some(self.expect_ident()?)
++                } else {
++                    None
++                };
++                items.push(SelectItem::Expr { expr, alias });
++            }
++            if matches!(self.peek(), Some(Token::Comma)) {
++                self.next();
++            } else {
++                break;
++            }
++        }
++
++        self.expect_kw("FROM")?;
++        let from = self.parse_table_ref()?;
++
++        let mut joins = Vec::new();
++        loop {
++            let kind = if self.eat_kw("INNER") {
++                self.expect_kw("JOIN")?;
++                JoinKind::Inner
++            } else if self.eat_kw("LEFT") {
++                let _ = self.eat_kw("OUTER");
++                self.expect_kw("JOIN")?;
++                JoinKind::Left
++            } else if self.eat_kw("JOIN") {
++                JoinKind::Inner
++            } else {
++                break;
++            };
++            let table = self.parse_table_ref()?;
++            self.expect_kw("ON")?;
++            let on = self.parse_expr()?;
++            joins.push(JoinClause { kind, table, on });
++        }
++
++        let where_clause = if self.eat_kw("WHERE") {
++            Some(self.parse_expr()?)
++        } else {
++            None
++        };
++
++        let mut group_by = Vec::new();
++        if self.eat_kw("GROUP") {
++            self.expect_kw("BY")?;
++            loop {
++                group_by.push(self.parse_expr()?);
++                if matches!(self.peek(), Some(Token::Comma)) { self.next(); } else { break; }
++            }
++        }
++
++        let having = if self.eat_kw("HAVING") {
++            Some(self.parse_expr()?)
++        } else {
++            None
++        };
++
++        let mut order_by = Vec::new();
++        if self.eat_kw("ORDER") {
++            self.expect_kw("BY")?;
++            loop {
++                let expr = self.parse_expr()?;
++                let desc = if self.eat_kw("DESC") {
++                    true
++                } else {
++                    let _ = self.eat_kw("ASC");
++                    false
++                };
++                let nulls_first = if self.eat_kw("NULLS") {
++                    if self.eat_kw("FIRST") {
++                        Some(true)
++                    } else if self.eat_kw("LAST") {
++                        Some(false)
++                    } else {
++                        return Err(SqlError::Syntax("expected FIRST or LAST after NULLS".into()));
++                    }
++                } else {
++                    None
++                };
++                order_by.push(OrderByItem { expr, desc, nulls_first });
++                if matches!(self.peek(), Some(Token::Comma)) { self.next(); } else { break; }
++            }
++        }
++
++        let mut limit = None;
++        let mut offset = None;
++        loop {
++            if self.eat_kw("LIMIT") {
++                match self.next() {
++                    Some(Token::Int(n)) if *n >= 0 => limit = Some(*n as usize),
++                    _ => return Err(SqlError::Syntax("expected non-negative integer for LIMIT".into())),
++                }
++            } else if self.eat_kw("OFFSET") {
++                match self.next() {
++                    Some(Token::Int(n)) if *n >= 0 => offset = Some(*n as usize),
++                    _ => return Err(SqlError::Syntax("expected non-negative integer for OFFSET".into())),
++                }
++            } else {
++                break;
++            }
++        }
++
++        while matches!(self.peek(), Some(Token::Semicolon)) {
++            self.next();
++        }
++        if let Some(tok) = self.peek() {
++            return Err(SqlError::Syntax(format!("unexpected trailing token {tok:?}")));
++        }
++
++        Ok(SelectStmt { items, from, joins, where_clause, group_by, having, order_by, limit, offset })
++    }
++
++    fn parse_expr(&mut self) -> Result<Expr, SqlError> { self.parse_or() }
++
++    fn parse_or(&mut self) -> Result<Expr, SqlError> {
++        let mut lhs = self.parse_and()?;
++        while self.eat_kw("OR") {
++            let rhs = self.parse_and()?;
++            lhs = Expr::Binary { op: BinOp::Or, left: Box::new(lhs), right: Box::new(rhs) };
++        }
++        Ok(lhs)
++    }
++
++    fn parse_and(&mut self) -> Result<Expr, SqlError> {
++        let mut lhs = self.parse_not()?;
++        while self.eat_kw("AND") {
++            let rhs = self.parse_not()?;
++            lhs = Expr::Binary { op: BinOp::And, left: Box::new(lhs), right: Box::new(rhs) };
++        }
++        Ok(lhs)
++    }
++
++    fn parse_not(&mut self) -> Result<Expr, SqlError> {
++        if self.eat_kw("NOT") {
++            return Ok(Expr::Not(Box::new(self.parse_not()?)));
++        }
++        self.parse_cmp()
++    }
++
++    fn parse_cmp(&mut self) -> Result<Expr, SqlError> {
++        let mut lhs = self.parse_add()?;
++        if self.eat_kw("IS") {
++            let negated = self.eat_kw("NOT");
++            self.expect_kw("NULL")?;
++            return Ok(Expr::IsNull { expr: Box::new(lhs), negated });
++        }
++        let op = match self.peek() {
++            Some(Token::Eq) => Some(BinOp::Eq),
++            Some(Token::Neq) => Some(BinOp::Neq),
++            Some(Token::Lt) => Some(BinOp::Lt),
++            Some(Token::Lte) => Some(BinOp::Lte),
++            Some(Token::Gt) => Some(BinOp::Gt),
++            Some(Token::Gte) => Some(BinOp::Gte),
++            _ => None,
++        };
++        if let Some(op) = op {
++            self.next();
++            let rhs = self.parse_add()?;
++            lhs = Expr::Binary { op, left: Box::new(lhs), right: Box::new(rhs) };
++        }
++        Ok(lhs)
++    }
++
++    fn parse_add(&mut self) -> Result<Expr, SqlError> {
++        let mut lhs = self.parse_mul()?;
++        loop {
++            let op = match self.peek() {
++                Some(Token::Plus) => BinOp::Add,
++                Some(Token::Minus) => BinOp::Sub,
++                _ => break,
++            };
++            self.next();
++            let rhs = self.parse_mul()?;
++            lhs = Expr::Binary { op, left: Box::new(lhs), right: Box::new(rhs) };
++        }
++        Ok(lhs)
++    }
++
++    fn parse_mul(&mut self) -> Result<Expr, SqlError> {
++        let mut lhs = self.parse_unary()?;
++        loop {
++            let op = match self.peek() {
++                Some(Token::Star) => BinOp::Mul,
++                Some(Token::Slash) => BinOp::Div,
++                _ => break,
++            };
++            self.next();
++            let rhs = self.parse_unary()?;
++            lhs = Expr::Binary { op, left: Box::new(lhs), right: Box::new(rhs) };
++        }
++        Ok(lhs)
++    }
++
++    fn parse_unary(&mut self) -> Result<Expr, SqlError> {
++        if matches!(self.peek(), Some(Token::Minus)) {
++            self.next();
++            return Ok(Expr::UnaryNeg(Box::new(self.parse_unary()?)));
++        }
++        self.parse_primary()
++    }
++
++    fn parse_primary(&mut self) -> Result<Expr, SqlError> {
++        if matches!(self.peek(), Some(Token::LParen)) {
++            self.next();
++            let e = self.parse_expr()?;
++            if !matches!(self.next(), Some(Token::RParen)) {
++                return Err(SqlError::Syntax("expected ')'".into()));
++            }
++            return Ok(e);
++        }
++        if self.eat_kw("NULL") {
++            return Ok(Expr::Literal(Value::Null));
++        }
++        if self.eat_kw("TRUE") {
++            return Ok(Expr::Literal(Value::Bool(true)));
++        }
++        if self.eat_kw("FALSE") {
++            return Ok(Expr::Literal(Value::Bool(false)));
++        }
++        match self.next() {
++            Some(Token::Int(n)) => Ok(Expr::Literal(Value::Int(*n))),
++            Some(Token::Float(f)) => Ok(Expr::Literal(Value::Float(*f))),
++            Some(Token::Str(s)) => Ok(Expr::Literal(Value::Str(s.clone()))),
++            Some(Token::Ident(name)) => {
++                if matches!(self.peek(), Some(Token::LParen)) {
++                    self.next();
++                    let upper = name.to_ascii_uppercase();
++                    if upper == "COUNT" && matches!(self.peek(), Some(Token::Star)) {
++                        self.next();
++                        if !matches!(self.next(), Some(Token::RParen)) {
++                            return Err(SqlError::Syntax("expected ')' after COUNT(*)".into()));
++                        }
++                        return Ok(Expr::Aggregate { func: AggFunc::CountStar, arg: None });
++                    }
++                    let arg = self.parse_expr()?;
++                    if !matches!(self.next(), Some(Token::RParen)) {
++                        return Err(SqlError::Syntax("expected ')' after aggregate arg".into()));
++                    }
++                    let func = match upper.as_str() {
++                        "COUNT" => AggFunc::Count,
++                        "SUM" => AggFunc::Sum,
++                        "MIN" => AggFunc::Min,
++                        "MAX" => AggFunc::Max,
++                        "AVG" => AggFunc::Avg,
++                        _ => return Err(SqlError::Syntax(format!("unknown function {name}"))),
++                    };
++                    Ok(Expr::Aggregate { func, arg: Some(Box::new(arg)) })
++                } else if matches!(self.peek(), Some(Token::Dot)) {
++                    self.next();
++                    let col = self.expect_ident()?;
++                    Ok(Expr::Column { table: Some(name.clone()), name: col })
++                } else {
++                    Ok(Expr::Column { table: None, name: name.clone() })
++                }
++            }
++            other => Err(SqlError::Syntax(format!("unexpected token in expr: {other:?}"))),
++        }
++    }
++}
+ 
+-pub fn parse_select(_tokens: &[Token]) -> Result<SelectStmt, SqlError> {
+-    Err(SqlError::Syntax("unimplemented parser".into()))
++pub fn parse_select(tokens: &[Token]) -> Result<SelectStmt, SqlError> {
++    let mut p = Parser { toks: tokens, pos: 0 };
++    p.parse_stmt()
+ }

@@ -153,9 +153,7 @@ impl RunProxyHandle {
             .open(&trace_path)
             .with_context(|| format!("opening proxy trace {}", trace_path.display()))?;
 
-        let client = reqwest::Client::builder()
-            .tcp_nodelay(true)
-            .build()?;
+        let client = reqwest::Client::builder().tcp_nodelay(true).build()?;
 
         let loop_abort_notify = Arc::new(Notify::new());
         let cancel_notify = Arc::new(Notify::new());
@@ -324,10 +322,7 @@ fn synthetic_title_response(is_stream: bool, model: &str) -> Response {
     }
 }
 
-async fn handle_proxy_request(
-    State(st): State<Arc<ProxyState>>,
-    req: Request,
-) -> Response {
+async fn handle_proxy_request(State(st): State<Arc<ProxyState>>, req: Request) -> Response {
     let method = req.method().clone();
     let path_and_q = req
         .uri()
@@ -335,13 +330,16 @@ async fn handle_proxy_request(
         .map(|pq| pq.as_str())
         .unwrap_or("/")
         .to_string();
-    let is_chat = path_and_q.ends_with("/chat/completions")
-        || path_and_q.contains("/chat/completions?");
+    let is_chat =
+        path_and_q.ends_with("/chat/completions") || path_and_q.contains("/chat/completions?");
 
     let body_bytes = match axum::body::to_bytes(req.into_body(), 64 * 1024 * 1024).await {
         Ok(b) => b,
         Err(e) => {
-            return (StatusCode::BAD_REQUEST, format!("proxy body read error: {e}"))
+            return (
+                StatusCode::BAD_REQUEST,
+                format!("proxy body read error: {e}"),
+            )
                 .into_response();
         }
     };
@@ -421,43 +419,48 @@ impl StreamParseState {
         };
 
         if let Some(choices) = val.get("choices").and_then(|c| c.as_array())
-            && let Some(delta) = choices.first().and_then(|c| c.get("delta")) {
-                let mut saw_token = false;
-                if let Some(s) = delta.get("content").and_then(|v| v.as_str())
-                    && !s.is_empty() {
-                        self.content.push_str(s);
-                        saw_token = true;
-                    }
-                if let Some(s) = delta.get("reasoning_content").and_then(|v| v.as_str())
-                    && !s.is_empty() {
-                        self.reasoning.push_str(s);
-                        saw_token = true;
-                    }
-                if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
-                    for tc in tcs {
-                        let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-                        let entry = self.tool_calls.entry(idx).or_default();
-                        if let Some(func) = tc.get("function") {
-                            if let Some(n) = func.get("name").and_then(|v| v.as_str())
-                                && !n.is_empty() {
-                                    entry.0.push_str(n);
-                                    saw_token = true;
-                                }
-                            if let Some(a) = func.get("arguments").and_then(|v| v.as_str())
-                                && !a.is_empty() {
-                                    entry.1.push_str(a);
-                                    saw_token = true;
-                                }
+            && let Some(delta) = choices.first().and_then(|c| c.get("delta"))
+        {
+            let mut saw_token = false;
+            if let Some(s) = delta.get("content").and_then(|v| v.as_str())
+                && !s.is_empty()
+            {
+                self.content.push_str(s);
+                saw_token = true;
+            }
+            if let Some(s) = delta.get("reasoning_content").and_then(|v| v.as_str())
+                && !s.is_empty()
+            {
+                self.reasoning.push_str(s);
+                saw_token = true;
+            }
+            if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
+                for tc in tcs {
+                    let idx = tc.get("index").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+                    let entry = self.tool_calls.entry(idx).or_default();
+                    if let Some(func) = tc.get("function") {
+                        if let Some(n) = func.get("name").and_then(|v| v.as_str())
+                            && !n.is_empty()
+                        {
+                            entry.0.push_str(n);
+                            saw_token = true;
+                        }
+                        if let Some(a) = func.get("arguments").and_then(|v| v.as_str())
+                            && !a.is_empty()
+                        {
+                            entry.1.push_str(a);
+                            saw_token = true;
                         }
                     }
                 }
-                if saw_token {
-                    self.chunk_count += 1;
-                    if self.t_first_token.is_none() {
-                        self.t_first_token = Some(Instant::now());
-                    }
+            }
+            if saw_token {
+                self.chunk_count += 1;
+                if self.t_first_token.is_none() {
+                    self.t_first_token = Some(Instant::now());
                 }
             }
+        }
 
         extract_usage_and_timings(
             &val,
@@ -495,21 +498,27 @@ fn extract_usage_and_timings(
     }
     if let Some(timings) = val.get("timings") {
         if let Some(p) = timings.get("prompt_per_second").and_then(|v| v.as_f64())
-            && p.is_finite() && p > 0.0 {
-                *prefill_tok_s = Some(p);
-            }
+            && p.is_finite()
+            && p > 0.0
+        {
+            *prefill_tok_s = Some(p);
+        }
         if let Some(d) = timings.get("predicted_per_second").and_then(|v| v.as_f64())
-            && d.is_finite() && d > 0.0 {
-                *decode_tok_s = Some(d);
-            }
+            && d.is_finite()
+            && d > 0.0
+        {
+            *decode_tok_s = Some(d);
+        }
         if prompt_tokens.is_none()
-            && let Some(n) = timings.get("prompt_n").and_then(|v| v.as_u64()) {
-                *prompt_tokens = Some(n);
-            }
+            && let Some(n) = timings.get("prompt_n").and_then(|v| v.as_u64())
+        {
+            *prompt_tokens = Some(n);
+        }
         if completion_tokens.is_none()
-            && let Some(n) = timings.get("predicted_n").and_then(|v| v.as_u64()) {
-                *completion_tokens = Some(n);
-            }
+            && let Some(n) = timings.get("predicted_n").and_then(|v| v.as_u64())
+        {
+            *completion_tokens = Some(n);
+        }
     }
 }
 
@@ -527,10 +536,7 @@ async fn handle_chat_completion(
                 .and_then(|v| v.as_array())
                 .map(|a| !a.is_empty())
                 .unwrap_or(false);
-            is_stream = val
-                .get("stream")
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            is_stream = val.get("stream").and_then(|v| v.as_bool()).unwrap_or(false);
             if is_title_generator_request(&val, has_tools) {
                 let model = val
                     .get("model")
@@ -809,8 +815,8 @@ async fn record_turn(
 
     for (name, args) in tool_calls {
         let name_ok = !name.is_empty() && (known_tools.is_empty() || known_tools.contains(name));
-        let args_ok = args.trim().is_empty()
-            || serde_json::from_str::<serde_json::Value>(args).is_ok();
+        let args_ok =
+            args.trim().is_empty() || serde_json::from_str::<serde_json::Value>(args).is_ok();
         if name_ok && args_ok {
             valid_count += 1;
         } else {
@@ -884,7 +890,10 @@ async fn record_turn(
             // `execute` summary calls or endless `read`/`grep` loops without editing).
             let single_non_mutating = if tool_calls.len() == 1 {
                 let name = tool_calls[0].0.as_str();
-                if matches!(name, "execute" | "read" | "grep" | "glob" | "question" | "skill") {
+                if matches!(
+                    name,
+                    "execute" | "read" | "grep" | "glob" | "question" | "skill"
+                ) {
                     Some(name.to_string())
                 } else {
                     None
@@ -996,9 +1005,7 @@ mod tests {
         let req_val: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
         // Verify sampling override injected
         assert_eq!(req_val["seed"], 42);
-        let mode = req_val["messages"][0]["content"]
-            .as_str()
-            .unwrap_or("ok");
+        let mode = req_val["messages"][0]["content"].as_str().unwrap_or("ok");
 
         let sse = match mode {
             "malformed" => concat!(
@@ -1041,7 +1048,9 @@ mod tests {
             .uri("/v1/chat/completions")
             .header("host", "localhost")
             .header("content-type", "application/json")
-            .body(Full::new(Bytes::from(serde_json::to_vec(&payload).unwrap())))
+            .body(Full::new(Bytes::from(
+                serde_json::to_vec(&payload).unwrap(),
+            )))
             .unwrap();
         let resp = sender.send_request(req).await.unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
@@ -1132,7 +1141,9 @@ mod tests {
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { let _ = axum::serve(listener, mock_app).await; });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
 
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("proxy2.sock");
@@ -1141,8 +1152,16 @@ mod tests {
             sock.clone(),
             format!("http://{addr}"),
             dir.path().join("trace2.jsonl"),
-            SamplingOverrides { temperature: None, top_p: None, seed: None },
-            LoopLimits { max_identical_repeats: 4, max_same_tool_repeats: 3, max_turns: 40 },
+            SamplingOverrides {
+                temperature: None,
+                top_p: None,
+                seed: None,
+            },
+            LoopLimits {
+                max_identical_repeats: 4,
+                max_same_tool_repeats: 3,
+                max_turns: 40,
+            },
             None,
             None,
         )
@@ -1153,7 +1172,9 @@ mod tests {
             let stream = UnixStream::connect(&sock).await.unwrap();
             let io = TokioIo::new(stream);
             let (mut sender, conn) = http1::handshake(io).await.unwrap();
-            tokio::spawn(async move { let _ = conn.await; });
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
             let payload = serde_json::json!({
                 "model": "test",
                 "stream": false,
@@ -1165,12 +1186,17 @@ mod tests {
                 .uri("/v1/chat/completions")
                 .header("host", "localhost")
                 .header("content-type", "application/json")
-                .body(Full::new(Bytes::from(serde_json::to_vec(&payload).unwrap())))
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&payload).unwrap(),
+                )))
                 .unwrap();
             let resp = sender.send_request(req).await.unwrap();
             let _ = resp.into_body().collect().await.unwrap();
         }
-        assert!(proxy.is_loop_aborted(), "3 consecutive reworded execute calls should abort");
+        assert!(
+            proxy.is_loop_aborted(),
+            "3 consecutive reworded execute calls should abort"
+        );
         let sum = proxy.stop_and_summarize().await;
         assert!(sum.loop_aborted);
     }
@@ -1201,7 +1227,9 @@ mod tests {
         );
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        tokio::spawn(async move { let _ = axum::serve(listener, mock_app).await; });
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
 
         let dir = tempfile::tempdir().unwrap();
         let sock = dir.path().join("proxy3.sock");
@@ -1210,7 +1238,11 @@ mod tests {
             sock.clone(),
             format!("http://{addr}"),
             dir.path().join("trace3.jsonl"),
-            SamplingOverrides { temperature: None, top_p: None, seed: None },
+            SamplingOverrides {
+                temperature: None,
+                top_p: None,
+                seed: None,
+            },
             LoopLimits::default(),
             None,
             None,
@@ -1231,19 +1263,26 @@ mod tests {
             let stream = UnixStream::connect(&sock).await.unwrap();
             let io = TokioIo::new(stream);
             let (mut sender, conn) = http1::handshake(io).await.unwrap();
-            tokio::spawn(async move { let _ = conn.await; });
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
             let req = hyper::Request::builder()
                 .method("POST")
                 .uri("/v1/chat/completions")
                 .header("host", "localhost")
                 .header("content-type", "application/json")
-                .body(Full::new(Bytes::from(serde_json::to_vec(&title_payload).unwrap())))
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&title_payload).unwrap(),
+                )))
                 .unwrap();
             let resp = sender.send_request(req).await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK);
             let body = resp.into_body().collect().await.unwrap().to_bytes();
             let text = String::from_utf8_lossy(&body);
-            assert!(text.contains("data:") && text.contains("[DONE]"), "expected SSE response, got: {text}");
+            assert!(
+                text.contains("data:") && text.contains("[DONE]"),
+                "expected SSE response, got: {text}"
+            );
         }
         assert_eq!(
             upstream_hits.load(Ordering::Relaxed),
@@ -1262,13 +1301,17 @@ mod tests {
             let stream = UnixStream::connect(&sock).await.unwrap();
             let io = TokioIo::new(stream);
             let (mut sender, conn) = http1::handshake(io).await.unwrap();
-            tokio::spawn(async move { let _ = conn.await; });
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
             let req = hyper::Request::builder()
                 .method("POST")
                 .uri("/v1/chat/completions")
                 .header("host", "localhost")
                 .header("content-type", "application/json")
-                .body(Full::new(Bytes::from(serde_json::to_vec(&coding_payload).unwrap())))
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&coding_payload).unwrap(),
+                )))
                 .unwrap();
             let resp = sender.send_request(req).await.unwrap();
             let _ = resp.into_body().collect().await.unwrap();
@@ -1281,6 +1324,9 @@ mod tests {
         );
 
         let sum = proxy.stop_and_summarize().await;
-        assert_eq!(sum.total_requests, 1, "title-gen must not pollute coding request count");
+        assert_eq!(
+            sum.total_requests, 1,
+            "title-gen must not pollute coding request count"
+        );
     }
 }

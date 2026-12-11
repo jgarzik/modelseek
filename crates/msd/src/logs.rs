@@ -105,10 +105,11 @@ impl RunLogWriter {
                 eof_status: None,
             };
             if let Ok(json) = serde_json::to_string(&ev)
-                && let Ok(mut f) = self.stream_file.lock() {
-                    let _ = writeln!(f, "{json}");
-                    let _ = f.flush();
-                }
+                && let Ok(mut f) = self.stream_file.lock()
+            {
+                let _ = writeln!(f, "{json}");
+                let _ = f.flush();
+            }
             let _ = self.tx.send(ev);
         }
     }
@@ -122,10 +123,11 @@ impl RunLogWriter {
             eof_status: Some(final_status.to_string()),
         };
         if let Ok(json) = serde_json::to_string(&ev)
-            && let Ok(mut f) = self.stream_file.lock() {
-                let _ = writeln!(f, "{json}");
-                let _ = f.flush();
-            }
+            && let Ok(mut f) = self.stream_file.lock()
+        {
+            let _ = writeln!(f, "{json}");
+            let _ = f.flush();
+        }
         let _ = self.tx.send(ev);
         self.hub.unregister_run(&self.run_id);
     }
@@ -205,7 +207,8 @@ mod tests {
 
         let all = read_run_log_events(dir.path(), None, None, None).unwrap();
         assert_eq!(all.len(), 3);
-        let agent_only = read_run_log_events(dir.path(), Some(LogStream::Agent), None, None).unwrap();
+        let agent_only =
+            read_run_log_events(dir.path(), Some(LogStream::Agent), None, None).unwrap();
         assert_eq!(agent_only.len(), 1);
         assert_eq!(agent_only[0].seq, 2);
     }

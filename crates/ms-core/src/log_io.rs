@@ -58,19 +58,22 @@ pub fn read_run_log_events(
             continue;
         };
         if let Some(after) = after_seq
-            && ev.seq <= after {
-                continue;
-            }
+            && ev.seq <= after
+        {
+            continue;
+        }
         if let Some(sf) = stream_filter
-            && ev.stream != sf {
-                continue;
-            }
+            && ev.stream != sf
+        {
+            continue;
+        }
         events.push(ev);
     }
     if let Some(n) = tail
-        && events.len() > n {
-            events.drain(..events.len() - n);
-        }
+        && events.len() > n
+    {
+        events.drain(..events.len() - n);
+    }
     Ok(events)
 }
 

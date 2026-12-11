@@ -30,7 +30,7 @@ RANK  PARETO  CONFIG                                 CTX   L1   L2     L3   W-SC
    -          Candidate-D Q4_K_M cpu                 128K  6/8   ---   ---    ---       6.2      ---     ---   19.2G
 ```
 
-- **Accuracy-first, non-gameable ranking**: Models must pass the **L1 Agent Gate** (tool calling, editing, shell execution, error recovery) before they can compete on **L2 Engineering Fundamentals** (Rust, C, x86-64 assembly) or your own **L3 repositories**. Fast models that break tool calling are disqualified automatically.
+- **Accuracy-first, non-gameable ranking**: Models must pass the **L1 Agent Gate** (tool calling, editing, shell execution, error recovery) before they can compete on **L2 Engineering Fundamentals** (Rust, C, x86-64 assembly) and **L3 Systems & Existing-Codebase** challenges (WAL, SQL engine, allocator, MVCC, VM/GC, plus your own repositories). Fast models that break tool calling are disqualified automatically.
 - **Pareto frontier (`★`)**: Instantly highlights the best accuracy-vs-speed tradeoffs on your hardware alongside real per-turn TTFT, prefill/decode `tok/s`, weighted `pts/hr`, and peak VRAM/RAM.
 
 ---
@@ -84,8 +84,8 @@ docker build -f docker/llama-vulkan.Dockerfile -t modelseek/llama-vulkan:v1 .
 # Check detected CPUs, GPUs, VRAM/RAM, and storage headroom
 ./target/release/msc hw
 
-# Positive-control check: proves all 20 built-in L1/L2 fixtures fail unpatched
-# and pass their reference patches 100% offline inside --network none containers
+# Positive-control check: proves every built-in L1/L2/L3 fixture fails unpatched
+# and passes its reference patch 100% offline inside --network none containers
 ./target/release/msc suite validate
 ```
 
@@ -140,7 +140,18 @@ msc export <config_id> --port 8080 --parallel 1 > Dockerfile
 
 # Reclaim cached model weights or old raw traces
 msc gc --models
+
+# Pick up a rebuilt msd binary or new/changed suite fixtures without losing work:
+# waits for the in-flight run to finish and be recorded, then restarts
+msc daemon restart          # --now cancels the in-flight run instead
+msc daemon stop --drain
 ```
+
+`msc status` warns when the running daemon is older than the `msd` binary on disk. The task
+set is synchronized only when the daemon starts, so editing fixtures never disturbs a running
+campaign; `msc suite list` shows on-disk changes as *pending* until the next restart. When new
+L3 tasks are activated, finished configs that qualify (Stage-2 top-K or within the leader
+margin) are re-opened automatically to run them.
 
 ### Key `msc add` Flags
 
@@ -156,16 +167,19 @@ msc gc --models
 
 ### Bring Your Own Repositories (Custom L3 Suites)
 
-Register any directory of offline task fixtures via `msc suite add <dir>` and verify them with `msc suite validate`:
+ModelSeek ships a built-in L3 suite (`suites/l3-systems/`) that Stage-2 finalists run with
+repeats. Register any additional directory of offline task fixtures via `msc suite add <dir>`
+and verify them with `msc suite validate`:
 
 ```text
 <task_id>/
 ├── task.toml            # id, level ("L3"), category, weight, timeout_secs, allowed_paths
 ├── prompt.md            # Problem prompt delivered to the coding agent
 ├── repo/                # Clean starting repository (must build & test 100% offline)
-└── hidden/
-    ├── evaluate.sh      # Runs inside isolated evaluator; prints MODELSEEK_EVAL_JSON=...
-    └── reference.patch  # Known-good patch validated by `msc suite validate`
+├── reference.patch      # Known-good patch validated by `msc suite validate`
+└── hidden/              # Mounted read-only only in the evaluator, never in the sandbox
+    └── evaluate.sh      # `sh /hidden/evaluate.sh /workspace`; writes /tmp/eval_result.json
+                         # ({"passed": true, ...}) and exits 0 on pass
 ```
 
 ### Configuration & Environment Variables
@@ -175,6 +189,11 @@ Optional configuration lives at `$XDG_CONFIG_HOME/modelseek/config.toml` (`~/.co
 - `MODELSEEK_DATA_ROOT` — data directory (default `~/.local/share/modelseek`)
 - `MODELSEEK_RUNTIME_DIR` — runtime socket/lock directory (default `$XDG_RUNTIME_DIR/modelseek`)
 - `MODELSEEK_ALLOW_ROOT_FS=1` — permit storing data on the `/` filesystem
+- `MODELSEEK_SUITES_DIR` — built-in suites directory (default: `suites/` next to the binaries)
+
+Independent instances (distinct `MODELSEEK_DATA_ROOT` + `MODELSEEK_RUNTIME_DIR`) can run side by
+side, e.g. a development daemon validating fixtures next to a live campaign: each only reaps
+Docker resources from its own data root.
 - `HF_TOKEN` — optional Hugging Face token for gated repositories
 
 ---
@@ -205,13 +224,14 @@ For the full system specification, database schema, and scoring formulas, see [d
 ### Running Checks Locally
 
 ```bash
-# Strict lints (CI enforced)
+# Formatting + strict lints (CI enforced)
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 
 # Unit tests + Docker mock-LLM sandbox/evaluator E2E test
 cargo test --workspace
 
-# Offline validation of all 20 built-in L1 & L2 fixtures
+# Offline validation of all built-in L1/L2/L3 fixtures
 ./target/release/msc suite validate
 ```
 
@@ -221,7 +241,7 @@ Contributions, new L2/L3 benchmark fixtures, and Phase 2 backend adapters (`Back
 
 ## Roadmap
 
-- **Phase 1 (Implemented)**: `msd` / `msc` / `ms-bridge`, `LlamaCppAdapter` (`cpu`, `gpu:nvidia` CUDA + hybrid `--fit on`, `gpu:intel` Vulkan), `--quant best` auto-selection, resumable HF downloads & auto-GC, built-in L1 (`A01–A08`) and L2 (`B01–B12`) suites, telemetry proxy with loop guards, Pareto leaderboard & quant-cliff reports.
+- **Phase 1 (Implemented)**: `msd` / `msc` / `ms-bridge`, `LlamaCppAdapter` (`cpu`, `gpu:nvidia` CUDA + hybrid `--fit on`, `gpu:intel` Vulkan), `--quant best` auto-selection, resumable HF downloads & auto-GC, built-in L1 (`A01–A08`), L2 (`B01–B12`) and L3 (`suites/l3-systems`) suites, drained restarts, telemetry proxy with loop guards, Pareto leaderboard & quant-cliff reports.
 - **Phase 2a**: `OpenVinoAdapter` for `npu:intel` (`/dev/accel/accel0`) and OpenVINO iGPU with persistent NPU compile caching.
 - **Phase 2b**: `VllmAdapter` (`FP8` / `NVFP4` / `AWQ` / `GPTQ` / safetensors) and `OllamaAdapter`.
 - **Phase 3**: Concurrent workstation load testing (background compilation alongside NPU/GPU inference) and multi-device `SlotScheduler` parallelism.

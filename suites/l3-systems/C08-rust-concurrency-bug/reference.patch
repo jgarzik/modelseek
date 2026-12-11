@@ -1,0 +1,100 @@
+diff --git a/src/record.rs b/src/record.rs
+index 74c43be..773e26b 100644
+--- a/src/record.rs
++++ b/src/record.rs
+@@ -147,12 +147,31 @@ impl JobRecord {
+         }
+     }
+ 
+-    /// Remember that `dependent` waits for this job.
+-    pub(crate) fn add_dependent(&self, dependent: JobId) {
+-        self.dependents
+-            .lock()
+-            .unwrap_or_else(|p| p.into_inner())
+-            .push(dependent);
++    /// Run `register` while holding the slot lock, unless the job has
++    /// already finished (then return its outcome instead).
++    ///
++    /// `finish_if` moves the job to a final state under the same lock and
++    /// only afterwards drains dependents/callbacks, so anything registered
++    /// here is guaranteed to be seen by that drain. Checking the status and
++    /// registering under separate lock acquisitions would let the job finish
++    /// (and drain) in between, losing the registration.
++    pub(crate) fn unless_finished<R>(&self, register: impl FnOnce() -> R) -> Result<R, Outcome> {
++        let slot = self.lock_slot();
++        if let Some(outcome) = &slot.outcome {
++            return Err(outcome.clone());
++        }
++        Ok(register())
++    }
++
++    /// Remember that `dependent` waits for this job, unless it already
++    /// finished; then return the final outcome.
++    pub(crate) fn add_dependent(&self, dependent: JobId) -> Result<(), Outcome> {
++        self.unless_finished(|| {
++            self.dependents
++                .lock()
++                .unwrap_or_else(|p| p.into_inner())
++                .push(dependent);
++        })
+     }
+ 
+     /// Remove and return all registered dependents.
+diff --git a/src/scheduler.rs b/src/scheduler.rs
+index 719622b..44b987d 100644
+--- a/src/scheduler.rs
++++ b/src/scheduler.rs
+@@ -139,21 +139,22 @@ impl Handle {
+         inner.events.emit(|| Event::Submitted { id });
+ 
+         for dep in &dep_recs {
+-            match dep.status() {
+-                JobStatus::Succeeded => {
++            // Registration and the "already finished?" check must be one
++            // atomic step (see `JobRecord::unless_finished`).
++            match dep.add_dependent(id) {
++                Ok(()) => {
++                    // Still in flight: make sure it is not starved by
++                    // lower-priority work.
++                    self.inherit_priority(dep, priority);
++                }
++                Err(Outcome::Succeeded(_)) => {
+                     deps::release_one(inner, &rec);
+                 }
+-                s if s.is_unsuccessful_end() => {
++                Err(_) => {
+                     let skipped = Outcome::Skipped { cause: dep.id };
+                     deps::finish(inner, &rec, skipped, |s| s == JobStatus::Pending);
+                     return Ok(id);
+                 }
+-                _ => {
+-                    // Still in flight: make sure it is not starved by
+-                    // lower-priority work, then ask to be told when it ends.
+-                    self.inherit_priority(dep, priority);
+-                    dep.add_dependent(id);
+-                }
+             }
+         }
+ 
+@@ -227,12 +228,15 @@ impl Handle {
+         F: FnOnce(JobId, &Outcome) + Send + 'static,
+     {
+         let rec = self.inner.table.get(id).ok_or(WaitError::UnknownJob(id))?;
+-        match rec.outcome() {
+-            Some(outcome) => callback(id, &outcome),
+-            None => {
+-                let cb: Callback = Box::new(callback);
+-                self.inner.callbacks.add(id, cb);
+-            }
++        let mut callback = Some(callback);
++        let registered = rec.unless_finished(|| {
++            let cb: Callback = Box::new(callback.take().expect("callback moved once"));
++            self.inner.callbacks.add(id, cb);
++        });
++        if let Err(outcome) = registered {
++            // Already finished: run it here, outside every lock.
++            let cb = callback.take().expect("callback not registered");
++            cb(id, &outcome);
+         }
+         Ok(())
+     }

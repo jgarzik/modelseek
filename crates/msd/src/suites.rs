@@ -38,18 +38,21 @@ pub fn default_builtin_suites_dir() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    if let Ok(cwd) = std::env::current_dir() {
-        let p = cwd.join("suites");
-        if p.exists() {
-            return Some(p);
-        }
-    }
+    // Prefer the suites shipped next to the running binary over the caller's cwd: msd is
+    // auto-spawned by msc and inherits whatever directory the user happened to be in, so a
+    // cwd-first lookup made the qualification task set depend on where `msc` was invoked.
     if let Ok(exe) = std::env::current_exe() {
         for ancestor in exe.ancestors().skip(1).take(4) {
             let p = ancestor.join("suites");
             if p.exists() {
                 return Some(p);
             }
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        let p = cwd.join("suites");
+        if p.exists() {
+            return Some(p);
         }
     }
     None
@@ -116,7 +119,12 @@ pub fn discover_fixtures_in_dir(root: &Path) -> Result<Vec<LoadedFixture>> {
         return Ok(out);
     }
     walk_for_fixtures(root, root, &mut out)?;
-    out.sort_by(|a, b| a.record.level.cmp(&b.record.level).then_with(|| a.record.id.cmp(&b.record.id)));
+    out.sort_by(|a, b| {
+        a.record
+            .level
+            .cmp(&b.record.level)
+            .then_with(|| a.record.id.cmp(&b.record.id))
+    });
     Ok(out)
 }
 
@@ -152,18 +160,57 @@ fn walk_for_fixtures(base: &Path, cur: &Path, out: &mut Vec<LoadedFixture>) -> R
     Ok(())
 }
 
+/// Load every fixture currently on disk under all discovered suite roots, without touching
+/// the database.
+pub fn discover_disk_fixtures(cfg: &MsConfig) -> Result<Vec<LoadedFixture>> {
+    let mut out = Vec::new();
+    for root in discover_suite_roots(cfg) {
+        out.extend(discover_fixtures_in_dir(&root)?);
+    }
+    Ok(out)
+}
+
+/// Synchronize on-disk fixtures into the task table.
+///
+/// Only called at daemon startup: changing the task set under a live campaign would let
+/// half-written fixtures leak into qualification and shift stage gates mid-run. Fixture
+/// edits made while msd is running take effect at the next (drained) restart; they show
+/// up as pending in `msc suite list` until then.
 pub async fn sync_all_suites(cfg: &MsConfig, db: &Db) -> Result<usize> {
-    let roots = discover_suite_roots(cfg);
-    let mut count = 0;
-    for root in roots {
-        let fixtures = discover_fixtures_in_dir(&root)?;
-        for f in fixtures {
-            db.upsert_task(f.record).await?;
-            count += 1;
-        }
+    let fixtures = discover_disk_fixtures(cfg)?;
+    let count = fixtures.len();
+    for f in fixtures {
+        db.upsert_task(f.record).await?;
     }
     info!(tasks = count, "synchronized task suites into SQLite");
     Ok(count)
+}
+
+/// On-disk fixtures that are not yet active in the task table: new task IDs, or existing
+/// IDs whose fixture content hash changed since the daemon last synchronized.
+pub fn pending_fixture_changes(disk: &[LoadedFixture], active: &[TaskRecord]) -> Vec<TaskRecord> {
+    disk.iter()
+        .filter(|f| {
+            !active
+                .iter()
+                .any(|t| t.id == f.record.id && t.fixture_hash == f.record.fixture_hash)
+        })
+        .map(|f| f.record.clone())
+        .collect()
+}
+
+/// Task records to validate: the active task table overlaid with the current on-disk
+/// fixtures (disk wins by ID), so authors can validate edited or brand-new fixtures
+/// without activating them in a running campaign.
+pub fn tasks_for_validation(disk: &[LoadedFixture], active: &[TaskRecord]) -> Vec<TaskRecord> {
+    let mut out: Vec<TaskRecord> = active
+        .iter()
+        .filter(|t| !disk.iter().any(|f| f.record.id == t.id))
+        .cloned()
+        .collect();
+    out.extend(disk.iter().map(|f| f.record.clone()));
+    out.sort_by(|a, b| a.level.cmp(&b.level).then_with(|| a.id.cmp(&b.id)));
+    out
 }
 
 pub async fn add_external_suite(path: &Path, db: &Db) -> Result<Vec<TaskRecord>> {
@@ -191,13 +238,15 @@ pub async fn validate_suites(
 
     for t in tasks {
         if let Some(lvl) = level_filter
-            && t.level != lvl {
-                continue;
-            }
+            && t.level != lvl
+        {
+            continue;
+        }
         if let Some(tid) = task_id_filter
-            && t.id != tid {
-                continue;
-            }
+            && t.id != tid
+        {
+            continue;
+        }
 
         let dir = PathBuf::from(&t.fixture_path);
         let loaded = match load_fixture(&dir, &t.suite_name) {
@@ -327,4 +376,75 @@ fn collect_files_sorted(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture(id: &str, hash: &str) -> LoadedFixture {
+        LoadedFixture {
+            record: task(id, hash),
+            meta: TaskToml {
+                id: id.to_string(),
+                level: TaskLevel::L3,
+                category: "rust".to_string(),
+                weight: None,
+                timeout_secs: None,
+                sandbox_image: None,
+                allowed_paths: Vec::new(),
+            },
+            dir: PathBuf::from(format!("/disk/{id}")),
+            prompt: String::new(),
+        }
+    }
+
+    fn task(id: &str, hash: &str) -> TaskRecord {
+        TaskRecord {
+            id: id.to_string(),
+            suite_name: "s".to_string(),
+            level: TaskLevel::L3,
+            category: "rust".to_string(),
+            weight: 5,
+            timeout_secs: 1200,
+            fixture_hash: hash.to_string(),
+            fixture_path: format!("/db/{id}"),
+        }
+    }
+
+    #[test]
+    fn pending_reports_new_and_changed_fixtures_only() {
+        let disk = vec![
+            fixture("same", "h1"),
+            fixture("changed", "h2-new"),
+            fixture("new", "h3"),
+        ];
+        let active = vec![
+            task("same", "h1"),
+            task("changed", "h2-old"),
+            task("gone", "h4"),
+        ];
+        let ids: Vec<String> = pending_fixture_changes(&disk, &active)
+            .into_iter()
+            .map(|t| t.id)
+            .collect();
+        assert_eq!(ids, vec!["changed".to_string(), "new".to_string()]);
+    }
+
+    #[test]
+    fn validation_overlays_disk_on_active_without_dropping_external_tasks() {
+        let disk = vec![fixture("a", "disk")];
+        let active = vec![task("a", "db"), task("ext", "db")];
+        let tasks = tasks_for_validation(&disk, &active);
+        assert_eq!(tasks.len(), 2);
+        let a = tasks.iter().find(|t| t.id == "a").unwrap();
+        assert_eq!(
+            a.fixture_hash, "disk",
+            "on-disk fixture must win over stale DB record"
+        );
+        assert!(
+            tasks.iter().any(|t| t.id == "ext"),
+            "externally registered tasks stay validatable"
+        );
+    }
 }

@@ -45,7 +45,10 @@ pub fn serve(listen_addr: &str, uds_path: PathBuf) -> io::Result<()> {
                 thread::spawn(move || match UnixStream::connect(&target) {
                     Ok(uds) => relay_pair(tcp, uds),
                     Err(err) => {
-                        eprintln!("ms-bridge: failed to connect to {}: {err}", target.display());
+                        eprintln!(
+                            "ms-bridge: failed to connect to {}: {err}",
+                            target.display()
+                        );
                         let _ = tcp.shutdown(Shutdown::Both);
                     }
                 });

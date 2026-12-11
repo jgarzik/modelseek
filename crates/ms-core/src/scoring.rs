@@ -167,7 +167,8 @@ pub fn score_configs(
                     if mean_pass >= 0.5 {
                         l1_passed_tasks += 1;
                     }
-                    l1_failed_runs += truns.iter().filter(|r| r.passed != Some(true)).count() as u32;
+                    l1_failed_runs +=
+                        truns.iter().filter(|r| r.passed != Some(true)).count() as u32;
                 }
                 TaskLevel::L2 => {
                     l2_attempted += 1;
@@ -202,9 +203,10 @@ pub fn score_configs(
 
         for r in cfg_runs {
             if let Some(w) = r.wall_secs
-                && w > 0.0 {
-                    total_wall_secs += w;
-                }
+                && w > 0.0
+            {
+                total_wall_secs += w;
+            }
             if r.passed == Some(true) {
                 total_success_runs += 1;
                 if let Some(task) = task_map.get(r.task_id.as_str()) {
@@ -383,6 +385,7 @@ pub fn quant_rank(q: &str) -> u32 {
         "Q8_0" => 82,
         "UD-Q8_K_L" => 80,
         "UD-Q6_K_XL" => 68,
+        "Q6_K_L" => 67,
         "Q6_K" | "UD-Q6_K" => 66,
         "UD-Q6_K_L" => 65,
         "UD-Q6_K_M" => 64,
@@ -393,11 +396,11 @@ pub fn quant_rank(q: &str) -> u32 {
         "Q5_1" | "Q5_0" => 52,
         "UD-Q4_K_XL" => 48,
         "Q4_K_L" => 47,
-        "Q4_K_M" | "UD-Q4_K_M" => 46,
+        "Q4_K_M" | "UD-Q4_K_M" | "Q4_K" => 46,
         "Q4_1" => 45,
-        "Q4_K_S" | "UD-Q4_K_S" => 44,
+        "Q4_K_S" | "UD-Q4_K_S" | "NVFP4" => 44,
         "Q4_0" => 43,
-        "MXFP4_MOE" => 42,
+        "MXFP4_MOE" | "MXFP4" => 42,
         "UD-IQ4_NL" | "IQ4_NL" => 41,
         "UD-IQ4_XS" | "IQ4_XS" => 40,
         "UD-Q3_K_XL" | "Q3_K_XL" => 36,
@@ -411,7 +414,8 @@ pub fn quant_rank(q: &str) -> u32 {
         "UD-Q2_K_XL" => 24,
         "Q2_K_L" => 23,
         "Q2_K" => 22,
-        "UD-IQ2_M" | "IQ2_M" => 20,
+        "Q2_K_S" | "UD-Q2_0" | "Q2_0" => 21,
+        "UD-IQ2_M" | "IQ2_M" | "UD-IQ2_S" | "IQ2_S" => 20,
         "UD-IQ2_XS" | "IQ2_XS" => 19,
         "UD-IQ2_XXS" | "IQ2_XXS" => 18,
         "UD-IQ1_M" | "IQ1_M" => 14,
@@ -445,7 +449,10 @@ pub fn quant_rank(q: &str) -> u32 {
     }
 }
 
-pub fn build_quant_cliff_reports(model_query: &str, all_scores: &[ConfigScore]) -> Vec<QuantCliffReport> {
+pub fn build_quant_cliff_reports(
+    model_query: &str,
+    all_scores: &[ConfigScore],
+) -> Vec<QuantCliffReport> {
     let q_lower = model_query.to_ascii_lowercase();
     let mut by_group: HashMap<(String, HardwareTarget), Vec<&ConfigScore>> = HashMap::new();
     for s in all_scores {
@@ -474,19 +481,23 @@ pub fn build_quant_cliff_reports(model_query: &str, all_scores: &[ConfigScore]) 
                 flags.push("L1_FAIL");
             }
             if let Some(best_acc) = prev_best_acc
-                && best_acc - s.weighted_score_norm >= 0.15 {
-                    flags.push("ACC_CLIFF");
-                }
+                && best_acc - s.weighted_score_norm >= 0.15
+            {
+                flags.push("ACC_CLIFF");
+            }
             if let (Some(best_tool), Some(cur_tool)) = (prev_best_tool, s.tool_call_validity_rate)
-                && best_tool - cur_tool >= 0.10 {
-                    flags.push("TOOL_CLIFF");
-                }
+                && best_tool - cur_tool >= 0.10
+            {
+                flags.push("TOOL_CLIFF");
+            }
             if let (Some(best_tps), Some(cur_tps)) = (prev_best_tps, s.tokens_per_success)
-                && cur_tps >= best_tps * 1.35 {
-                    flags.push("TOKEN_BLOAT");
-                }
+                && cur_tps >= best_tps * 1.35
+            {
+                flags.push("TOKEN_BLOAT");
+            }
 
-            prev_best_acc = Some(prev_best_acc.map_or(s.weighted_score_norm, |v| v.max(s.weighted_score_norm)));
+            prev_best_acc =
+                Some(prev_best_acc.map_or(s.weighted_score_norm, |v| v.max(s.weighted_score_norm)));
             if let Some(cur_tool) = s.tool_call_validity_rate {
                 prev_best_tool = Some(prev_best_tool.map_or(cur_tool, |v| v.max(cur_tool)));
             }
@@ -517,7 +528,11 @@ pub fn build_quant_cliff_reports(model_query: &str, all_scores: &[ConfigScore]) 
             rows,
         });
     }
-    reports.sort_by(|a, b| a.model_id.cmp(&b.model_id).then_with(|| a.device.cmp(&b.device)));
+    reports.sort_by(|a, b| {
+        a.model_id
+            .cmp(&b.model_id)
+            .then_with(|| a.device.cmp(&b.device))
+    });
     reports
 }
 
@@ -572,7 +587,14 @@ mod tests {
         }
     }
 
-    fn mk_run(cfg: &str, task: &str, passed: bool, decode: f64, wall: f64, out_toks: u64) -> RunRecord {
+    fn mk_run(
+        cfg: &str,
+        task: &str,
+        passed: bool,
+        decode: f64,
+        wall: f64,
+        out_toks: u64,
+    ) -> RunRecord {
         RunRecord {
             id: format!("{cfg}-{task}"),
             config_id: cfg.into(),
@@ -673,7 +695,11 @@ mod tests {
         all.extend(disq.clone());
         let reports = build_quant_cliff_reports("Qwen3-Coder", &all);
         assert_eq!(reports.len(), 1);
-        let q4 = reports[0].rows.iter().find(|r| r.quantization == "Q4_K_M").unwrap();
+        let q4 = reports[0]
+            .rows
+            .iter()
+            .find(|r| r.quantization == "Q4_K_M")
+            .unwrap();
         assert!(q4.cliff_flag.as_deref().unwrap_or("").contains("ACC_CLIFF"));
     }
 }

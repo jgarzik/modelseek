@@ -184,24 +184,29 @@ impl BackendAdapter for LlamaCppAdapter {
             // Check container didn't crash/OOM before becoming healthy
             if let Ok(info) = docker.raw().inspect_container(container_id, None).await
                 && let Some(state) = info.state
-                    && state.running == Some(false) {
-                        let code = state.exit_code.unwrap_or(-1);
-                        let oom = state.oom_killed.unwrap_or(false);
-                        bail!(
-                            "inference container exited prematurely (exit_code={code}, oom_killed={oom}); inspect `msc logs --config <id>`"
-                        );
-                    }
+                && state.running == Some(false)
+            {
+                let code = state.exit_code.unwrap_or(-1);
+                let oom = state.oom_killed.unwrap_or(false);
+                bail!(
+                    "inference container exited prematurely (exit_code={code}, oom_killed={oom}); inspect `msc logs --config <id>`"
+                );
+            }
 
             if let Ok(resp) = client.get(&health_url).send().await
-                && resp.status().is_success() {
-                    return Ok(LoadTelemetry {
-                        model_load_secs: start.elapsed().as_secs_f64(),
-                        npu_compile_secs: None,
-                    });
-                }
+                && resp.status().is_success()
+            {
+                return Ok(LoadTelemetry {
+                    model_load_secs: start.elapsed().as_secs_f64(),
+                    npu_compile_secs: None,
+                });
+            }
             tokio::time::sleep(Duration::from_millis(500)).await;
         }
 
-        bail!("llama-server did not become healthy within {}s", timeout.as_secs())
+        bail!(
+            "llama-server did not become healthy within {}s",
+            timeout.as_secs()
+        )
     }
 }

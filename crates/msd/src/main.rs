@@ -29,7 +29,11 @@ use tokio::signal::unix::{SignalKind, signal};
 use tracing::{error, info, warn};
 
 #[derive(Debug, Parser)]
-#[command(name = "msd", version, about = "ModelSeek background qualification daemon")]
+#[command(
+    name = "msd",
+    version,
+    about = "ModelSeek background qualification daemon"
+)]
 struct Args {
     /// Run detached in the background (setsid + log to data_root/logs/msd.log)
     #[arg(long)]
@@ -116,7 +120,10 @@ fn main() -> Result<()> {
         let _ = nix::unistd::setsid();
     }
 
-    init_logging(args.daemon && !args.foreground, &cfg.logs_dir().join("msd.log"))?;
+    init_logging(
+        args.daemon && !args.foreground,
+        &cfg.logs_dir().join("msd.log"),
+    )?;
 
     let _lock = acquire_instance_lock(&cfg.lock_path())?;
     fs::write(cfg.pid_path(), format!("{}\n", std::process::id()))?;
@@ -142,7 +149,10 @@ async fn run_daemon(cfg: MsConfig) -> Result<()> {
     let db = db::Db::open(cfg.db_path())?;
     let (rec_runs, rec_cfgs) = db.recover_crashed_state().await?;
     if rec_runs > 0 || rec_cfgs > 0 {
-        warn!(rec_runs, rec_cfgs, "recovered interrupted state from prior crash");
+        warn!(
+            rec_runs,
+            rec_cfgs, "recovered interrupted state from prior crash"
+        );
     }
 
     // Sweep orphaned ephemeral work directories and partial downloads from prior crash
@@ -167,15 +177,28 @@ async fn run_daemon(cfg: MsConfig) -> Result<()> {
     if let Err(e) = suites::sync_all_suites(&cfg, &db).await {
         warn!(error = %e, "failed to sync task suites on startup");
     }
+    match hopper::retro_promote_into_stage3(&db, &cfg).await {
+        Ok(0) => {}
+        Ok(n) => info!(
+            configs = n,
+            "re-opened Stage-2 finishers for newly registered L3 tasks"
+        ),
+        Err(e) => warn!(error = %e, "failed to evaluate Stage-3 retro-promotion"),
+    }
 
     let st = state::DaemonState::new(cfg.clone(), db, hw_profile, hw_warnings);
 
     // Reap any orphaned Docker containers/networks from prior crashed instances
-    if let Ok(docker_ctl) = docker::DockerCtl::connect(st.boot_id.clone())
+    if let Ok(docker_ctl) = docker::DockerCtl::connect(st.boot_id.clone(), &st.cfg.data_root)
         && let Ok((rc, rn)) = docker_ctl.reap_orphans().await
-            && (rc > 0 || rn > 0) {
-                warn!(containers = rc, networks = rn, "reaped orphaned modelseek docker resources");
-            }
+        && (rc > 0 || rn > 0)
+    {
+        warn!(
+            containers = rc,
+            networks = rn,
+            "reaped orphaned modelseek docker resources"
+        );
+    }
 
     // Bind Unix domain socket (chmod 0600)
     let sock_path = cfg.socket_path();
@@ -218,7 +241,7 @@ async fn run_daemon(cfg: MsConfig) -> Result<()> {
                     idle_secs = (now - last) / 1000,
                     "idle timeout reached with no queued work or SSE watchers; shutting down"
                 );
-                idle_state.shutdown_notify.notify_waiters();
+                idle_state.request_shutdown();
                 break;
             }
         }
@@ -251,17 +274,14 @@ async fn run_daemon(cfg: MsConfig) -> Result<()> {
                 info!("received SIGINT; initiating graceful shutdown");
             }
         }
-        sig_state.shutting_down.store(true, Ordering::Relaxed);
-        sig_state.active_cancel.notify_waiters();
-        sig_state.prefetch_cancel.notify_waiters();
-        sig_state.shutdown_notify.notify_waiters();
+        sig_state.request_shutdown();
     });
 
     let app = ipc::build_router(st.clone());
     let shutdown_st = st.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            shutdown_st.shutdown_notify.notified().await;
+            shutdown_st.shutdown_signaled().await;
         })
         .await
         .map_err(|e| {

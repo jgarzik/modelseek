@@ -9,10 +9,10 @@ use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use ms_core::config::MsConfig;
 use ms_core::db_ro;
 use ms_core::ipc::{
-    AddModelsRequest, AddModelsResponse, AddSuiteRequest, GcRequest, GcResponse, HwResponse,
-    InspectRunResponse, LeaderboardResponse, PatchModelRequest, QuantCliffResponse, QueueResponse,
-    RunControlRequest, RunsQuery, StatusResponse, SuitesResponse, ValidateSuitesRequest,
-    ValidateSuitesResponse,
+    AddModelsRequest, AddModelsResponse, AddSuiteRequest, GcRequest, GcResponse, HealthResponse,
+    HwResponse, InspectRunResponse, LeaderboardResponse, PatchModelRequest, QuantCliffResponse,
+    QueueResponse, RunControlRequest, RunsQuery, StatusResponse, SuitesResponse,
+    ValidateSuitesRequest, ValidateSuitesResponse,
 };
 use ms_core::log_io::{read_run_log_events, read_text_plain_or_zst};
 use ms_core::scoring::{SortMode, build_quant_cliff_reports, score_configs};
@@ -249,12 +249,99 @@ enum SuiteCmd {
 
 #[derive(Debug, Subcommand)]
 enum DaemonCmd {
+    /// Show whether msd is running (and whether its binary is stale)
     Status,
-    Stop,
+    /// Stop msd (cancels the in-flight run unless --drain)
+    Stop {
+        /// Let the in-flight run finish and be recorded before stopping
+        #[arg(long)]
+        drain: bool,
+    },
+    /// Restart msd to pick up a rebuilt binary or suite changes; drains the in-flight run
+    Restart {
+        /// Cancel the in-flight run instead of waiting for it to finish
+        #[arg(long)]
+        now: bool,
+    },
     Logs {
         #[arg(long, default_value_t = 80)]
         tail: usize,
     },
+}
+
+/// Print warnings about daemon lifecycle state that the user should act on.
+async fn warn_daemon_health(client: &MscClient) {
+    let Ok(h) = client.get_json::<HealthResponse>("/v1/health").await else {
+        return;
+    };
+    if h.draining {
+        println!("note: msd is draining: it stops after the in-flight run finishes.");
+    } else if h.binary_stale {
+        println!(
+            "warning: the msd binary was rebuilt after this daemon started; it is still running the old code. \
+             Run `msc daemon restart` to switch over (waits for the in-flight run)."
+        );
+    }
+}
+
+/// A daemon built before drained restarts existed answers the drain route with 404. Turn
+/// that into instructions for restarting it between runs without losing the in-flight one.
+fn drain_unsupported_hint(e: anyhow::Error) -> anyhow::Error {
+    if e.to_string().starts_with("msd error (404)") {
+        anyhow::anyhow!(
+            "the running msd predates drained restarts (no /v1/daemon/drain). To restart it \
+             between runs: `msc control pause`, wait until the in-flight run has been recorded \
+             (`msc runs`), then `msc daemon restart --now` (the new daemon starts unpaused)"
+        )
+    } else {
+        e
+    }
+}
+
+/// Stop msd and wait until its process has exited (so a restart can take the instance lock).
+/// With `drain`, the in-flight run finishes and is recorded first; this can take as long as
+/// one task timeout.
+async fn stop_daemon(client: &MscClient, drain: bool) -> Result<()> {
+    let h: HealthResponse = client.get_json("/v1/health").await?;
+    let pid = h.pid;
+    let resp: serde_json::Value = if drain {
+        client
+            .post_empty("/v1/daemon/drain")
+            .await
+            .map_err(drain_unsupported_hint)?
+    } else {
+        client.post_empty("/v1/daemon/stop").await?
+    };
+    if resp.get("draining").and_then(serde_json::Value::as_bool) == Some(true) {
+        println!(
+            "Draining: waiting for the in-flight run to finish (Ctrl-C leaves the drain pending)..."
+        );
+    }
+    let started = std::time::Instant::now();
+    let mut last_note = started;
+    while client.is_daemon_running().await {
+        if last_note.elapsed() >= std::time::Duration::from_secs(60) {
+            last_note = std::time::Instant::now();
+            println!(
+                "  still draining ({}s elapsed)...",
+                started.elapsed().as_secs()
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    // IPC is down; wait for container teardown and process exit (releases the instance lock).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let target = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap_or(i32::MAX));
+    while nix::sys::signal::kill(target, None).is_ok() {
+        if std::time::Instant::now() >= deadline {
+            bail!(
+                "msd (pid={pid}) stopped serving but has not exited after 90s; inspect `msc daemon logs`"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    println!("msd stopped cleanly.");
+    Ok(())
 }
 
 fn url_encode(s: &str) -> String {
@@ -348,10 +435,13 @@ async fn main() -> Result<()> {
             println!("Run `msc watch` or `msc status` to follow progress.");
         }
         Cmd::Status => {
-            let winner = load_winner_summary(&cfg, SortMode::Accuracy, None).ok().flatten();
+            let winner = load_winner_summary(&cfg, SortMode::Accuracy, None)
+                .ok()
+                .flatten();
             if client.is_daemon_running().await {
                 let st: StatusResponse = client.get_json("/v1/status").await?;
                 render::print_status(&st, winner.as_ref());
+                warn_daemon_health(&client).await;
             } else {
                 let st = offline_status(&cfg)?;
                 render::print_status(&st, winner.as_ref());
@@ -396,20 +486,19 @@ async fn main() -> Result<()> {
             if let Some(h) = hw {
                 filtered_cfgs.retain(|c| c.device == h);
             }
-            let (_, qualified, disqualified) = score_configs(
-                &filtered_cfgs,
-                &tasks,
-                &runs,
-                cfg.l1_min_pass_rate,
-                sort,
-            );
+            let (_, qualified, disqualified) =
+                score_configs(&filtered_cfgs, &tasks, &runs, cfg.l1_min_pass_rate, sort);
 
             let (target_cfg, scored_opt) = if let Some(ref cid) = config_id {
                 let found = all_cfgs
                     .iter()
                     .find(|c| c.id == *cid || c.id.starts_with(cid.as_str()))
                     .cloned()
-                    .ok_or_else(|| anyhow::anyhow!("config '{cid}' not found (run `msc leaderboard --ids` to list IDs)"))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!(
+                            "config '{cid}' not found (run `msc leaderboard --ids` to list IDs)"
+                        )
+                    })?;
                 let sc = qualified
                     .iter()
                     .chain(disqualified.iter())
@@ -425,12 +514,16 @@ async fn main() -> Result<()> {
                 let found = all_cfgs
                     .into_iter()
                     .find(|c| c.id == champ.config_id)
-                    .ok_or_else(|| anyhow::anyhow!("winning config {} missing from DB", champ.config_id))?;
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("winning config {} missing from DB", champ.config_id)
+                    })?;
                 (found, Some(champ))
             };
 
-            let artifact = db_ro::get_artifact(&conn, &target_cfg.artifact_id)?
-                .ok_or_else(|| anyhow::anyhow!("artifact {} missing from DB", target_cfg.artifact_id))?;
+            let artifact =
+                db_ro::get_artifact(&conn, &target_cfg.artifact_id)?.ok_or_else(|| {
+                    anyhow::anyhow!("artifact {} missing from DB", target_cfg.artifact_id)
+                })?;
             let hw_profile = db_ro::get_latest_hw_profile(&conn)?;
             let opts = export::ExportOptions {
                 port,
@@ -456,7 +549,9 @@ async fn main() -> Result<()> {
             if !client.is_daemon_running().await {
                 if !wait {
                     let st = offline_status(&cfg)?;
-                    let winner = load_winner_summary(&cfg, SortMode::Accuracy, None).ok().flatten();
+                    let winner = load_winner_summary(&cfg, SortMode::Accuracy, None)
+                        .ok()
+                        .flatten();
                     render::print_status(&st, winner.as_ref());
                     if winner.is_some() {
                         render::print_completion_banner(winner.as_ref());
@@ -475,7 +570,9 @@ async fn main() -> Result<()> {
                 if stay_attached {
                     println!("Watching msd live events (Ctrl+C to detach)...");
                 } else {
-                    println!("Watching msd live events (Ctrl+C to detach; exits automatically when queue drains)...");
+                    println!(
+                        "Watching msd live events (Ctrl+C to detach; exits automatically when queue drains)..."
+                    );
                 }
 
                 let sse_res = client
@@ -557,14 +654,18 @@ async fn main() -> Result<()> {
                     .unwrap_or(true);
 
                 if (saw_idle_transition || saw_snapshot_idle) && drained {
-                    let winner = load_winner_summary(&cfg, SortMode::Accuracy, None).ok().flatten();
+                    let winner = load_winner_summary(&cfg, SortMode::Accuracy, None)
+                        .ok()
+                        .flatten();
                     render::print_completion_banner(winner.as_ref());
                     if !stay_attached {
                         return Ok(());
                     }
                 } else if !client.is_daemon_running().await {
                     // Clean SSE EOF because daemon idled out and shut down
-                    let winner = load_winner_summary(&cfg, SortMode::Accuracy, None).ok().flatten();
+                    let winner = load_winner_summary(&cfg, SortMode::Accuracy, None)
+                        .ok()
+                        .flatten();
                     render::print_completion_banner(winner.as_ref());
                     return Ok(());
                 } else if !stay_attached && (saw_idle_transition || saw_snapshot_idle) && !drained {
@@ -717,7 +818,11 @@ async fn main() -> Result<()> {
                 LeaderboardResponse {
                     total_suite_weight,
                     qualified,
-                    disqualified: if show_disqualified { disqualified } else { vec![] },
+                    disqualified: if show_disqualified {
+                        disqualified
+                    } else {
+                        vec![]
+                    },
                 }
             } else {
                 LeaderboardResponse {
@@ -778,10 +883,9 @@ async fn main() -> Result<()> {
                 let config = db_ro::get_config(&conn, &run.config_id)?;
                 let task = db_ro::get_task(&conn, &run.task_id)?;
                 let requests = db_ro::list_llm_requests(&conn, &run.id)?;
-                let patch_diff = run
-                    .artifact_dir
-                    .as_deref()
-                    .and_then(|d| std::fs::read_to_string(std::path::Path::new(d).join("patch.diff")).ok());
+                let patch_diff = run.artifact_dir.as_deref().and_then(|d| {
+                    std::fs::read_to_string(std::path::Path::new(d).join("patch.diff")).ok()
+                });
                 let eval_log_tail = run
                     .artifact_dir
                     .as_deref()
@@ -867,7 +971,8 @@ async fn main() -> Result<()> {
                 } else {
                     Some(LogStream::from_str(&stream).map_err(|e| anyhow::anyhow!(e))?)
                 };
-                let events = read_run_log_events(&cfg.runs_dir().join(&target_run), sf, None, tail)?;
+                let events =
+                    read_run_log_events(&cfg.runs_dir().join(&target_run), sf, None, tail)?;
                 for ev in &events {
                     render::print_log_event(ev, raw);
                 }
@@ -893,8 +998,13 @@ async fn main() -> Result<()> {
                             limit: None,
                         },
                     )?;
-                    let (_, mut qual, disq) =
-                        score_configs(&cfgs, &tasks, &runs, cfg.l1_min_pass_rate, SortMode::Accuracy);
+                    let (_, mut qual, disq) = score_configs(
+                        &cfgs,
+                        &tasks,
+                        &runs,
+                        cfg.l1_min_pass_rate,
+                        SortMode::Accuracy,
+                    );
                     qual.extend(disq);
                     QuantCliffResponse {
                         reports: build_quant_cliff_reports(&model, &qual),
@@ -913,6 +1023,7 @@ async fn main() -> Result<()> {
                     let conn = db_ro::open_readonly(&cfg.db_path())?;
                     SuitesResponse {
                         tasks: db_ro::list_tasks(&conn)?,
+                        pending: Vec::new(),
                     }
                 } else {
                     client.ensure_daemon().await?;
@@ -936,6 +1047,23 @@ async fn main() -> Result<()> {
                         ]);
                     }
                     println!("{t}");
+                }
+                if !resp.pending.is_empty() {
+                    println!(
+                        "\n{} fixture(s) on disk are not active yet (new or changed); they take effect at the next daemon restart (`msc daemon restart`):",
+                        resp.pending.len()
+                    );
+                    for task in &resp.pending {
+                        let state = if resp.tasks.iter().any(|t| t.id == task.id) {
+                            "changed"
+                        } else {
+                            "new"
+                        };
+                        println!(
+                            "  {} {} [{}] ({state})",
+                            task.id, task.level, task.suite_name
+                        );
+                    }
                 }
             }
             SuiteCmd::Add { path } => {
@@ -1001,25 +1129,25 @@ async fn main() -> Result<()> {
                             snap.daemon_pid, snap.idle_timeout_secs, snap.paused
                         );
                     }
+                    warn_daemon_health(&client).await;
                 } else {
                     println!("daemon: stopped (idle)");
                 }
             }
-            DaemonCmd::Stop => {
+            DaemonCmd::Stop { drain } => {
                 if client.is_daemon_running().await {
-                    let _: serde_json::Value = client.post_empty("/v1/daemon/stop").await?;
-                    // Wait until msd cleanly tears down containers and removes its socket
-                    for _ in 0..150 {
-                        if !client.is_daemon_running().await {
-                            println!("msd stopped cleanly.");
-                            return Ok(());
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    }
-                    println!("msd shutdown requested (still tearing down in background).");
+                    stop_daemon(&client, drain).await?;
                 } else {
-                    println!("daemon: already stopped.");
+                    println!("msd is not running.");
                 }
+            }
+            DaemonCmd::Restart { now } => {
+                if client.is_daemon_running().await {
+                    stop_daemon(&client, !now).await?;
+                }
+                client.ensure_daemon().await?;
+                let h: HealthResponse = client.get_json("/v1/health").await?;
+                println!("msd restarted (pid={}, version={}).", h.pid, h.version);
             }
             DaemonCmd::Logs { tail } => {
                 let log_path = cfg.logs_dir().join("msd.log");
@@ -1073,7 +1201,13 @@ fn offline_status(cfg: &MsConfig) -> Result<StatusResponse> {
             limit: None,
         },
     )?;
-    let (_, qualified, _) = score_configs(&cfgs, &tasks, &runs, cfg.l1_min_pass_rate, SortMode::Accuracy);
+    let (_, qualified, _) = score_configs(
+        &cfgs,
+        &tasks,
+        &runs,
+        cfg.l1_min_pass_rate,
+        SortMode::Accuracy,
+    );
     Ok(StatusResponse {
         daemon_running: false,
         snapshot: None,
@@ -1134,4 +1268,24 @@ fn load_winner_summary(
         filename,
         cached_path,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_404_from_old_daemon_gets_actionable_hint() {
+        let e = drain_unsupported_hint(anyhow::anyhow!("msd error (404): "));
+        let msg = e.to_string();
+        assert!(msg.contains("predates drained restarts"), "{msg}");
+        assert!(msg.contains("msc control pause"), "{msg}");
+        assert!(msg.contains("msc daemon restart --now"), "{msg}");
+    }
+
+    #[test]
+    fn other_drain_errors_pass_through() {
+        let e = drain_unsupported_hint(anyhow::anyhow!("msd error (500): boom"));
+        assert_eq!(e.to_string(), "msd error (500): boom");
+    }
 }

@@ -1,0 +1,776 @@
+diff --git a/src/ast.rs b/src/ast.rs
+index bc41c84..b955afa 100644
+--- a/src/ast.rs
++++ b/src/ast.rs
+@@ -94,6 +94,10 @@ pub enum ExprKind {
+     Binary(BinOp, Box<Expr>, Box<Expr>),
+     /// `name(args...)`; the second field is the span of the name.
+     Call(String, Span, Vec<Expr>),
++    /// `(a, b)` or `(a,)`.
++    Tuple(Vec<Expr>),
++    /// `base.N`; the span is that of the index digits.
++    Field(Box<Expr>, usize, Span),
+ }
+ 
+ impl Expr {
+@@ -108,6 +112,23 @@ impl Expr {
+     }
+ }
+ 
++/// The left-hand side of a `let` / `var`.
++#[derive(Clone, Debug, PartialEq)]
++pub struct Pattern {
++    pub kind: PatternKind,
++    pub span: Span,
++}
++
++#[derive(Clone, Debug, PartialEq)]
++pub enum PatternKind {
++    /// Binds a name.
++    Bind(String),
++    /// `_`: matches anything, binds nothing.
++    Wild,
++    /// `(p1, p2, ...)` or `(p,)`.
++    Tuple(Vec<Pattern>),
++}
++
+ #[derive(Clone, Debug, PartialEq)]
+ pub struct Block {
+     pub stmts: Vec<Stmt>,
+@@ -146,11 +167,10 @@ pub struct Stmt {
+ 
+ #[derive(Clone, Debug, PartialEq)]
+ pub enum StmtKind {
+-    /// `let name: ty = init;` or `var name: ty = init;`
++    /// `let pattern: ty = init;` or `var pattern: ty = init;`
+     Let {
+         mutable: bool,
+-        name: String,
+-        name_span: Span,
++        pattern: Pattern,
+         ty: Option<TypeExpr>,
+         init: Expr,
+     },
+diff --git a/src/bytecode.rs b/src/bytecode.rs
+index 2440ff2..9f1b4cc 100644
+--- a/src/bytecode.rs
++++ b/src/bytecode.rs
+@@ -32,6 +32,13 @@ pub enum Op {
+     Array(u32),
+     /// Pop index then array, push the element.
+     Index,
++    /// Pop N values (the first element is deepest) and push a tuple.
++    Tuple(u32),
++    /// Pop a tuple and push its element #i.
++    Field(u32),
++    /// Pop an N-tuple and push its elements so that element 0 ends up on
++    /// top of the stack.
++    Unpack(u32),
+     Jump(u32),
+     /// Pop a bool; jump if it is false.
+     JumpIfFalse(u32),
+@@ -109,6 +116,9 @@ impl Module {
+             Op::Un(UnOp::Not) => "NOT".to_string(),
+             Op::Array(n) => format!("ARRAY {}", n),
+             Op::Index => "INDEX".to_string(),
++            Op::Tuple(n) => format!("TUPLE {}", n),
++            Op::Field(i) => format!("FIELD {}", i),
++            Op::Unpack(n) => format!("UNPACK {}", n),
+             Op::Jump(t) => format!("JUMP {:04}", t),
+             Op::JumpIfFalse(t) => format!("JUMP_IF_FALSE {:04}", t),
+             Op::JumpIfTrue(t) => format!("JUMP_IF_TRUE {:04}", t),
+diff --git a/src/checker.rs b/src/checker.rs
+index 1d2a2fe..4b594b8 100644
+--- a/src/checker.rs
++++ b/src/checker.rs
+@@ -98,6 +98,51 @@ fn stmt_returns(stmt: &Stmt) -> bool {
+     }
+ }
+ 
++/// Reject a pattern that binds the same name twice.
++fn check_duplicates<'a>(pattern: &'a Pattern, seen: &mut Vec<&'a str>) -> CResult<()> {
++    match &pattern.kind {
++        PatternKind::Bind(name) => {
++            if seen.contains(&name.as_str()) {
++                return Err(Diagnostic::ty(
++                    format!("duplicate binding '{}' in pattern", name),
++                    pattern.span,
++                ));
++            }
++            seen.push(name);
++            Ok(())
++        }
++        PatternKind::Wild => Ok(()),
++        PatternKind::Tuple(items) => items.iter().try_for_each(|p| check_duplicates(p, seen)),
++    }
++}
++
++/// Match a pattern against a type, collecting `(name, type)` bindings in
++/// left-to-right order.
++fn match_pattern(pattern: &Pattern, ty: &Type, out: &mut Vec<(String, Type)>) -> CResult<()> {
++    match &pattern.kind {
++        PatternKind::Bind(name) => {
++            out.push((name.clone(), ty.clone()));
++            Ok(())
++        }
++        PatternKind::Wild => Ok(()),
++        PatternKind::Tuple(items) => match ty {
++            Type::Tuple(elems) if elems.len() == items.len() => items
++                .iter()
++                .zip(elems)
++                .try_for_each(|(p, t)| match_pattern(p, t, out)),
++            other => Err(Diagnostic::ty(
++                format!(
++                    "pattern expects a tuple of {} element{}, found {}",
++                    items.len(),
++                    if items.len() == 1 { "" } else { "s" },
++                    other
++                ),
++                pattern.span,
++            )),
++        },
++    }
++}
++
+ impl Checker {
+     fn collect_functions(&mut self, program: &Program) -> CResult<()> {
+         for stmt in &program.stmts {
+@@ -157,10 +202,9 @@ impl Checker {
+         match &stmt.kind {
+             StmtKind::Let {
+                 mutable,
+-                name,
++                pattern,
+                 ty,
+                 init,
+-                ..
+             } => {
+                 let actual = self.expr(init)?;
+                 let declared = match ty {
+@@ -180,7 +224,13 @@ impl Checker {
+                         actual
+                     }
+                 };
+-                self.declare(name, declared, *mutable);
++                let mut seen = Vec::new();
++                check_duplicates(pattern, &mut seen)?;
++                let mut bindings = Vec::new();
++                match_pattern(pattern, &declared, &mut bindings)?;
++                for (name, t) in bindings {
++                    self.declare(&name, t, *mutable);
++                }
+                 Ok(())
+             }
+             StmtKind::Assign {
+@@ -357,6 +407,30 @@ impl Checker {
+                 self.binary(*op, &lt, &rt, e.span)
+             }
+             ExprKind::Call(name, name_span, args) => self.call(name, *name_span, args, e.span),
++            ExprKind::Tuple(items) => {
++                let mut elems = Vec::with_capacity(items.len());
++                for item in items {
++                    elems.push(self.expr(item)?);
++                }
++                Ok(Type::Tuple(elems))
++            }
++            ExprKind::Field(base, index, index_span) => match self.expr(base)? {
++                Type::Tuple(elems) => match elems.get(*index) {
++                    Some(t) => Ok(t.clone()),
++                    None => Err(Diagnostic::ty(
++                        format!(
++                            "tuple index {} out of range for {}",
++                            index,
++                            Type::Tuple(elems.clone())
++                        ),
++                        *index_span,
++                    )),
++                },
++                other => Err(Diagnostic::ty(
++                    format!("type {} is not a tuple", other),
++                    *index_span,
++                )),
++            },
+         }
+     }
+ 
+diff --git a/src/compiler.rs b/src/compiler.rs
+index fe5cfac..be155d5 100644
+--- a/src/compiler.rs
++++ b/src/compiler.rs
+@@ -112,6 +112,25 @@ impl<'m> FnCompiler<'m> {
+             .unwrap_or_else(|| panic!("unresolved variable {}", name))
+     }
+ 
++    /// Consume the value on top of the stack according to `pattern`.
++    fn pattern(&mut self, pattern: &Pattern, span: Span) {
++        match &pattern.kind {
++            PatternKind::Bind(name) => {
++                let slot = self.declare(name);
++                self.emit(Op::Store(slot), span);
++            }
++            PatternKind::Wild => {
++                self.emit(Op::Pop, span);
++            }
++            PatternKind::Tuple(items) => {
++                self.emit(Op::Unpack(items.len() as u32), span);
++                for p in items {
++                    self.pattern(p, span);
++                }
++            }
++        }
++    }
++
+     fn block(&mut self, block: &Block) {
+         self.scopes.push(HashMap::new());
+         for s in &block.stmts {
+@@ -123,10 +142,9 @@ impl<'m> FnCompiler<'m> {
+     fn stmt(&mut self, stmt: &Stmt) {
+         let span = stmt.span;
+         match &stmt.kind {
+-            StmtKind::Let { name, init, .. } => {
++            StmtKind::Let { pattern, init, .. } => {
+                 self.expr(init);
+-                let slot = self.declare(name);
+-                self.emit(Op::Store(slot), span);
++                self.pattern(pattern, span);
+             }
+             StmtKind::Assign { name, value, .. } => {
+                 self.expr(value);
+@@ -254,6 +272,16 @@ impl<'m> FnCompiler<'m> {
+                 self.expr(rhs);
+                 self.emit(Op::Bin(*op), span);
+             }
++            ExprKind::Tuple(items) => {
++                for item in items {
++                    self.expr(item);
++                }
++                self.emit(Op::Tuple(items.len() as u32), span);
++            }
++            ExprKind::Field(base, index, _) => {
++                self.expr(base);
++                self.emit(Op::Field(*index as u32), span);
++            }
+             ExprKind::Call(name, _, args) => {
+                 for a in args {
+                     self.expr(a);
+diff --git a/src/dump.rs b/src/dump.rs
+index acc17ec..3bf2db4 100644
+--- a/src/dump.rs
++++ b/src/dump.rs
+@@ -3,14 +3,15 @@
+ //! One line per top-level statement. Forms:
+ //!
+ //! ```text
+-//! (let NAME [TYPE] EXPR)        (var NAME [TYPE] EXPR)
++//! (let PAT [TYPE] EXPR)         (var PAT [TYPE] EXPR)
+ //! (assign NAME EXPR)            (expr EXPR)
+ //! (if COND BLOCK [ELSE])        (while COND BLOCK)
+ //! (break) (continue) (return) (return EXPR)
+ //! (block STMT...)
+ //! (fn NAME ((P TYPE)...) RET BLOCK)       ; RET is `unit` when omitted
+ //! EXPR: 42 2.5 "s" true NAME (array E...) (index E E) (neg E) (not E)
+-//!       (OP E E) (call NAME E...)
++//!       (OP E E) (call NAME E...) (tuple E...) (field E N)
++//! PAT:  NAME _ (ptuple PAT...)
+ //! ```
+ //!
+ //! Types are written exactly as the checker displays them (`int`, `[str]`).
+@@ -39,12 +40,12 @@ pub fn dump_stmt(stmt: &Stmt) -> String {
+     match &stmt.kind {
+         StmtKind::Let {
+             mutable,
+-            name,
++            pattern,
+             ty,
+             init,
+-            ..
+         } => {
+             let kw = if *mutable { "var" } else { "let" };
++            let name = dump_pattern(pattern);
+             match ty {
+                 Some(t) => format!("({} {} {} {})", kw, name, t.ty, dump_expr(init)),
+                 None => format!("({} {} {})", kw, name, dump_expr(init)),
+@@ -102,6 +103,17 @@ pub fn dump_stmt(stmt: &Stmt) -> String {
+     }
+ }
+ 
++pub fn dump_pattern(pattern: &Pattern) -> String {
++    match &pattern.kind {
++        PatternKind::Bind(name) => name.clone(),
++        PatternKind::Wild => "_".to_string(),
++        PatternKind::Tuple(items) => {
++            let parts: Vec<String> = items.iter().map(dump_pattern).collect();
++            format!("(ptuple {})", parts.join(" "))
++        }
++    }
++}
++
+ fn op_name(op: BinOp) -> &'static str {
+     op.symbol()
+ }
+@@ -129,6 +141,8 @@ pub fn dump_expr(e: &Expr) -> String {
+         ExprKind::Unary(UnOp::Neg, x) => form("neg", &[x]),
+         ExprKind::Unary(UnOp::Not, x) => form("not", &[x]),
+         ExprKind::Binary(op, l, r) => form(op_name(*op), &[l, r]),
++        ExprKind::Tuple(items) => form("tuple", &items.iter().collect::<Vec<_>>()),
++        ExprKind::Field(base, index, _) => format!("(field {} {})", dump_expr(base), index),
+         ExprKind::Call(name, _, args) => {
+             form(&format!("call {}", name), &args.iter().collect::<Vec<_>>())
+         }
+diff --git a/src/interp.rs b/src/interp.rs
+index 4c21dcb..f78774e 100644
+--- a/src/interp.rs
++++ b/src/interp.rs
+@@ -5,7 +5,7 @@ use std::collections::HashMap;
+ use crate::ast::*;
+ use crate::builtins::Builtin;
+ use crate::span::{Diagnostic, Span};
+-use crate::value::{binary_op, index_value, unary_op, Value};
++use crate::value::{binary_op, index_value, tuple_field, unary_op, Value};
+ 
+ /// Maximum nesting of user function calls (shared with the VM).
+ pub const MAX_CALL_DEPTH: usize = 200;
+@@ -80,6 +80,18 @@ impl<'p> Interpreter<'p> {
+             .insert(name.to_string(), v);
+     }
+ 
++    fn bind(&mut self, pattern: &Pattern, v: Value) {
++        match &pattern.kind {
++            PatternKind::Bind(name) => self.declare(name, v),
++            PatternKind::Wild => {}
++            PatternKind::Tuple(items) => {
++                for (i, p) in items.iter().enumerate() {
++                    self.bind(p, tuple_field(&v, i));
++                }
++            }
++        }
++    }
++
+     fn lookup(&self, name: &str) -> Value {
+         self.scopes
+             .iter()
+@@ -114,9 +126,9 @@ impl<'p> Interpreter<'p> {
+ 
+     fn stmt(&mut self, stmt: &'p Stmt) -> IResult<Flow> {
+         match &stmt.kind {
+-            StmtKind::Let { name, init, .. } => {
++            StmtKind::Let { pattern, init, .. } => {
+                 let v = self.expr(init)?;
+-                self.declare(name, v);
++                self.bind(pattern, v);
+             }
+             StmtKind::Assign { name, value, .. } => {
+                 let v = self.expr(value)?;
+@@ -197,6 +209,14 @@ impl<'p> Interpreter<'p> {
+                 let r = self.expr(rhs)?;
+                 binary_op(*op, &l, &r).map_err(|m| rt(m, e.span))?
+             }
++            ExprKind::Tuple(items) => {
++                let mut vals = Vec::with_capacity(items.len());
++                for item in items {
++                    vals.push(self.expr(item)?);
++                }
++                Value::Tuple(vals.into())
++            }
++            ExprKind::Field(base, index, _) => tuple_field(&self.expr(base)?, *index),
+             ExprKind::Call(name, _, args) => {
+                 let mut vals = Vec::with_capacity(args.len());
+                 for a in args {
+diff --git a/src/lexer.rs b/src/lexer.rs
+index 9cc3414..3d78fd3 100644
+--- a/src/lexer.rs
++++ b/src/lexer.rs
+@@ -31,6 +31,7 @@ pub enum Tok {
+     Semi,
+     Colon,
+     Arrow,
++    Dot,
+     // operators
+     Plus,
+     Minus,
+@@ -92,6 +93,7 @@ pub fn symbol(tok: &Tok) -> &'static str {
+         Tok::Semi => ";",
+         Tok::Colon => ":",
+         Tok::Arrow => "->",
++        Tok::Dot => ".",
+         Tok::Plus => "+",
+         Tok::Minus => "-",
+         Tok::Star => "*",
+@@ -214,6 +216,7 @@ impl<'a> Lexer<'a> {
+                 (',', _) => (Tok::Comma, 1),
+                 (';', _) => (Tok::Semi, 1),
+                 (':', _) => (Tok::Colon, 1),
++                ('.', _) => (Tok::Dot, 1),
+                 ('+', _) => (Tok::Plus, 1),
+                 ('-', _) => (Tok::Minus, 1),
+                 ('*', _) => (Tok::Star, 1),
+@@ -254,7 +257,11 @@ impl<'a> Lexer<'a> {
+ 
+     fn number(&mut self, start: usize) -> Result<(), Diagnostic> {
+         self.digits();
+-        let is_float = self.peek() == Some('.')
++        // After a `.` the digits are a tuple index, so `t.0.1` lexes as
++        // `t . 0 . 1` rather than `t . 0.1`.
++        let after_dot = matches!(self.tokens.last(), Some(Token { tok: Tok::Dot, .. }));
++        let is_float = !after_dot
++            && self.peek() == Some('.')
+             && self.peek_at(1).map(|c| c.is_ascii_digit()).unwrap_or(false);
+         if is_float {
+             self.pos += 1;
+diff --git a/src/parser.rs b/src/parser.rs
+index 42cc78c..adf7aea 100644
+--- a/src/parser.rs
++++ b/src/parser.rs
+@@ -187,7 +187,7 @@ impl<'t> Parser<'t> {
+     fn let_stmt(&mut self) -> PResult<Stmt> {
+         let start = self.advance();
+         let mutable = start.tok == Tok::Var;
+-        let (name, name_span) = self.ident()?;
++        let pattern = self.pattern()?;
+         let ty = if self.eat(&Tok::Colon) {
+             Some(self.type_expr()?)
+         } else {
+@@ -199,8 +199,7 @@ impl<'t> Parser<'t> {
+         Ok(Stmt {
+             kind: StmtKind::Let {
+                 mutable,
+-                name,
+-                name_span,
++                pattern,
+                 ty,
+                 init,
+             },
+@@ -208,6 +207,45 @@ impl<'t> Parser<'t> {
+         })
+     }
+ 
++    fn pattern(&mut self) -> PResult<Pattern> {
++        let t = self.peek().clone();
++        match t.tok {
++            Tok::Ident(name) => {
++                self.advance();
++                let kind = if name == "_" {
++                    PatternKind::Wild
++                } else {
++                    PatternKind::Bind(name)
++                };
++                Ok(Pattern { kind, span: t.span })
++            }
++            Tok::LParen => {
++                self.advance();
++                let first = self.pattern()?;
++                if !self.eat(&Tok::Comma) {
++                    let end = self.expect(&Tok::RParen)?.span;
++                    return Ok(Pattern {
++                        kind: first.kind,
++                        span: t.span.to(end),
++                    });
++                }
++                let mut items = vec![first];
++                while !self.at(&Tok::RParen) {
++                    items.push(self.pattern()?);
++                    if !self.eat(&Tok::Comma) {
++                        break;
++                    }
++                }
++                let end = self.expect(&Tok::RParen)?.span;
++                Ok(Pattern {
++                    kind: PatternKind::Tuple(items),
++                    span: t.span.to(end),
++                })
++            }
++            _ => Err(self.unexpected("pattern")),
++        }
++    }
++
+     fn fn_decl(&mut self) -> PResult<Stmt> {
+         let start = self.advance().span;
+         let (name, name_span) = self.ident()?;
+@@ -294,6 +332,28 @@ impl<'t> Parser<'t> {
+ 
+     fn type_expr(&mut self) -> PResult<TypeExpr> {
+         let start = self.peek().span;
++        if self.eat(&Tok::LParen) {
++            let first = self.type_expr()?;
++            if !self.eat(&Tok::Comma) {
++                let end = self.expect(&Tok::RParen)?.span;
++                return Ok(TypeExpr {
++                    ty: first.ty,
++                    span: start.to(end),
++                });
++            }
++            let mut elems = vec![first.ty];
++            while !self.at(&Tok::RParen) {
++                elems.push(self.type_expr()?.ty);
++                if !self.eat(&Tok::Comma) {
++                    break;
++                }
++            }
++            let end = self.expect(&Tok::RParen)?.span;
++            return Ok(TypeExpr {
++                ty: Type::Tuple(elems),
++                span: start.to(end),
++            });
++        }
+         if self.eat(&Tok::LBracket) {
+             let inner = self.type_expr()?;
+             let end = self.expect(&Tok::RBracket)?.span;
+@@ -390,6 +450,19 @@ impl<'t> Parser<'t> {
+                         span,
+                     };
+                 }
++                Tok::Dot => {
++                    self.advance();
++                    let t = self.peek().clone();
++                    let Tok::Int(n) = t.tok else {
++                        return Err(self.unexpected("tuple index"));
++                    };
++                    self.advance();
++                    let span = e.span.to(t.span);
++                    e = Expr {
++                        kind: ExprKind::Field(Box::new(e), n as usize, t.span),
++                        span,
++                    };
++                }
+                 Tok::LParen => {
+                     return Err(Diagnostic::parse(
+                         "only named functions can be called",
+@@ -448,6 +521,15 @@ impl<'t> Parser<'t> {
+             Tok::LParen => {
+                 self.advance();
+                 let inner = self.expr()?;
++                if self.eat(&Tok::Comma) {
++                    let mut items = vec![inner];
++                    items.extend(self.comma_list(&Tok::RParen)?);
++                    let end = self.expect(&Tok::RParen)?.span;
++                    return Ok(Expr {
++                        kind: ExprKind::Tuple(items),
++                        span: t.span.to(end),
++                    });
++                }
+                 let end = self.expect(&Tok::RParen)?.span;
+                 // Parentheses only group; the inner node keeps its kind but
+                 // its span grows to include the parentheses.
+diff --git a/src/pretty.rs b/src/pretty.rs
+index bfe06a3..a432983 100644
+--- a/src/pretty.rs
++++ b/src/pretty.rs
+@@ -67,14 +67,13 @@ impl Printer {
+         match &stmt.kind {
+             StmtKind::Let {
+                 mutable,
+-                name,
++                pattern,
+                 ty,
+                 init,
+-                ..
+             } => {
+                 self.indent(level);
+                 self.out.push_str(if *mutable { "var " } else { "let " });
+-                self.out.push_str(name);
++                self.pattern(pattern);
+                 if let Some(t) = ty {
+                     self.out.push_str(": ");
+                     self.out.push_str(&t.ty.to_string());
+@@ -175,6 +174,26 @@ impl Printer {
+         }
+     }
+ 
++    fn pattern(&mut self, pattern: &Pattern) {
++        match &pattern.kind {
++            PatternKind::Bind(name) => self.out.push_str(name),
++            PatternKind::Wild => self.out.push('_'),
++            PatternKind::Tuple(items) => {
++                self.out.push('(');
++                for (i, p) in items.iter().enumerate() {
++                    if i > 0 {
++                        self.out.push_str(", ");
++                    }
++                    self.pattern(p);
++                }
++                if items.len() == 1 {
++                    self.out.push(',');
++                }
++                self.out.push(')');
++            }
++        }
++    }
++
+     fn expr_prec(&mut self, e: &Expr, min_prec: u8) {
+         if e.precedence() < min_prec {
+             self.out.push('(');
+@@ -224,6 +243,26 @@ impl Printer {
+                 self.out.push(' ');
+                 self.expr_prec(rhs, prec + 1);
+             }
++            ExprKind::Tuple(items) => {
++                self.out.push('(');
++                self.list(items);
++                if items.len() == 1 {
++                    self.out.push(',');
++                }
++                self.out.push(')');
++            }
++            ExprKind::Field(base, index, _) => {
++                // `(1).0` must keep its parentheses: `1.0` is a float.
++                if matches!(base.kind, ExprKind::Int(_)) {
++                    self.out.push('(');
++                    self.expr(base);
++                    self.out.push(')');
++                } else {
++                    self.expr_prec(base, POSTFIX_PREC);
++                }
++                self.out.push('.');
++                self.out.push_str(&index.to_string());
++            }
+             ExprKind::Call(name, _, args) => {
+                 self.out.push_str(name);
+                 self.out.push('(');
+diff --git a/src/types.rs b/src/types.rs
+index 682d4d3..0a0ff8a 100644
+--- a/src/types.rs
++++ b/src/types.rs
+@@ -10,6 +10,8 @@ pub enum Type {
+     Str,
+     Unit,
+     Array(Box<Type>),
++    /// `(T1, T2, ...)`; always at least one element.
++    Tuple(Vec<Type>),
+     /// Element type of an empty array literal `[]`; compatible with anything.
+     Unknown,
+ }
+@@ -24,6 +26,7 @@ impl Type {
+         match self {
+             Type::Unknown => true,
+             Type::Array(elem) => elem.contains_unknown(),
++            Type::Tuple(elems) => elems.iter().any(Type::contains_unknown),
+             _ => false,
+         }
+     }
+@@ -44,6 +47,9 @@ pub fn compatible(expected: &Type, actual: &Type) -> bool {
+     match (expected, actual) {
+         (Type::Unknown, _) | (_, Type::Unknown) => true,
+         (Type::Array(e), Type::Array(a)) => compatible(e, a),
++        (Type::Tuple(es), Type::Tuple(as_)) => {
++            es.len() == as_.len() && es.iter().zip(as_).all(|(e, a)| compatible(e, a))
++        }
+         _ => expected == actual,
+     }
+ }
+@@ -55,6 +61,12 @@ pub fn join(a: &Type, b: &Type) -> Option<Type> {
+     match (a, b) {
+         (Type::Unknown, other) | (other, Type::Unknown) => Some(other.clone()),
+         (Type::Array(x), Type::Array(y)) => join(x, y).map(Type::array),
++        (Type::Tuple(xs), Type::Tuple(ys)) if xs.len() == ys.len() => xs
++            .iter()
++            .zip(ys)
++            .map(|(x, y)| join(x, y))
++            .collect::<Option<Vec<_>>>()
++            .map(Type::Tuple),
+         _ if a == b => Some(a.clone()),
+         _ => None,
+     }
+@@ -69,6 +81,19 @@ impl fmt::Display for Type {
+             Type::Str => write!(f, "str"),
+             Type::Unit => write!(f, "unit"),
+             Type::Array(elem) => write!(f, "[{}]", elem),
++            Type::Tuple(elems) => {
++                write!(f, "(")?;
++                for (i, t) in elems.iter().enumerate() {
++                    if i > 0 {
++                        write!(f, ", ")?;
++                    }
++                    write!(f, "{}", t)?;
++                }
++                if elems.len() == 1 {
++                    write!(f, ",")?;
++                }
++                write!(f, ")")
++            }
+             Type::Unknown => write!(f, "?"),
+         }
+     }
+diff --git a/src/value.rs b/src/value.rs
+index a5fc920..fb1843b 100644
+--- a/src/value.rs
++++ b/src/value.rs
+@@ -12,6 +12,7 @@ pub enum Value {
+     Bool(bool),
+     Str(Rc<str>),
+     Array(Rc<Vec<Value>>),
++    Tuple(Rc<Vec<Value>>),
+     Unit,
+ }
+ 
+@@ -58,6 +59,14 @@ impl Value {
+                 let parts: Vec<String> = items.iter().map(Value::repr).collect();
+                 format!("[{}]", parts.join(", "))
+             }
++            Value::Tuple(items) => {
++                let parts: Vec<String> = items.iter().map(Value::repr).collect();
++                if parts.len() == 1 {
++                    format!("({},)", parts[0])
++                } else {
++                    format!("({})", parts.join(", "))
++                }
++            }
+             Value::Unit => "()".to_string(),
+         }
+     }
+@@ -92,7 +101,7 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
+         (Value::Float(x), Value::Float(y)) => x == y,
+         (Value::Bool(x), Value::Bool(y)) => x == y,
+         (Value::Str(x), Value::Str(y)) => x == y,
+-        (Value::Array(xs), Value::Array(ys)) => {
++        (Value::Array(xs), Value::Array(ys)) | (Value::Tuple(xs), Value::Tuple(ys)) => {
+             xs.len() == ys.len() && xs.iter().zip(ys.iter()).all(|(x, y)| values_equal(x, y))
+         }
+         (Value::Unit, Value::Unit) => true,
+@@ -161,6 +170,14 @@ pub fn unary_op(op: UnOp, v: &Value) -> Result<Value, String> {
+     })
+ }
+ 
++/// Element `index` of a (type-checked) tuple.
++pub fn tuple_field(base: &Value, index: usize) -> Value {
++    match base {
++        Value::Tuple(items) => items[index].clone(),
++        other => panic!("field access on non-tuple {:?}", other),
++    }
++}
++
+ /// Index into an array, reporting out-of-bounds accesses.
+ pub fn index_value(base: &Value, index: &Value) -> Result<Value, String> {
+     let (Value::Array(items), Value::Int(i)) = (base, index) else {
+diff --git a/src/vm.rs b/src/vm.rs
+index 9a9c67a..0a50e59 100644
+--- a/src/vm.rs
++++ b/src/vm.rs
+@@ -3,7 +3,7 @@
+ use crate::bytecode::{Chunk, Module, Op};
+ use crate::interp::MAX_CALL_DEPTH;
+ use crate::span::Diagnostic;
+-use crate::value::{binary_op, index_value, unary_op, Value};
++use crate::value::{binary_op, index_value, tuple_field, unary_op, Value};
+ 
+ struct Frame {
+     /// 0 = main, n = functions[n - 1].
+@@ -103,6 +103,19 @@ impl<'m> Vm<'m> {
+                     let items = self.stack.split_off(at);
+                     self.stack.push(Value::array(items));
+                 }
++                Op::Tuple(n) => {
++                    let at = self.stack.len() - *n as usize;
++                    let items = self.stack.split_off(at);
++                    self.stack.push(Value::Tuple(items.into()));
++                }
++                Op::Field(i) => {
++                    let t = self.pop();
++                    self.stack.push(tuple_field(&t, *i as usize));
++                }
++                Op::Unpack(_) => match self.pop() {
++                    Value::Tuple(items) => self.stack.extend(items.iter().rev().cloned()),
++                    other => panic!("unpack of non-tuple {:?}", other),
++                },
+                 Op::Index => {
+                     let i = self.pop();
+                     let a = self.pop();

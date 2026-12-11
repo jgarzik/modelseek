@@ -10,7 +10,9 @@ pub const DEFAULT_LLAMA_CUDA_IMAGE: &str = "ghcr.io/ggml-org/llama.cpp:server-cu
 pub const DEFAULT_LLAMA_VULKAN_IMAGE: &str = "ghcr.io/ggml-org/llama.cpp:server-vulkan";
 
 /// Context-size candidates (descending) when auto-fitting maximum context to device memory.
-pub const CTX_LADDER: &[u32] = &[262_144, 196_608, 131_072, 98_304, 65_536, 49_152, 32_768, 16_384];
+pub const CTX_LADDER: &[u32] = &[
+    262_144, 196_608, 131_072, 98_304, 65_536, 49_152, 32_768, 16_384,
+];
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -159,17 +161,20 @@ impl MsConfig {
         };
 
         if let Ok(env_root) = std::env::var("MODELSEEK_DATA_ROOT")
-            && !env_root.is_empty() {
-                cfg.data_root = PathBuf::from(env_root);
-            }
+            && !env_root.is_empty()
+        {
+            cfg.data_root = PathBuf::from(env_root);
+        }
         if let Ok(env_rt) = std::env::var("MODELSEEK_RUNTIME_DIR")
-            && !env_rt.is_empty() {
-                cfg.runtime_dir = PathBuf::from(env_rt);
-            }
+            && !env_rt.is_empty()
+        {
+            cfg.runtime_dir = PathBuf::from(env_rt);
+        }
         if let Ok(env_allow) = std::env::var("MODELSEEK_ALLOW_ROOT_FS")
-            && (env_allow == "1" || env_allow.eq_ignore_ascii_case("true")) {
-                cfg.allow_root_fs = true;
-            }
+            && (env_allow == "1" || env_allow.eq_ignore_ascii_case("true"))
+        {
+            cfg.allow_root_fs = true;
+        }
         Ok(cfg)
     }
 
@@ -230,9 +235,10 @@ impl MsConfig {
                 return Some(trimmed.to_string());
             }
         }
-        let path = self.hf_token_path.clone().unwrap_or_else(|| {
-            home_dir().join(".cache").join("huggingface").join("token")
-        });
+        let path = self
+            .hf_token_path
+            .clone()
+            .unwrap_or_else(|| home_dir().join(".cache").join("huggingface").join("token"));
         std::fs::read_to_string(path)
             .ok()
             .map(|s| s.trim().to_string())

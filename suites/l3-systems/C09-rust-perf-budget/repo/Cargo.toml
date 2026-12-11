@@ -1,0 +1,9 @@
+[package]
+name = "loglens"
+version = "0.4.2"
+edition = "2021"
+
+[dependencies]
+
+[profile.release]
+debug = false

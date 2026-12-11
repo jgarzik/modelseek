@@ -22,7 +22,10 @@ pub struct EvalOutcome {
 
 impl EvalOutcome {
     pub fn passed(&self) -> bool {
-        if !self.patch_apply_ok || self.timed_out {
+        // The grader's exit status is required as well as its JSON verdict: the JSON
+        // file is writable by anything the code under test left running in the
+        // evaluator container, the exit status of evaluate.sh is not.
+        if !self.patch_apply_ok || self.timed_out || self.exit_code != 0 {
             return false;
         }
         match &self.eval {
@@ -105,7 +108,12 @@ pub fn apply_patch_to_repo(repo_dir: &Path, patch_diff: &str) -> Result<bool> {
     fs::write(&patch_file, patch_diff)?;
 
     let check = Command::new("git")
-        .args(["apply", "--check", "--whitespace=nowarn", ".ms_candidate.patch"])
+        .args([
+            "apply",
+            "--check",
+            "--whitespace=nowarn",
+            ".ms_candidate.patch",
+        ])
         .current_dir(repo_dir)
         .output()?;
     if !check.status.success() {
@@ -160,7 +168,10 @@ pub async fn run_evaluator(
 
     if !patch_apply_ok {
         if let Some(ref lw) = log_writer {
-            lw.append(LogStream::Eval, "[eval] candidate patch empty or failed to apply");
+            lw.append(
+                LogStream::Eval,
+                "[eval] candidate patch empty or failed to apply",
+            );
         }
         return Ok(EvalOutcome {
             patch_apply_ok: false,
@@ -191,7 +202,10 @@ pub async fn run_evaluator(
         role: "evaluator".to_string(),
         image,
         entrypoint: Some(vec!["/bin/sh".to_string()]),
-        cmd: Some(vec!["/hidden/evaluate.sh".to_string(), "/workspace".to_string()]),
+        cmd: Some(vec![
+            "/hidden/evaluate.sh".to_string(),
+            "/workspace".to_string(),
+        ]),
         env: vec![
             "CARGO_NET_OFFLINE=true".to_string(),
             "CARGO_TARGET_DIR=/tmp/cargo-target".to_string(),
@@ -254,7 +268,10 @@ pub async fn run_evaluator(
         Ok(Err(_)) => (-1, false),
         Err(_) => {
             if let Some(ref lw) = log_writer {
-                lw.append(LogStream::Eval, format!("[eval] timed out after {timeout_secs}s"));
+                lw.append(
+                    LogStream::Eval,
+                    format!("[eval] timed out after {timeout_secs}s"),
+                );
             }
             docker.kill_and_remove_container(&cid).await;
             (-1, true)
@@ -284,7 +301,63 @@ pub async fn run_evaluator(
 
 pub fn sanitize_container_name(s: &str) -> String {
     s.chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
         .take(48)
         .collect()
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::*;
+
+    fn passing_json() -> EvalResult {
+        EvalResult {
+            compiled: true,
+            fail_to_pass_ok: 3,
+            fail_to_pass_total: 3,
+            pass_to_pass_ok: 2,
+            pass_to_pass_total: 2,
+            spec_compliant: true,
+            passed: true,
+            summary: None,
+        }
+    }
+
+    fn outcome(exit_code: i64) -> EvalOutcome {
+        EvalOutcome {
+            patch_apply_ok: true,
+            eval: Some(passing_json()),
+            exit_code,
+            timed_out: false,
+        }
+    }
+
+    #[test]
+    fn passing_json_and_zero_exit_passes() {
+        assert!(outcome(0).passed());
+    }
+
+    #[test]
+    fn passing_json_with_nonzero_exit_fails() {
+        // /tmp/eval_result.json sits in a directory the code under test can write to
+        // (it runs inside the same evaluator container). A process the candidate left
+        // behind could overwrite the grader's verdict between its final write and exit.
+        // The exit status of evaluate.sh (PID 1) can't be forged that way, so a pass
+        // must have both.
+        assert!(!outcome(1).passed());
+        assert!(!outcome(-1).passed());
+    }
+
+    #[test]
+    fn zero_exit_without_json_fails() {
+        let mut o = outcome(0);
+        o.eval = None;
+        assert!(!o.passed());
+    }
 }

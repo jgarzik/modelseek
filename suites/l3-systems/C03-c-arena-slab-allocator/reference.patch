@@ -1,0 +1,226 @@
+diff --git a/src/slab.c b/src/slab.c
+index 5af64bf..fd5e3f3 100644
+--- a/src/slab.c
++++ b/src/slab.c
+@@ -1,33 +1,215 @@
+ #include "slab.h"
+ #include <string.h>
+ 
++#define MIN_ALIGN 16u
++#define BLK_MAGIC 0x51ABCAFEu
++
++typedef struct block_hdr {
++    uint32_t magic;
++    uint32_t is_free;
++    size_t block_size; /* total bytes of this block including header */
++    size_t req_size;   /* requested usable bytes when allocated */
++    struct block_hdr *prev;
++    struct block_hdr *next;
++} block_hdr_t;
++
++/* When an allocation requires >16-byte alignment, we store a pointer back to
++ * the owning block_hdr_t immediately before the returned aligned user pointer. */
++typedef struct {
++    block_hdr_t *owner;
++    uint64_t magic;
++} backptr_t;
++
++#define BACK_MAGIC 0xBADC0FFEE1234567ULL
++#define HDR_SIZE ((sizeof(block_hdr_t) + (MIN_ALIGN - 1)) & ~(size_t)(MIN_ALIGN - 1))
++#define MIN_BLOCK_SIZE (HDR_SIZE + sizeof(backptr_t) + 16)
++
++static uintptr_t align_up(uintptr_t v, size_t align) {
++    return (v + (align - 1)) & ~(uintptr_t)(align - 1);
++}
++
++static int valid_align(size_t a) {
++    return a >= 1 && a <= 4096 && (a & (a - 1)) == 0;
++}
++
++static block_hdr_t *owner_from_user_ptr(void *ptr) {
++    backptr_t *bp = (backptr_t *)((unsigned char *)ptr - sizeof(backptr_t));
++    if (bp->magic != BACK_MAGIC || !bp->owner || bp->owner->magic != BLK_MAGIC) {
++        return NULL;
++    }
++    return bp->owner;
++}
++
+ int slab_init(slab_pool_t *pool, void *buf, size_t buf_size) {
+     if (!pool || !buf || buf_size < 128) return -1;
++    uintptr_t start = align_up((uintptr_t)buf, MIN_ALIGN);
++    uintptr_t end = ((uintptr_t)buf + buf_size) & ~(uintptr_t)(MIN_ALIGN - 1);
++    if (end <= start || (end - start) < MIN_BLOCK_SIZE) return -1;
++
++    block_hdr_t *first = (block_hdr_t *)start;
++    first->magic = BLK_MAGIC;
++    first->is_free = 1;
++    first->block_size = (size_t)(end - start);
++    first->req_size = 0;
++    first->prev = NULL;
++    first->next = NULL;
++
+     pool->base = buf;
+     pool->size = buf_size;
+-    pool->head = buf;
++    pool->head = first;
+     pool->live_allocs = 0;
+     pool->live_bytes = 0;
+     return 0;
+ }
+ 
++static void coalesce_with_next(block_hdr_t *b) {
++    while (b->next && b->next->is_free) {
++        block_hdr_t *n = b->next;
++        b->block_size += n->block_size;
++        b->next = n->next;
++        if (b->next) b->next->prev = b;
++    }
++}
++
++static void split_tail_if_large(block_hdr_t *b, size_t used_size) {
++    used_size = (size_t)align_up(used_size, MIN_ALIGN);
++    if (b->block_size >= used_size + MIN_BLOCK_SIZE) {
++        block_hdr_t *rem = (block_hdr_t *)((unsigned char *)b + used_size);
++        rem->magic = BLK_MAGIC;
++        rem->is_free = 1;
++        rem->block_size = b->block_size - used_size;
++        rem->req_size = 0;
++        rem->prev = b;
++        rem->next = b->next;
++        if (rem->next) rem->next->prev = rem;
++        b->next = rem;
++        b->block_size = used_size;
++        coalesce_with_next(rem);
++    }
++}
++
+ void *slab_alloc(slab_pool_t *pool, size_t size, size_t align) {
+-    (void)pool; (void)size; (void)align;
++    if (!pool || !pool->head || size == 0) return NULL;
++    if (align == 0) align = MIN_ALIGN;
++    if (!valid_align(align)) return NULL;
++    size_t eff_align = align < MIN_ALIGN ? MIN_ALIGN : align;
++    if (size > pool->size) return NULL;
++
++    for (block_hdr_t *b = (block_hdr_t *)pool->head; b != NULL; b = b->next) {
++        if (!b->is_free) continue;
++        uintptr_t blk_start = (uintptr_t)b;
++        uintptr_t blk_end = blk_start + b->block_size;
++        uintptr_t min_user = blk_start + HDR_SIZE + sizeof(backptr_t);
++        uintptr_t user_addr = align_up(min_user, eff_align);
++        if (user_addr < min_user || user_addr > blk_end || size > blk_end - user_addr) continue;
++
++        /* If large alignment leaves enough leading slack for a free prefix block, split prefix! */
++        size_t prefix_slack = (size_t)(user_addr - sizeof(backptr_t) - (blk_start + HDR_SIZE));
++        if (prefix_slack >= MIN_BLOCK_SIZE) {
++            size_t lead_size = (size_t)align_up(user_addr - sizeof(backptr_t) - HDR_SIZE, MIN_ALIGN) - (size_t)blk_start;
++            /* Ensure lead_size keeps user_addr valid */
++            uintptr_t new_hdr_addr = (user_addr - sizeof(backptr_t) - HDR_SIZE) & ~(uintptr_t)(MIN_ALIGN - 1);
++            if (new_hdr_addr >= blk_start + MIN_BLOCK_SIZE && new_hdr_addr + HDR_SIZE + sizeof(backptr_t) <= user_addr) {
++                lead_size = (size_t)(new_hdr_addr - blk_start);
++                block_hdr_t *alloc_b = (block_hdr_t *)new_hdr_addr;
++                alloc_b->magic = BLK_MAGIC;
++                alloc_b->is_free = 1;
++                alloc_b->block_size = b->block_size - lead_size;
++                alloc_b->req_size = 0;
++                alloc_b->prev = b;
++                alloc_b->next = b->next;
++                if (alloc_b->next) alloc_b->next->prev = alloc_b;
++                b->next = alloc_b;
++                b->block_size = lead_size;
++                b = alloc_b;
++                blk_start = (uintptr_t)b;
++            }
++        }
++
++        size_t used = (size_t)((user_addr + size) - blk_start);
++        b->is_free = 0;
++        b->req_size = size;
++        split_tail_if_large(b, used);
++
++        backptr_t *bp = (backptr_t *)(user_addr - sizeof(backptr_t));
++        bp->owner = b;
++        bp->magic = BACK_MAGIC;
++
++        pool->live_allocs += 1;
++        pool->live_bytes += size;
++        return (void *)user_addr;
++    }
+     return NULL;
+ }
+ 
+ void slab_free(slab_pool_t *pool, void *ptr) {
+-    (void)pool; (void)ptr;
++    if (!pool || !ptr) return;
++    block_hdr_t *b = owner_from_user_ptr(ptr);
++    if (!b || b->is_free) return;
++    b->is_free = 1;
++    pool->live_allocs -= 1;
++    pool->live_bytes -= b->req_size;
++    b->req_size = 0;
++
++    coalesce_with_next(b);
++    if (b->prev && b->prev->is_free) {
++        coalesce_with_next(b->prev);
++    }
+ }
+ 
+ void *slab_realloc(slab_pool_t *pool, void *ptr, size_t new_size, size_t align) {
+-    (void)pool; (void)ptr; (void)new_size; (void)align;
+-    return NULL;
++    if (!pool) return NULL;
++    if (!ptr) return slab_alloc(pool, new_size, align);
++    if (new_size == 0) {
++        slab_free(pool, ptr);
++        return NULL;
++    }
++    if (align == 0) align = MIN_ALIGN;
++    if (!valid_align(align)) return NULL;
++
++    block_hdr_t *b = owner_from_user_ptr(ptr);
++    if (!b || b->is_free) return NULL;
++
++    uintptr_t user_addr = (uintptr_t)ptr;
++    uintptr_t blk_start = (uintptr_t)b;
++    size_t old_size = b->req_size;
++
++    if ((user_addr % align) == 0) {
++        /* Try in-place shrink or expansion into free next block */
++        if (b->next && b->next->is_free) {
++            size_t avail = (size_t)((blk_start + b->block_size + b->next->block_size) - user_addr);
++            if (avail >= new_size) {
++                coalesce_with_next(b);
++            }
++        }
++        size_t cur_avail = (size_t)((blk_start + b->block_size) - user_addr);
++        if (cur_avail >= new_size) {
++            pool->live_bytes = pool->live_bytes - old_size + new_size;
++            b->req_size = new_size;
++            size_t used = (size_t)((user_addr + new_size) - blk_start);
++            split_tail_if_large(b, used);
++            return ptr;
++        }
++    }
++
++    void *np = slab_alloc(pool, new_size, align);
++    if (!np) return NULL;
++    size_t copy_n = old_size < new_size ? old_size : new_size;
++    memcpy(np, ptr, copy_n);
++    slab_free(pool, ptr);
++    return np;
+ }
+ 
+ void slab_stats(const slab_pool_t *pool, slab_stats_t *out) {
+     if (!pool || !out) return;
+     out->live_allocs = pool->live_allocs;
+     out->live_bytes = pool->live_bytes;
+-    out->largest_free_block = 0;
++    size_t best = 0;
++    for (const block_hdr_t *b = (const block_hdr_t *)pool->head; b != NULL; b = b->next) {
++        if (b->is_free && b->block_size > HDR_SIZE + sizeof(backptr_t)) {
++            size_t avail = b->block_size - HDR_SIZE - sizeof(backptr_t);
++            if (avail > best) best = avail;
++        }
++    }
++    out->largest_free_block = best;
+ }

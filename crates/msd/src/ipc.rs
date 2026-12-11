@@ -33,6 +33,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/status", get(status))
         .route("/v1/daemon/stop", post(daemon_stop))
+        .route("/v1/daemon/drain", post(daemon_drain))
         .route("/v1/hw", get(get_hw))
         .route("/v1/hw/refresh", post(refresh_hw))
         .route("/v1/hopper/models", post(post_add_models))
@@ -70,6 +71,8 @@ async fn health(State(st): State<Arc<DaemonState>>) -> Json<HealthResponse> {
         ok: true,
         version: env!("CARGO_PKG_VERSION").to_string(),
         pid: std::process::id(),
+        binary_stale: st.binary_stale(),
+        draining: st.drain_requested.load(Ordering::Relaxed),
     })
 }
 
@@ -110,11 +113,14 @@ async fn status(State(st): State<Arc<DaemonState>>) -> Result<Json<StatusRespons
 }
 
 async fn daemon_stop(State(st): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
-    st.shutting_down.store(true, Ordering::Relaxed);
-    st.active_cancel.notify_waiters();
-    st.schedule_notify.notify_waiters();
-    st.shutdown_notify.notify_waiters();
+    st.request_shutdown();
     Json(serde_json::json!({ "stopping": true }))
+}
+
+/// Drained stop: let the in-flight run finish and be recorded, then shut down.
+async fn daemon_drain(State(st): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
+    let immediate = st.request_drain();
+    Json(serde_json::json!({ "stopping": true, "draining": !immediate }))
 }
 
 async fn post_add_models(
@@ -255,14 +261,15 @@ async fn inspect_run(
             let config = db_ro::get_config(conn, &run.config_id)?;
             let task = db_ro::get_task(conn, &run.task_id)?;
             let requests = db_ro::list_llm_requests(conn, &run.id)?;
-            let patch_diff = run
-                .artifact_dir
-                .as_deref()
-                .and_then(|d| std::fs::read_to_string(std::path::Path::new(d).join("patch.diff")).ok());
+            let patch_diff = run.artifact_dir.as_deref().and_then(|d| {
+                std::fs::read_to_string(std::path::Path::new(d).join("patch.diff")).ok()
+            });
             let eval_log_tail = run
                 .artifact_dir
                 .as_deref()
-                .and_then(|d| read_text_plain_or_zst(&std::path::Path::new(d).join("eval.log"), Some(80)).ok())
+                .and_then(|d| {
+                    read_text_plain_or_zst(&std::path::Path::new(d).join("eval.log"), Some(80)).ok()
+                })
                 .flatten();
             Ok(Some(InspectRunResponse {
                 run,
@@ -303,7 +310,8 @@ async fn quant_cliff(
                     limit: None,
                 },
             )?;
-            let (_, mut qual, disq) = score_configs(&cfgs, &tasks, &runs, l1_min, SortMode::Accuracy);
+            let (_, mut qual, disq) =
+                score_configs(&cfgs, &tasks, &runs, l1_min, SortMode::Accuracy);
             qual.extend(disq);
             Ok(build_quant_cliff_reports(&model, &qual))
         })
@@ -328,10 +336,7 @@ async fn get_run_logs(
     st.touch_activity();
     let stream_filter = match q.stream.as_deref() {
         None | Some("all") => None,
-        Some(s) => Some(
-            LogStream::from_str(s)
-                .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?,
-        ),
+        Some(s) => Some(LogStream::from_str(s).map_err(|e| err_resp(StatusCode::BAD_REQUEST, e))?),
     };
     let follow = q.follow.unwrap_or(false);
     let after_seq = q.after_seq;
@@ -374,11 +379,17 @@ async fn get_run_logs(
                         return None;
                     }
                     if let Some(sf) = stream_filter
-                        && ev.stream != sf && ev.eof_status.is_none() {
-                            return None;
-                        }
+                        && ev.stream != sf
+                        && ev.eof_status.is_none()
+                    {
+                        return None;
+                    }
                     let id = ev.seq.to_string();
-                    let event_name = if ev.eof_status.is_some() { "eof" } else { "log" };
+                    let event_name = if ev.eof_status.is_some() {
+                        "eof"
+                    } else {
+                        "log"
+                    };
                     let data = serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into());
                     Some(Ok(Event::default().id(id).event(event_name).data(data)))
                 }
@@ -415,18 +426,23 @@ async fn get_config_logs(
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?
         .unwrap_or_default();
-    Ok(Json(serde_json::json!({ "config_id": config_id, "log": text })))
+    Ok(Json(
+        serde_json::json!({ "config_id": config_id, "log": text }),
+    ))
 }
 
 async fn get_suites(State(st): State<Arc<DaemonState>>) -> Result<Json<SuitesResponse>, ApiError> {
     st.touch_activity();
-    let _ = suites::sync_all_suites(&st.cfg, &st.db).await;
+    // Read-only: never re-sync the live task table here (see `suites::sync_all_suites`).
     let tasks = st
         .db
         .read(db_ro::list_tasks)
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(SuitesResponse { tasks }))
+    let pending = suites::discover_disk_fixtures(&st.cfg)
+        .map(|disk| suites::pending_fixture_changes(&disk, &tasks))
+        .unwrap_or_default();
+    Ok(Json(SuitesResponse { tasks, pending }))
 }
 
 async fn post_add_suite(
@@ -437,7 +453,10 @@ async fn post_add_suite(
     let tasks = suites::add_external_suite(std::path::Path::new(&req.path), &st.db)
         .await
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(SuitesResponse { tasks }))
+    Ok(Json(SuitesResponse {
+        tasks,
+        pending: Vec::new(),
+    }))
 }
 
 async fn post_validate_suites(
@@ -445,13 +464,16 @@ async fn post_validate_suites(
     Json(req): Json<ms_core::ValidateSuitesRequest>,
 ) -> Result<Json<ms_core::ValidateSuitesResponse>, ApiError> {
     st.touch_activity();
-    let _ = suites::sync_all_suites(&st.cfg, &st.db).await;
-    let tasks = st
+    // Validate what is on disk now, overlaid on the active table, without activating it.
+    let active = st
         .db
         .read(db_ro::list_tasks)
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    let docker = DockerCtl::connect(st.boot_id.clone())
+    let disk = suites::discover_disk_fixtures(&st.cfg)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let tasks = suites::tasks_for_validation(&disk, &active);
+    let docker = DockerCtl::connect(st.boot_id.clone(), &st.cfg.data_root)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let resp = suites::validate_suites(&docker, &st.cfg, &tasks, req.level, req.task_id.as_deref())
         .await
@@ -470,6 +492,13 @@ impl Drop for SseClientGuard {
 async fn events_sse(
     State(st): State<Arc<DaemonState>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    Sse::new(event_stream(st)).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+}
+
+/// Snapshot followed by live events. Ends when shutdown is requested: an open SSE response
+/// (e.g. an attached `msc watch`) would otherwise keep axum's graceful shutdown waiting
+/// forever, leaving msd alive but no longer serving.
+fn event_stream(st: Arc<DaemonState>) -> impl Stream<Item = Result<Event, Infallible>> {
     st.touch_activity();
     st.active_sse_clients.fetch_add(1, Ordering::Relaxed);
     let guard = SseClientGuard(st.clone());
@@ -492,7 +521,8 @@ async fn events_sse(
         }
     });
 
-    Sse::new(init_ev.chain(live)).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+    let stop = async move { st.shutdown_signaled().await };
+    futures_util::StreamExt::take_until(init_ev.chain(live), stop)
 }
 
 async fn post_gc(
@@ -504,4 +534,29 @@ async fn post_gc(
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(resp))
+}
+
+#[cfg(test)]
+mod sse_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn event_stream_ends_on_shutdown() {
+        // An attached `msc watch` used to hold the SSE response open forever, so axum's
+        // graceful shutdown never finished and msd stopped serving without exiting.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let stream = event_stream(st.clone());
+        tokio::pin!(stream);
+        assert!(stream.next().await.is_some(), "initial snapshot event");
+        st.request_shutdown();
+        let end = tokio::time::timeout(Duration::from_secs(2), async {
+            while stream.next().await.is_some() {}
+        })
+        .await;
+        assert!(
+            end.is_ok(),
+            "SSE stream must end once shutdown is requested"
+        );
+    }
 }
