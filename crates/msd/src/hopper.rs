@@ -9,7 +9,7 @@ use crate::logs::{RunLogWriter, compress_run_dir};
 use crate::proxy::{LoopLimits, RunProxyHandle, SamplingOverrides};
 use crate::sandbox::run_sandbox;
 use crate::state::DaemonState;
-use crate::suites::load_fixture;
+use crate::suites::load_active_fixture;
 use crate::telemetry::TelemetrySamplerHandle;
 use anyhow::Result;
 use chrono::Utc;
@@ -24,7 +24,6 @@ use ms_core::types::{
     TaskRecord, compute_config_id,
 };
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -1289,6 +1288,16 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
                 continue;
             }
         };
+        // Never start (or load a model for) a run whose fixture differs from what was
+        // activated: retrying would only fail the same way. Pause the campaign and say why.
+        if let Err(e) = load_active_fixture(&task_rec) {
+            error!(task_id = %task_rec.id, error = %e, "pausing: fixture check failed");
+            st.paused.store(true, Ordering::Relaxed);
+            st.set_phase(ActivePhase::Paused {
+                since_ms: Utc::now().timestamp_millis(),
+            });
+            continue;
+        }
 
         // Record active artifact so background prefetcher protects it and wakes for X+1
         *st.active_artifact_id.write().await = Some(cfg_rec.artifact_id.clone());
@@ -1703,6 +1712,8 @@ async fn execute_single_run(
     task_rec: &TaskRecord,
     repeat_idx: u32,
 ) -> Result<()> {
+    // Checked before a run record exists, so a bad fixture never leaves a `running` row behind.
+    let loaded = load_active_fixture(task_rec)?;
     let run_id = format!(
         "run-{}-{}",
         &uuid::Uuid::new_v4().to_string()[..8],
@@ -1783,18 +1794,6 @@ async fn execute_single_run(
         task_id: task_rec.id.clone(),
         repeat_idx,
     });
-
-    let loaded = load_fixture(&PathBuf::from(&task_rec.fixture_path), &task_rec.suite_name)?;
-    // fixture_path is an immutable snapshot taken when the task was activated; never run
-    // (or record results against) content other than what was activated.
-    if loaded.record.fixture_hash != task_rec.fixture_hash {
-        anyhow::bail!(
-            "fixture for {} changed since activation (hash {} != {}); restart msd to re-activate",
-            task_rec.id,
-            loaded.record.fixture_hash,
-            task_rec.fixture_hash
-        );
-    }
 
     // Per-run proxy UDS directory (RAII cleaned after run)
     let sock_guard = WorkDirGuard::create(st.cfg.work_dir().join(format!("sock_{run_id}")))?;
