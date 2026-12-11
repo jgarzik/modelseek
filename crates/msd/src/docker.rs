@@ -13,6 +13,7 @@ use futures_util::StreamExt;
 use ms_core::config::MsConfig;
 use ms_core::types::HardwareProfile;
 use nix::unistd::{getgid, getuid};
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,36 @@ use tracing::{info, warn};
 pub const LABEL_MANAGED: &str = "modelseek.managed";
 pub const LABEL_INSTANCE: &str = "modelseek.instance";
 pub const LABEL_ROLE: &str = "modelseek.role";
+/// Hash of the owning daemon's data root. Separates independent msd instances (e.g. a
+/// dev/validation daemon next to a live campaign) so neither reaps the other's containers.
+pub const LABEL_SCOPE: &str = "modelseek.scope";
+
+/// Stable short scope ID for a data root.
+pub fn scope_for_data_root(data_root: &Path) -> String {
+    let canon = fs::canonicalize(data_root).unwrap_or_else(|_| data_root.to_path_buf());
+    let digest = Sha256::digest(canon.to_string_lossy().as_bytes());
+    hex::encode(&digest[..8])
+}
+
+/// Whether a managed resource with `labels` is an orphan this daemon may remove: not from
+/// this boot, and owned by this daemon's scope. Resources from before scope labels existed
+/// carry no scope; only a daemon on the default data root (the pre-scope behavior) claims
+/// those.
+pub fn is_reapable_orphan(
+    labels: Option<&HashMap<String, String>>,
+    boot_id: &str,
+    scope: &str,
+    claims_unscoped: bool,
+) -> bool {
+    let get = |k: &str| labels.and_then(|l| l.get(k)).map(String::as_str);
+    if get(LABEL_INSTANCE) == Some(boot_id) {
+        return false;
+    }
+    match get(LABEL_SCOPE) {
+        Some(s) => s == scope,
+        None => claims_unscoped,
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct ContainerLaunchSpec {
@@ -49,13 +80,23 @@ pub struct ContainerLaunchSpec {
 pub struct DockerCtl {
     docker: Docker,
     boot_id: String,
+    scope: String,
+    claims_unscoped: bool,
 }
 
 impl DockerCtl {
-    pub fn connect(boot_id: String) -> Result<Self> {
+    /// Connect for the daemon instance identified by `boot_id` and owning `data_root`.
+    pub fn connect(boot_id: String, data_root: &Path) -> Result<Self> {
         let docker = Docker::connect_with_socket_defaults()
             .context("connecting to /var/run/docker.sock (ensure user is in 'docker' group)")?;
-        Ok(Self { docker, boot_id })
+        let scope = scope_for_data_root(data_root);
+        let claims_unscoped = scope == scope_for_data_root(&ms_core::config::default_data_root());
+        Ok(Self {
+            docker,
+            boot_id,
+            scope,
+            claims_unscoped,
+        })
     }
 
     pub fn raw(&self) -> &Docker {
@@ -78,17 +119,16 @@ impl DockerCtl {
 
         let mut reaped_containers = 0;
         for c in containers {
-            if let Some(id) = c.id {
-                let is_mine = c
-                    .labels
-                    .as_ref()
-                    .and_then(|l| l.get(LABEL_INSTANCE))
-                    .map(|v| v == &self.boot_id)
-                    .unwrap_or(false);
-                if !is_mine {
-                    let _ = self.force_remove_container(&id).await;
-                    reaped_containers += 1;
-                }
+            if let Some(id) = c.id
+                && is_reapable_orphan(
+                    c.labels.as_ref(),
+                    &self.boot_id,
+                    &self.scope,
+                    self.claims_unscoped,
+                )
+            {
+                let _ = self.force_remove_container(&id).await;
+                reaped_containers += 1;
             }
         }
 
@@ -99,17 +139,16 @@ impl DockerCtl {
             .unwrap_or_default();
         let mut reaped_nets = 0;
         for n in nets {
-            if let Some(id) = n.id {
-                let is_mine = n
-                    .labels
-                    .as_ref()
-                    .and_then(|l| l.get(LABEL_INSTANCE))
-                    .map(|v| v == &self.boot_id)
-                    .unwrap_or(false);
-                if !is_mine {
-                    let _ = self.docker.remove_network(&id).await;
-                    reaped_nets += 1;
-                }
+            if let Some(id) = n.id
+                && is_reapable_orphan(
+                    n.labels.as_ref(),
+                    &self.boot_id,
+                    &self.scope,
+                    self.claims_unscoped,
+                )
+            {
+                let _ = self.docker.remove_network(&id).await;
+                reaped_nets += 1;
             }
         }
         Ok((reaped_containers, reaped_nets))
@@ -232,6 +271,7 @@ impl DockerCtl {
         let mut labels = HashMap::new();
         labels.insert(LABEL_MANAGED.to_string(), "true".to_string());
         labels.insert(LABEL_INSTANCE.to_string(), self.boot_id.clone());
+        labels.insert(LABEL_SCOPE.to_string(), self.scope.clone());
         labels.insert(LABEL_ROLE.to_string(), spec.role.clone());
 
         let host_config = HostConfig {
@@ -390,4 +430,52 @@ impl Drop for WorkDirGuard {
 pub fn pick_free_loopback_port() -> Result<u16> {
     let listener = std::net::TcpListener::bind("127.0.0.1:0")?;
     Ok(listener.local_addr()?.port())
+}
+
+#[cfg(test)]
+mod reap_tests {
+    use super::*;
+
+    fn labels(pairs: &[(&str, &str)]) -> HashMap<String, String> {
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn never_reaps_own_boot() {
+        let l = labels(&[(LABEL_INSTANCE, "me"), (LABEL_SCOPE, "s1")]);
+        assert!(!is_reapable_orphan(Some(&l), "me", "s1", true));
+    }
+
+    #[test]
+    fn reaps_crashed_instance_of_same_scope() {
+        let l = labels(&[(LABEL_INSTANCE, "old-boot"), (LABEL_SCOPE, "s1")]);
+        assert!(is_reapable_orphan(Some(&l), "me", "s1", false));
+    }
+
+    #[test]
+    fn spares_other_scopes_live_containers() {
+        // A dev/validation daemon must not kill the live campaign's containers, and vice versa.
+        let l = labels(&[(LABEL_INSTANCE, "live-boot"), (LABEL_SCOPE, "live")]);
+        assert!(!is_reapable_orphan(Some(&l), "dev-boot", "dev", false));
+        assert!(!is_reapable_orphan(Some(&l), "dev-boot", "dev", true));
+    }
+
+    #[test]
+    fn unscoped_legacy_resources_only_claimed_by_default_root() {
+        let l = labels(&[(LABEL_INSTANCE, "legacy-boot")]);
+        assert!(is_reapable_orphan(Some(&l), "me", "default", true));
+        assert!(!is_reapable_orphan(Some(&l), "me", "dev", false));
+        assert!(!is_reapable_orphan(None, "me", "dev", false));
+    }
+
+    #[test]
+    fn scope_is_stable_and_root_specific() {
+        let a = scope_for_data_root(Path::new("/nonexistent/a"));
+        assert_eq!(a, scope_for_data_root(Path::new("/nonexistent/a")));
+        assert_ne!(a, scope_for_data_root(Path::new("/nonexistent/b")));
+        assert_eq!(a.len(), 16);
+    }
 }

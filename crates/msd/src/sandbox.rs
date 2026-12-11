@@ -516,7 +516,10 @@ mod tests {
     /// 4. Verifies zero leftover containers or work directories.
     #[tokio::test]
     async fn docker_mock_llm_sandbox_and_evaluator_end_to_end() {
-        let Ok(docker) = DockerCtl::connect("test-boot".into()) else {
+        let Ok(docker) = DockerCtl::connect(
+            "test-boot".into(),
+            &std::env::temp_dir().join("modelseek-e2e-scope"),
+        ) else {
             eprintln!("skipping docker test: docker unavailable");
             return;
         };

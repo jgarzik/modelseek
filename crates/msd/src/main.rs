@@ -181,7 +181,7 @@ async fn run_daemon(cfg: MsConfig) -> Result<()> {
     let st = state::DaemonState::new(cfg.clone(), db, hw_profile, hw_warnings);
 
     // Reap any orphaned Docker containers/networks from prior crashed instances
-    if let Ok(docker_ctl) = docker::DockerCtl::connect(st.boot_id.clone())
+    if let Ok(docker_ctl) = docker::DockerCtl::connect(st.boot_id.clone(), &st.cfg.data_root)
         && let Ok((rc, rn)) = docker_ctl.reap_orphans().await
         && (rc > 0 || rn > 0)
     {

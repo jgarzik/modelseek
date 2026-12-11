@@ -1053,7 +1053,7 @@ async fn update_parent_model_completion(st: &Arc<DaemonState>, model_id: &str) {
 
 /// Main strict serial qualification worker loop (1 inference container + 1 run at a time).
 pub async fn run_serial_worker(st: Arc<DaemonState>) {
-    let docker = match DockerCtl::connect(st.boot_id.clone()) {
+    let docker = match DockerCtl::connect(st.boot_id.clone(), &st.cfg.data_root) {
         Ok(d) => d,
         Err(e) => {
             error!(error = %e, "docker connection failed; serial qualification worker disabled");

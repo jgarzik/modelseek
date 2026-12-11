@@ -467,7 +467,7 @@ async fn post_validate_suites(
     let disk = suites::discover_disk_fixtures(&st.cfg)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let tasks = suites::tasks_for_validation(&disk, &active);
-    let docker = DockerCtl::connect(st.boot_id.clone())
+    let docker = DockerCtl::connect(st.boot_id.clone(), &st.cfg.data_root)
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let resp = suites::validate_suites(&docker, &st.cfg, &tasks, req.level, req.task_id.as_deref())
         .await
