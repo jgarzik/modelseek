@@ -852,7 +852,6 @@ async fn handle_chat_completion(
     (status, headers, bytes).into_response()
 }
 
-#[allow(clippy::too_many_arguments)]
 /// How many trailing characters of a cut-off response the trace keeps.
 const CUT_OFF_TAIL_CHARS: usize = 4000;
 
@@ -897,6 +896,7 @@ fn turn_end_fields(
     m
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn record_turn(
     st: &ProxyState,
     seq_idx: u32,
