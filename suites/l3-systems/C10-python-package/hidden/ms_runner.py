@@ -22,7 +22,9 @@ def main():
     workspace = os.path.abspath(sys.argv[1])
     modules = sys.argv[2:]
     os.chdir(workspace)
-    sys.path.insert(0, workspace)
+    # Append (not prepend): stray top-level files in the candidate repo (json.py,
+    # random.py, unittest.py, ...) must not shadow the standard library in the grader.
+    sys.path.append(workspace)
 
     guarded = {name: value for name, value in vars(unittest.TestCase).items()
                if name.startswith("assert") or name in ("run", "__call__", "fail")}
