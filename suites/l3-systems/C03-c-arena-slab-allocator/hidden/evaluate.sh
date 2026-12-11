@@ -8,6 +8,10 @@ H=$(cd "$(dirname "$0")" && pwd)
 cp "$H/Makefile" Makefile
 mkdir -p tests && cp "$H/canonical/test_basic.c" tests/test_basic.c
 NONCE=$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')
+# The one flag set src/slab.c is ever compiled with: the source scan, the object build and
+# `make test` (canonical Makefile, also passed explicitly) must all see the same
+# preprocessor state (e.g. -O2 defines __OPTIMIZE__), or #ifdef could hide code from the scan.
+SLAB_CFLAGS="-Wall -Wextra -Werror -std=c11 -O2 -Iinclude"
 reject() {
   echo "FORBIDDEN: $1" >&2
   echo '{"compiled":false,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
@@ -143,7 +147,7 @@ int main(int argc, char **argv) {
     return 0;
 }
 C_EOF
-if ! gcc -Wall -Wextra -Werror -std=c11 -O2 -Iinclude -c src/slab.c -o /tmp/slab_agent.o 2>/tmp/build.err; then
+if ! gcc $SLAB_CFLAGS -c src/slab.c -o /tmp/slab_agent.o 2>/tmp/build.err; then
   cat /tmp/build.err >&2
   echo '{"compiled":false,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
   exit 1
@@ -154,12 +158,17 @@ fi
 # word). String and char literals are dropped in one leftmost-match pass so a stray quote
 # of one kind cannot hide code inside the other. Object-level checks below cannot see a
 # syscall hidden inside another instruction's bytes, so this is the gate.
-gcc -std=c11 -E -P -Iinclude src/slab.c > /tmp/slab_pp.c 2>/tmp/build.err \
+gcc $SLAB_CFLAGS -E -P src/slab.c > /tmp/slab_pp.c 2>/tmp/build.err \
   || reject "src/slab.c could not be preprocessed"
 sed -E -e 's/"([^"\\]|\\.)*"|'"'"'([^'"'"'\\]|\\.)*'"'"'//g' /tmp/slab_pp.c > /tmp/slab_scan.c \
   || reject "preprocessed-source scan failed"
 grep -q -E '(^|[^A-Za-z0-9_])(asm|__asm|__asm__|section|__section__)([^A-Za-z0-9_]|$)' /tmp/slab_scan.c \
   && reject "src/slab.c uses inline assembly or section attributes"
+# Code/stack addresses are the starting point for jumping into existing instruction bytes
+# (e.g. a syscall inside libc). This is a speed bump, not isolation: see the evaluator's
+# process-isolation follow-up.
+grep -q -E '__builtin_(return_address|frame_address|extract_return_addr|apply|apply_args)([^A-Za-z0-9_]|$)' /tmp/slab_scan.c \
+  && reject "src/slab.c uses return/frame-address builtins"
 # Inspect the exact object that gets linked, before running any of its code. Every tool
 # must succeed: a failing nm/objdump would otherwise look like "nothing found" (fail closed).
 nm -u /tmp/slab_agent.o > /tmp/nm_u.txt || reject "nm -u failed"
@@ -196,7 +205,7 @@ if ! gcc -Wall -Wextra -Werror -std=c11 -O2 -I"$H/canonical" /tmp/c03_hidden.c /
 fi
 if timeout 120 /tmp/c03_hidden "$NONCE" > /tmp/c03_hidden.out 2>&1 \
    && grep -q -x "C03_HIDDEN_OK $NONCE" /tmp/c03_hidden.out \
-   && timeout 120 make test; then
+   && timeout 120 make test CFLAGS="$SLAB_CFLAGS"; then
   echo '{"compiled":true,"fail_to_pass_ok":3,"fail_to_pass_total":3,"pass_to_pass_ok":1,"pass_to_pass_total":1,"spec_compliant":true,"passed":true}' > /tmp/eval_result.json
   exit 0
 else
