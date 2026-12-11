@@ -427,13 +427,16 @@ async fn get_config_logs(
 
 async fn get_suites(State(st): State<Arc<DaemonState>>) -> Result<Json<SuitesResponse>, ApiError> {
     st.touch_activity();
-    let _ = suites::sync_all_suites(&st.cfg, &st.db).await;
+    // Read-only: never re-sync the live task table here (see `suites::sync_all_suites`).
     let tasks = st
         .db
         .read(db_ro::list_tasks)
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
-    Ok(Json(SuitesResponse { tasks }))
+    let pending = suites::discover_disk_fixtures(&st.cfg)
+        .map(|disk| suites::pending_fixture_changes(&disk, &tasks))
+        .unwrap_or_default();
+    Ok(Json(SuitesResponse { tasks, pending }))
 }
 
 async fn post_add_suite(
@@ -444,7 +447,10 @@ async fn post_add_suite(
     let tasks = suites::add_external_suite(std::path::Path::new(&req.path), &st.db)
         .await
         .map_err(|e| err_resp(StatusCode::BAD_REQUEST, e.to_string()))?;
-    Ok(Json(SuitesResponse { tasks }))
+    Ok(Json(SuitesResponse {
+        tasks,
+        pending: Vec::new(),
+    }))
 }
 
 async fn post_validate_suites(
@@ -452,12 +458,15 @@ async fn post_validate_suites(
     Json(req): Json<ms_core::ValidateSuitesRequest>,
 ) -> Result<Json<ms_core::ValidateSuitesResponse>, ApiError> {
     st.touch_activity();
-    let _ = suites::sync_all_suites(&st.cfg, &st.db).await;
-    let tasks = st
+    // Validate what is on disk now, overlaid on the active table, without activating it.
+    let active = st
         .db
         .read(db_ro::list_tasks)
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let disk = suites::discover_disk_fixtures(&st.cfg)
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let tasks = suites::tasks_for_validation(&disk, &active);
     let docker = DockerCtl::connect(st.boot_id.clone())
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     let resp = suites::validate_suites(&docker, &st.cfg, &tasks, req.level, req.task_id.as_deref())

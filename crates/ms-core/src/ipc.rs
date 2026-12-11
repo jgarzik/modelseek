@@ -112,6 +112,9 @@ pub struct InspectRunResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SuitesResponse {
     pub tasks: Vec<TaskRecord>,
+    /// On-disk fixtures not yet active (new or changed); they activate at the next daemon start.
+    #[serde(default)]
+    pub pending: Vec<TaskRecord>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

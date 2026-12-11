@@ -935,6 +935,7 @@ async fn main() -> Result<()> {
                     let conn = db_ro::open_readonly(&cfg.db_path())?;
                     SuitesResponse {
                         tasks: db_ro::list_tasks(&conn)?,
+                        pending: Vec::new(),
                     }
                 } else {
                     client.ensure_daemon().await?;
@@ -958,6 +959,23 @@ async fn main() -> Result<()> {
                         ]);
                     }
                     println!("{t}");
+                }
+                if !resp.pending.is_empty() {
+                    println!(
+                        "\n{} fixture(s) on disk are not active yet (new or changed); they take effect at the next daemon restart (`msc daemon restart`):",
+                        resp.pending.len()
+                    );
+                    for task in &resp.pending {
+                        let state = if resp.tasks.iter().any(|t| t.id == task.id) {
+                            "changed"
+                        } else {
+                            "new"
+                        };
+                        println!(
+                            "  {} {} [{}] ({state})",
+                            task.id, task.level, task.suite_name
+                        );
+                    }
                 }
             }
             SuiteCmd::Add { path } => {
