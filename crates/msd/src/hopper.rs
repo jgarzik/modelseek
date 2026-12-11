@@ -547,6 +547,26 @@ pub fn select_best_artifact_for_device<'a>(
     try_hybrid(0, &|_| cfg.min_ctx)
 }
 
+/// Resume a paused model. Its configs that finished Stage 2 while it was paused (or before)
+/// were skipped by startup retro-promotion, so re-run it now that the model takes part again:
+/// otherwise they would miss L3 tasks added since and be ranked on fewer tasks.
+async fn resume_model(
+    db: &crate::db::Db,
+    cfg: &ms_core::config::MsConfig,
+    model_id: &str,
+) -> Result<()> {
+    db.update_model_status(model_id.to_string(), ModelStatus::Active, None)
+        .await?;
+    db.set_model_configs_status(
+        model_id.to_string(),
+        vec![ConfigStatus::Paused],
+        ConfigStatus::Queued,
+    )
+    .await?;
+    retro_promote_into_stage3(db, cfg).await?;
+    Ok(())
+}
+
 pub async fn patch_model(
     st: &Arc<DaemonState>,
     model_id: &str,
@@ -570,16 +590,7 @@ pub async fn patch_model(
                 .await?;
         }
         "resume" => {
-            st.db
-                .update_model_status(model_id.to_string(), ModelStatus::Active, None)
-                .await?;
-            st.db
-                .set_model_configs_status(
-                    model_id.to_string(),
-                    vec![ConfigStatus::Paused],
-                    ConfigStatus::Queued,
-                )
-                .await?;
+            resume_model(&st.db, &st.cfg, model_id).await?;
             st.schedule_notify.notify_waiters();
         }
         "drop" => {
@@ -2409,6 +2420,88 @@ mod tests {
             stage3_retro_promotions(&cfgs, &suite(true), &runs, &no_holds(), 3, 0.15, 3),
             vec!["a".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn resuming_a_paused_model_promotes_its_finished_configs_into_stage3() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(dir.path().join("modelseek.db")).unwrap();
+        let cfg = ms_core::config::MsConfig {
+            data_root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        db.upsert_hw_profile(ms_core::types::HardwareProfile {
+            id: "hw".into(),
+            hostname: "h".into(),
+            detected_at: Utc::now().to_rfc3339(),
+            cpu_model: "cpu".into(),
+            cpu_cores: 1,
+            ram_bytes: 1,
+            rapl_readable: false,
+            docker_root_dir: None,
+            docker_root_free_bytes: None,
+            docker_root_on_root_fs: false,
+            data_root_free_bytes: None,
+            devices: vec![],
+        })
+        .await
+        .unwrap();
+        db.upsert_model(ModelRecord {
+            id: "m".into(),
+            display_name: "m".into(),
+            source_spec: "org/m".into(),
+            priority: 100,
+            status: ModelStatus::Paused,
+            error_message: None,
+            added_at: Utc::now().to_rfc3339(),
+        })
+        .await
+        .unwrap();
+        db.upsert_artifact(ArtifactRecord {
+            id: "art".into(),
+            model_id: "m".into(),
+            hf_repo: "org/m".into(),
+            hf_commit_sha: "abc".into(),
+            filename: "m.gguf".into(),
+            shard_files: vec![],
+            format: ms_core::types::ArtifactFormat::Gguf,
+            quantization: "Q4_K_M".into(),
+            size_bytes: 1,
+            gguf_meta: None,
+            local_path: None,
+            sha256: None,
+            fetched_at: None,
+        })
+        .await
+        .unwrap();
+        db.upsert_config(mk_cfg(
+            "a",
+            "art",
+            HardwareTarget::Cpu,
+            2,
+            ConfigStatus::Completed,
+            100,
+        ))
+        .await
+        .unwrap();
+        for t in suite(true) {
+            db.upsert_task(t).await.unwrap();
+        }
+        for r in runs_for("a", 4) {
+            db.upsert_run(r).await.unwrap();
+        }
+        // Startup retro-promotion skipped it because the model was paused.
+        assert_eq!(retro_promote_into_stage3(&db, &cfg).await.unwrap(), 0);
+
+        resume_model(&db, &cfg, "m").await.unwrap();
+        let c = db
+            .read(db_ro::list_configs)
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == "a")
+            .unwrap();
+        assert_eq!((c.status, c.stage), (ConfigStatus::PassedL2, 3));
     }
 
     #[test]
