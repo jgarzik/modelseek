@@ -583,8 +583,9 @@ async fn handle_chat_completion(
                 if let Some(seed) = st.sampling.seed {
                     obj.insert("seed".to_string(), serde_json::json!(seed));
                 }
-                // Cap omitted max_tokens (matching opencode.json output limit) so a single
-                // runaway thinking loop cannot stall a run for hundreds of thousands of tokens.
+                // Cap max_tokens when a request sets no limit at all, so a single runaway
+                // thinking loop cannot stall a run for hundreds of thousands of tokens.
+                // opencode sends its own (max_completion_tokens = opencode.json limit.output).
                 if !obj.contains_key("max_tokens") && !obj.contains_key("max_completion_tokens") {
                     obj.insert("max_tokens".to_string(), serde_json::json!(16_384));
                 }

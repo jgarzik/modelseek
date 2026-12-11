@@ -176,9 +176,9 @@ pub struct RerunConfigPlan {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RerunResponse {
     pub dry_run: bool,
+    /// The plan as of the request. Unless a dry run, the scheduler applies the request between
+    /// runs (re-planned then, so it reflects any run that finished in between).
     pub configs: Vec<RerunConfigPlan>,
-    /// Runs archived and queued again (0 on a dry run).
-    pub runs_requeued: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

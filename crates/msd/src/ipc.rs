@@ -536,65 +536,23 @@ fn event_stream(st: Arc<DaemonState>) -> impl Stream<Item = Result<Event, Infall
     futures_util::StreamExt::take_until(init_ev.chain(live), stop)
 }
 
-/// Plan (and unless `dry_run`, apply) re-running finished runs that did not pass: they are
-/// archived as superseded and their configs re-opened (see `hopper::failed_run_reruns`).
+/// Plan re-running finished runs that did not pass (see `hopper::failed_run_reruns`) and, unless
+/// `dry_run`, queue it for the scheduler worker, which archives them and re-opens their configs
+/// between runs.
 async fn post_rerun(
     State(st): State<Arc<DaemonState>>,
     Json(req): Json<ms_core::RerunRequest>,
 ) -> Result<Json<ms_core::RerunResponse>, ApiError> {
     st.touch_activity();
-    let internal = |e: anyhow::Error| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
-    let (models, cfgs, tasks, runs) = st
-        .db
-        .read(|conn| {
-            Ok((
-                db_ro::list_models(conn)?,
-                db_ro::list_configs(conn)?,
-                db_ro::list_tasks(conn)?,
-                db_ro::list_runs(
-                    conn,
-                    &RunsQuery {
-                        model_id: None,
-                        config_id: None,
-                        status: None,
-                        level: None,
-                        limit: None,
-                    },
-                )?,
-            ))
-        })
+    let plan = hopper::plan_rerun_request(&st, &req)
         .await
-        .map_err(internal)?;
-    let held: std::collections::HashSet<String> = models
-        .iter()
-        .filter(|m| {
-            !matches!(
-                m.status,
-                ms_core::types::ModelStatus::Completed | ms_core::types::ModelStatus::Active
-            )
-        })
-        .map(|m| m.id.clone())
-        .collect();
-    let plan = hopper::failed_run_reruns(
-        &cfgs,
-        &tasks,
-        &runs,
-        req.level,
-        req.model_id.as_deref(),
-        &held,
-        &st.cfg.enabled_devices,
-    );
-    let runs_requeued = if req.dry_run {
-        0
-    } else {
-        let n = hopper::apply_reruns(&st.db, &plan, "re-run requested (msc rerun)")
-            .await
-            .map_err(internal)?;
-        st.schedule_notify.notify_waiters();
-        n
-    };
+        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let dry_run = req.dry_run;
+    if !dry_run && !plan.is_empty() {
+        st.queue_rerun(req);
+    }
     Ok(Json(ms_core::RerunResponse {
-        dry_run: req.dry_run,
+        dry_run,
         configs: plan
             .into_iter()
             .map(|p| ms_core::RerunConfigPlan {
@@ -605,7 +563,6 @@ async fn post_rerun(
                 reopen_stage: p.reopen_stage,
             })
             .collect(),
-        runs_requeued,
     }))
 }
 

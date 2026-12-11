@@ -1126,6 +1126,70 @@ pub fn failed_run_reruns(
     out
 }
 
+/// Plan a `msc rerun` request against the current database.
+pub async fn plan_rerun_request(
+    st: &Arc<DaemonState>,
+    req: &ms_core::RerunRequest,
+) -> Result<Vec<RerunPlan>> {
+    let (models, cfgs, tasks, runs) = st
+        .db
+        .read(|conn| {
+            Ok((
+                db_ro::list_models(conn)?,
+                db_ro::list_configs(conn)?,
+                db_ro::list_tasks(conn)?,
+                db_ro::list_runs(
+                    conn,
+                    &RunsQuery {
+                        model_id: None,
+                        config_id: None,
+                        status: None,
+                        level: None,
+                        limit: None,
+                    },
+                )?,
+            ))
+        })
+        .await?;
+    let held: HashSet<String> = models
+        .iter()
+        .filter(|m| !matches!(m.status, ModelStatus::Completed | ModelStatus::Active))
+        .map(|m| m.id.clone())
+        .collect();
+    Ok(failed_run_reruns(
+        &cfgs,
+        &tasks,
+        &runs,
+        req.level,
+        req.model_id.as_deref(),
+        &held,
+        &st.cfg.enabled_devices,
+    ))
+}
+
+/// Apply queued `msc rerun` requests. Called by the scheduler worker between runs, so no run of
+/// an affected config is in flight and nothing else rewrites its status meanwhile. Returns how
+/// many runs were archived and queued again.
+pub async fn apply_pending_reruns(st: &Arc<DaemonState>) -> usize {
+    let reqs: Vec<ms_core::RerunRequest> = st
+        .pending_reruns
+        .lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default();
+    let mut total = 0;
+    for req in reqs {
+        let applied = match plan_rerun_request(st, &req).await {
+            Ok(plan) => apply_reruns(&st.db, &plan, "re-run requested (msc rerun)").await,
+            Err(e) => Err(e),
+        };
+        match applied {
+            Ok(n) => total += n,
+            Err(e) => warn!(error = %e, "msc rerun request failed"),
+        }
+    }
+    total
+}
+
 /// Archive each plan's runs as superseded (with `reason`) and re-open its config, one
 /// transaction per config. Returns how many runs were archived.
 pub async fn apply_reruns(db: &crate::db::Db, plan: &[RerunPlan], reason: &str) -> Result<usize> {
@@ -1264,6 +1328,53 @@ pub async fn retro_promote_into_stage3(
 }
 
 /// Evaluate stage completion, L1 fail-fast early-abort, Stage 2 pruning, and terminal transitions.
+/// Evaluate a config's stage transitions, and keep evaluating while the stage it lands in has no
+/// task left to run (e.g. a config re-opened below stages it had already finished: those runs
+/// still exist, so nothing would ever run there to trigger the next evaluation). Returns whether
+/// the config became terminal.
+async fn settle_stage_transitions(st: &Arc<DaemonState>, config_id: &str) -> Result<bool> {
+    let s3_reps = st.cfg.stage3_repeats;
+    // Each pass either advances the stage (at most three) or stops.
+    for _ in 0..4 {
+        if evaluate_stage_transitions(st, config_id).await? {
+            return Ok(true);
+        }
+        let cid = config_id.to_string();
+        let quarantined = st
+            .quarantined_tasks
+            .lock()
+            .map(|q| q.clone())
+            .unwrap_or_default();
+        let stalled = st
+            .db
+            .read(move |conn| {
+                let Some(c) = db_ro::get_config(conn, &cid)? else {
+                    return Ok(false);
+                };
+                if !c.status.is_runnable() {
+                    return Ok(false);
+                }
+                let tasks = schedulable_tasks(db_ro::list_tasks(conn)?, &quarantined);
+                let runs = db_ro::list_runs(
+                    conn,
+                    &RunsQuery {
+                        model_id: None,
+                        config_id: Some(cid.clone()),
+                        status: None,
+                        level: None,
+                        limit: None,
+                    },
+                )?;
+                Ok(next_task_for_config(&c, &tasks, &runs, s3_reps).is_none())
+            })
+            .await?;
+        if !stalled {
+            break;
+        }
+    }
+    Ok(false)
+}
+
 async fn evaluate_stage_transitions(st: &Arc<DaemonState>, config_id: &str) -> Result<bool> {
     let cfg_l1_fail_fast = st.cfg.l1_fail_fast_failures;
     let cfg_l1_min_rate = st.cfg.l1_min_pass_rate;
@@ -1534,6 +1645,9 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
         if st.shutting_down.load(Ordering::Relaxed) {
             break;
         }
+
+        // Between runs: apply queued `msc rerun` requests (DB only, so also while paused).
+        apply_pending_reruns(&st).await;
 
         if st.paused.load(Ordering::Relaxed) {
             if let Some(inf) = warm_inf.take() {
@@ -1836,7 +1950,7 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
             )
             .await;
 
-        let became_terminal = evaluate_stage_transitions(&st, &cfg_rec.id)
+        let became_terminal = settle_stage_transitions(&st, &cfg_rec.id)
             .await
             .unwrap_or(false);
         if became_terminal {
@@ -3478,6 +3592,141 @@ mod tests {
             (q_all.queued_configs, q_all.disabled_device_configs, rc_all),
             (1, 0, 1)
         );
+    }
+
+    /// DB with hardware, model "m" (`status`), one artifact per config, `cfgs`, the L1+L2+L3
+    /// suite and `runs`.
+    async fn seed(
+        db: &crate::db::Db,
+        status: ModelStatus,
+        cfgs: Vec<ConfigRecord>,
+        runs: Vec<RunRecord>,
+    ) {
+        db.upsert_hw_profile(ms_core::types::HardwareProfile {
+            id: "hw".into(),
+            hostname: "h".into(),
+            detected_at: Utc::now().to_rfc3339(),
+            cpu_model: "cpu".into(),
+            cpu_cores: 1,
+            ram_bytes: 1,
+            rapl_readable: false,
+            docker_root_dir: None,
+            docker_root_free_bytes: None,
+            docker_root_on_root_fs: false,
+            data_root_free_bytes: None,
+            devices: vec![],
+        })
+        .await
+        .unwrap();
+        db.upsert_model(ModelRecord {
+            id: "m".into(),
+            display_name: "m".into(),
+            source_spec: "org/m".into(),
+            priority: 100,
+            status,
+            error_message: None,
+            added_at: Utc::now().to_rfc3339(),
+        })
+        .await
+        .unwrap();
+        for c in cfgs {
+            db.upsert_artifact(ArtifactRecord {
+                id: c.artifact_id.clone(),
+                model_id: "m".into(),
+                hf_repo: "org/m".into(),
+                hf_commit_sha: "abc".into(),
+                filename: "m.gguf".into(),
+                shard_files: vec![],
+                format: ms_core::types::ArtifactFormat::Gguf,
+                quantization: "Q4_K_M".into(),
+                size_bytes: 1,
+                gguf_meta: None,
+                local_path: None,
+                sha256: None,
+                fetched_at: None,
+            })
+            .await
+            .unwrap();
+            db.upsert_config(c).await.unwrap();
+        }
+        for t in suite(true) {
+            db.upsert_task(t).await.unwrap();
+        }
+        for r in runs {
+            db.upsert_run(r).await.unwrap();
+        }
+    }
+
+    async fn config(st: &Arc<DaemonState>, id: &str) -> ConfigRecord {
+        let id = id.to_string();
+        st.db
+            .read(move |c| Ok(db_ro::get_config(c, &id)?.unwrap()))
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn settle_finishes_stages_that_have_no_work_left() {
+        // Review finding: a config re-opened below stages it had finished (e.g. `msc rerun
+        // --level L1` on a Stage-3 config) moved one stage per run and then sat at a stage with
+        // no task left, never evaluated again. Settling keeps evaluating until there is work.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        seed(
+            &st.db,
+            ModelStatus::Active,
+            vec![mk_cfg(
+                "a",
+                "art",
+                HardwareTarget::GpuNvidia,
+                1,
+                ConfigStatus::Queued,
+                100,
+            )],
+            runs_for("a", 4),
+        )
+        .await;
+        settle_stage_transitions(&st, "a").await.unwrap();
+        let c = config(&st, "a").await;
+        assert_eq!((c.status, c.stage), (ConfigStatus::PassedL2, 3));
+    }
+
+    #[tokio::test]
+    async fn rerun_requests_are_applied_by_the_worker_between_runs() {
+        // Review finding: a re-run applied from the IPC handler raced the worker (its restore
+        // of the config status after a run overwrote the re-open). The worker now applies
+        // queued re-runs itself, between runs.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let mut runs = runs_for("a", 4);
+        runs.push(mk_run("a", "C01", false));
+        seed(
+            &st.db,
+            ModelStatus::Completed,
+            vec![mk_cfg(
+                "a",
+                "art",
+                HardwareTarget::GpuNvidia,
+                3,
+                ConfigStatus::Completed,
+                100,
+            )],
+            runs,
+        )
+        .await;
+        st.queue_rerun(ms_core::RerunRequest {
+            level: Some(TaskLevel::L3),
+            model_id: None,
+            dry_run: false,
+        });
+        // Nothing changes until the worker gets to it.
+        assert_eq!(config(&st, "a").await.status, ConfigStatus::Completed);
+        assert_eq!(apply_pending_reruns(&st).await, 1);
+        assert_eq!(apply_pending_reruns(&st).await, 0, "the queue is drained");
+        let c = config(&st, "a").await;
+        assert_eq!((c.status, c.stage), (ConfigStatus::PassedL2, 3));
+        let models = st.db.read(db_ro::list_models).await.unwrap();
+        assert_eq!(models[0].status, ModelStatus::Active);
     }
 
     #[tokio::test]

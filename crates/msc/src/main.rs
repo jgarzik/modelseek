@@ -464,8 +464,8 @@ fn render_rerun(resp: &ms_core::RerunResponse) -> String {
         )
     } else {
         format!(
-            "Queued {} run(s) on {} config(s) to run again.\n",
-            resp.runs_requeued,
+            "Queued {planned} run(s) on {} config(s) to run again; the scheduler applies this \
+             before its next run.\n",
             resp.configs.len()
         )
     });
@@ -1590,7 +1590,6 @@ mod tests {
         let dry = ms_core::RerunResponse {
             dry_run: true,
             configs: vec![plan.clone()],
-            runs_requeued: 0,
         };
         assert_eq!(
             render_rerun(&dry),
@@ -1600,13 +1599,11 @@ mod tests {
         let done = ms_core::RerunResponse {
             dry_run: false,
             configs: vec![plan],
-            runs_requeued: 2,
         };
-        assert!(render_rerun(&done).ends_with("Queued 2 run(s) on 1 config(s) to run again.\n"));
+        assert!(render_rerun(&done).contains("Queued 2 run(s) on 1 config(s) to run again;"));
         let none = ms_core::RerunResponse {
             dry_run: false,
             configs: vec![],
-            runs_requeued: 0,
         };
         assert_eq!(render_rerun(&none), "Nothing to re-run.\n");
     }

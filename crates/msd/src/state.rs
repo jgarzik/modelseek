@@ -32,6 +32,9 @@ pub struct DaemonState {
     /// after shutdown was requested still observe it (see `shutdown_signaled`).
     pub shutdown_tx: watch::Sender<bool>,
     pub schedule_notify: Notify,
+    /// `msc rerun` requests waiting for the scheduler worker, which applies them between runs
+    /// so that it stays the only writer of config status while a run is in flight.
+    pub pending_reruns: std::sync::Mutex<Vec<ms_core::RerunRequest>>,
     pub active_cancel: Arc<Notify>,
     pub prefetch_cancel: Arc<Notify>,
     /// Tracks active foreground or background downloads by `artifact_id` so the serial
@@ -113,6 +116,7 @@ impl DaemonState {
             shutdown_notify: Notify::new(),
             shutdown_tx: watch::Sender::new(false),
             schedule_notify: Notify::new(),
+            pending_reruns: std::sync::Mutex::new(Vec::new()),
             active_cancel: Arc::new(Notify::new()),
             prefetch_cancel: Arc::new(Notify::new()),
             in_flight_downloads: Mutex::new(HashMap::new()),
@@ -165,6 +169,14 @@ impl DaemonState {
         self.snapshot_tx.send_modify(|s| {
             s.prefetch = prefetch;
         });
+    }
+
+    /// Queue a re-run for the scheduler worker and wake it if it is idle.
+    pub fn queue_rerun(&self, req: ms_core::RerunRequest) {
+        if let Ok(mut q) = self.pending_reruns.lock() {
+            q.push(req);
+        }
+        self.schedule_notify.notify_waiters();
     }
 
     pub fn touch_activity(&self) {
