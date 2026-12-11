@@ -1,0 +1,191 @@
+diff --git a/src/intern.rs b/src/intern.rs
+index ea9d82f..97f6dcc 100644
+--- a/src/intern.rs
++++ b/src/intern.rs
+@@ -17,26 +17,10 @@ impl Sym {
+     }
+ }
+ 
+-/// Bucket key for a string.
+-///
+-/// Identifiers in logs are short, so the length plus the leading eight bytes
+-/// distinguish them well enough and we avoid hashing long paths byte by byte.
+-/// Full equality is always checked inside the bucket, so collisions only cost
+-/// a comparison.
+-fn bucket_key(s: &str) -> u64 {
+-    let b = s.as_bytes();
+-    let mut k: u64 = 0xcbf2_9ce4_8422_2325 ^ (b.len() as u64);
+-    for &c in b.iter().take(8) {
+-        k ^= c as u64;
+-        k = k.wrapping_mul(0x0100_0000_01b3);
+-    }
+-    k
+-}
+-
+ #[derive(Debug, Default, Clone)]
+ pub struct Interner {
+     strings: Vec<String>,
+-    buckets: HashMap<u64, Vec<Sym>>,
++    index: HashMap<String, Sym>,
+ }
+ 
+ impl Interner {
+@@ -51,17 +35,13 @@ impl Interner {
+         }
+         let sym = Sym(self.strings.len() as u32);
+         self.strings.push(s.to_string());
+-        self.buckets.entry(bucket_key(s)).or_default().push(sym);
++        self.index.insert(s.to_string(), sym);
+         sym
+     }
+ 
+     /// Returns the symbol for `s` without interning it.
+     pub fn lookup(&self, s: &str) -> Option<Sym> {
+-        let bucket = self.buckets.get(&bucket_key(s))?;
+-        bucket
+-            .iter()
+-            .copied()
+-            .find(|sym| self.strings[sym.index()] == s)
++        self.index.get(s).copied()
+     }
+ 
+     /// Returns the string behind a symbol.
+diff --git a/src/session.rs b/src/session.rs
+index 549726c..77c3d65 100644
+--- a/src/session.rs
++++ b/src/session.rs
+@@ -17,7 +17,7 @@
+ use crate::intern::Sym;
+ use crate::parse::Event;
+ use crate::time::Millis;
+-use std::collections::HashMap;
++use std::collections::{BTreeSet, HashMap};
+ 
+ #[derive(Debug, Clone, PartialEq, Eq)]
+ pub struct Session {
+@@ -54,6 +54,9 @@ pub struct Sessionizer {
+     sessions: Vec<Session>,
+     /// Open session (index into `sessions`) per user.
+     open: HashMap<Sym, usize>,
++    /// Open sessions keyed by `(last, index)`, so the longest-idle session
++    /// is always first.
++    idle_order: BTreeSet<(Millis, usize)>,
+     peak: usize,
+     peak_at: Option<Millis>,
+ }
+@@ -64,6 +67,7 @@ impl Sessionizer {
+             gap_ms,
+             sessions: Vec::new(),
+             open: HashMap::new(),
++            idle_order: BTreeSet::new(),
+             peak: 0,
+             peak_at: None,
+         }
+@@ -85,6 +89,8 @@ impl Sessionizer {
+         if continuing {
+             let idx = self.open[&ev.user];
+             let s = &mut self.sessions[idx];
++            self.idle_order.remove(&(s.last, idx));
++            self.idle_order.insert((ev.ts, idx));
+             s.last = ev.ts;
+             s.events += 1;
+             s.errors += ev.is_error() as u32;
+@@ -92,6 +98,10 @@ impl Sessionizer {
+             s.exit = ev.path;
+         } else {
+             let idx = self.sessions.len();
++            if let Some(old) = self.open.get(&ev.user) {
++                self.idle_order.remove(&(self.sessions[*old].last, *old));
++            }
++            self.idle_order.insert((ev.ts, idx));
+             self.sessions.push(Session {
+                 id: idx as u32 + 1,
+                 user: ev.user,
+@@ -115,16 +125,12 @@ impl Sessionizer {
+     /// Closes every open session that has been idle for longer than the gap
+     /// at time `now`.
+     fn close_idle(&mut self, now: Millis) {
+-        let gap = self.gap_ms;
+-        let sessions = &self.sessions;
+-        let idle: Vec<Sym> = self
+-            .open
+-            .iter()
+-            .filter(|(_, &idx)| sessions[idx].last + gap < now)
+-            .map(|(&user, _)| user)
+-            .collect();
+-        for user in idle {
+-            self.open.remove(&user);
++        while let Some(&(last, idx)) = self.idle_order.first() {
++            if last + self.gap_ms >= now {
++                break;
++            }
++            self.idle_order.pop_first();
++            self.open.remove(&self.sessions[idx].user);
+         }
+     }
+ 
+diff --git a/src/summary.rs b/src/summary.rs
+index 45c55f5..64e7f16 100644
+--- a/src/summary.rs
++++ b/src/summary.rs
+@@ -2,7 +2,7 @@
+ 
+ use crate::intern::{Interner, Sym};
+ use crate::parse::{Event, Level, Symbols};
+-use crate::session::SessionLog;
++use crate::session::{Session, SessionLog};
+ use crate::stats::Digest;
+ use crate::time::Millis;
+ 
+@@ -35,6 +35,17 @@ impl UserSummary {
+             last: Millis::MIN,
+         }
+     }
++
++    fn add(&mut self, s: &Session) {
++        self.sessions += 1;
++        self.events += s.events as u64;
++        self.errors += s.errors as u64;
++        self.bytes += s.bytes;
++        self.active_ms += s.duration_ms();
++        self.longest_ms = self.longest_ms.max(s.duration_ms());
++        self.first = self.first.min(s.start);
++        self.last = self.last.max(s.last);
++    }
+ }
+ 
+ /// Totals for the user called `name`, gathered from the session log.
+@@ -44,25 +55,23 @@ pub fn summarize_user(name: &str, log: &SessionLog, users: &Interner) -> UserSum
+         if users.resolve(s.user) != name {
+             continue;
+         }
+-        u.sessions += 1;
+-        u.events += s.events as u64;
+-        u.errors += s.errors as u64;
+-        u.bytes += s.bytes;
+-        u.active_ms += s.duration_ms();
+-        u.longest_ms = u.longest_ms.max(s.duration_ms());
+-        u.first = u.first.min(s.start);
+-        u.last = u.last.max(s.last);
++        u.add(s);
+     }
+     u
+ }
+ 
+ /// Summaries for every user that has at least one session, ordered by name.
+ pub fn user_summaries(log: &SessionLog, users: &Interner) -> Vec<UserSummary> {
++    let mut by_user: Vec<Option<UserSummary>> = (0..users.len()).map(|_| None).collect();
++    for s in &log.sessions {
++        let u = by_user[s.user.index()]
++            .get_or_insert_with(|| UserSummary::empty(users.resolve(s.user)));
++        u.add(s);
++    }
+     users
+         .sorted_symbols()
+         .into_iter()
+-        .map(|sym| summarize_user(users.resolve(sym), log, users))
+-        .filter(|u| u.sessions > 0)
++        .filter_map(|sym| by_user[sym.index()].take())
+         .collect()
+ }
+ 
