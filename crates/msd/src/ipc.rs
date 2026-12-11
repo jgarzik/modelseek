@@ -180,11 +180,20 @@ async fn refresh_hw(State(st): State<Arc<DaemonState>>) -> Result<Json<HwRespons
 
 async fn get_queue(State(st): State<Arc<DaemonState>>) -> Result<Json<QueueResponse>, ApiError> {
     st.touch_activity();
-    let (models, configs) = st
+    let (models, mut configs) = st
         .db
         .read(|conn| Ok((db_ro::list_models(conn)?, db_ro::list_configs(conn)?)))
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    // Say why runnable work on a disabled device does not move.
+    for c in configs.iter_mut() {
+        if c.status.is_runnable()
+            && !st.cfg.device_enabled(c.device)
+            && c.skip_or_fail_reason.is_none()
+        {
+            c.skip_or_fail_reason = Some("device disabled (enabled_devices)".to_string());
+        }
+    }
     Ok(Json(QueueResponse { models, configs }))
 }
 

@@ -33,6 +33,11 @@ pub struct MsConfig {
     pub max_prefetch_models: usize,
     /// Whether background prefetch is allowed while a pure-CPU or iGPU run is active.
     pub prefetch_during_cpu_runs: bool,
+    /// Devices msd may run and prefetch work for; empty = every detected device. Configs on
+    /// other devices stay in the queue (re-enabling a device resumes them) but are never run
+    /// or downloaded for, e.g. `enabled_devices = ["gpu:nvidia"]`. Env override:
+    /// `MODELSEEK_ENABLED_DEVICES=gpu:nvidia,cpu`.
+    pub enabled_devices: Vec<crate::types::HardwareTarget>,
     /// Parallel HTTP Range chunk streams per large (>= 64 MiB) model download.
     pub download_concurrency: usize,
     pub max_runs_storage_gb: u64,
@@ -92,6 +97,7 @@ impl Default for MsConfig {
             min_free_disk_gb: 20,
             min_free_disk_pct: 10,
             max_prefetch_models: 2,
+            enabled_devices: Vec::new(),
             prefetch_during_cpu_runs: false,
             download_concurrency: 4,
             max_runs_storage_gb: 10,
@@ -175,7 +181,16 @@ impl MsConfig {
         {
             cfg.allow_root_fs = true;
         }
+        if let Ok(env_devices) = std::env::var("MODELSEEK_ENABLED_DEVICES") {
+            cfg.enabled_devices =
+                parse_device_list(&env_devices).context("parsing MODELSEEK_ENABLED_DEVICES")?;
+        }
         Ok(cfg)
+    }
+
+    /// Whether msd may run (and download for) work on `device`.
+    pub fn device_enabled(&self, device: crate::types::HardwareTarget) -> bool {
+        self.enabled_devices.is_empty() || self.enabled_devices.contains(&device)
     }
 
     pub fn db_path(&self) -> PathBuf {
@@ -252,6 +267,15 @@ pub fn home_dir() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
+/// Parse a comma-separated device list (`gpu:nvidia, cpu`); empty string = all devices.
+pub fn parse_device_list(s: &str) -> Result<Vec<crate::types::HardwareTarget>> {
+    s.split(',')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| p.parse().map_err(|e: String| anyhow::anyhow!(e)))
+        .collect()
+}
+
 pub fn default_config_path() -> PathBuf {
     std::env::var_os("XDG_CONFIG_HOME")
         .map(PathBuf::from)
@@ -272,4 +296,40 @@ pub fn default_runtime_dir() -> PathBuf {
         .map(PathBuf::from)
         .unwrap_or_else(|| PathBuf::from("/tmp"))
         .join("modelseek")
+}
+
+#[cfg(test)]
+mod enabled_devices_tests {
+    use super::*;
+    use crate::types::HardwareTarget;
+
+    #[test]
+    fn empty_means_all_devices() {
+        let cfg = MsConfig::default();
+        assert!(cfg.enabled_devices.is_empty());
+        for d in HardwareTarget::mvp_targets() {
+            assert!(cfg.device_enabled(*d));
+        }
+    }
+
+    #[test]
+    fn toml_list_limits_devices() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("config.toml");
+        std::fs::write(&p, "enabled_devices = [\"gpu:nvidia\"]\n").unwrap();
+        let cfg = MsConfig::load_from(&p).unwrap();
+        assert!(cfg.device_enabled(HardwareTarget::GpuNvidia));
+        assert!(!cfg.device_enabled(HardwareTarget::GpuIntel));
+        assert!(!cfg.device_enabled(HardwareTarget::Cpu));
+    }
+
+    #[test]
+    fn env_list_parses_and_rejects_unknown() {
+        assert_eq!(
+            parse_device_list("gpu:nvidia, cpu").unwrap(),
+            vec![HardwareTarget::GpuNvidia, HardwareTarget::Cpu]
+        );
+        assert!(parse_device_list("gpu:nvidia,tpu").is_err());
+        assert!(parse_device_list("").unwrap().is_empty());
+    }
 }
