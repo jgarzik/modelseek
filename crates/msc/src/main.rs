@@ -1392,13 +1392,14 @@ fn offline_status(cfg: &MsConfig) -> Result<StatusResponse> {
                 pruned_configs: 0,
                 skipped_configs: 0,
                 total_runs_completed: 0,
+                disabled_device_configs: 0,
             },
             champion: None,
             active_run_id: None,
         });
     }
     let conn = db_ro::open_readonly(&cfg.db_path())?;
-    let queue = db_ro::queue_counts(&conn)?;
+    let queue = db_ro::queue_counts(&conn, &cfg.enabled_devices)?;
     let cfgs = db_ro::list_configs(&conn)?;
     let tasks = db_ro::list_tasks(&conn)?;
     let runs = db_ro::list_runs(

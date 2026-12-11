@@ -166,6 +166,12 @@ pub fn print_status(st: &StatusResponse, winner: Option<&WinnerSummary>) {
         q.skipped_configs,
         q.total_runs_completed
     );
+    if q.disabled_device_configs > 0 {
+        println!(
+            "       {} more on disabled devices (enabled_devices; not run or downloaded)",
+            q.disabled_device_configs
+        );
+    }
     if let Some(ref c) = st.champion {
         println!(
             "champion: {} {} {} | id={} | ctx={}K | w-score={:.1}% | dec={:.1} t/s | pts/hr={:.1}",

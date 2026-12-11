@@ -28,6 +28,9 @@ pub struct QueueCounts {
     pub pruned_configs: usize,
     pub skipped_configs: usize,
     pub total_runs_completed: usize,
+    /// Not-yet-finished configs on devices excluded by `enabled_devices` (not counted above).
+    #[serde(default)]
+    pub disabled_device_configs: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

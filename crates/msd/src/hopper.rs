@@ -2453,6 +2453,106 @@ mod tests {
         );
     }
 
+    async fn seed_model_and_artifact(db: &crate::db::Db, status: ModelStatus) {
+        db.upsert_hw_profile(ms_core::types::HardwareProfile {
+            id: "hw".into(),
+            hostname: "h".into(),
+            detected_at: Utc::now().to_rfc3339(),
+            cpu_model: "cpu".into(),
+            cpu_cores: 1,
+            ram_bytes: 1,
+            rapl_readable: false,
+            docker_root_dir: None,
+            docker_root_free_bytes: None,
+            docker_root_on_root_fs: false,
+            data_root_free_bytes: None,
+            devices: vec![],
+        })
+        .await
+        .unwrap();
+        db.upsert_model(ModelRecord {
+            id: "m".into(),
+            display_name: "m".into(),
+            source_spec: "org/m".into(),
+            priority: 100,
+            status,
+            error_message: None,
+            added_at: Utc::now().to_rfc3339(),
+        })
+        .await
+        .unwrap();
+        db.upsert_artifact(ArtifactRecord {
+            id: "art".into(),
+            model_id: "m".into(),
+            hf_repo: "org/m".into(),
+            hf_commit_sha: "abc".into(),
+            filename: "m.gguf".into(),
+            shard_files: vec![],
+            format: ms_core::types::ArtifactFormat::Gguf,
+            quantization: "Q4_K_M".into(),
+            size_bytes: 1,
+            gguf_meta: None,
+            local_path: None,
+            sha256: None,
+            fetched_at: None,
+        })
+        .await
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn disabled_device_configs_do_not_count_as_pending_work_or_references() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(dir.path().join("modelseek.db")).unwrap();
+        seed_model_and_artifact(&db, ModelStatus::Active).await;
+        // Same artifact: CUDA config finished, CPU config still queued (device disabled).
+        db.upsert_config(mk_cfg(
+            "cuda",
+            "art",
+            HardwareTarget::GpuNvidia,
+            2,
+            ConfigStatus::Completed,
+            100,
+        ))
+        .await
+        .unwrap();
+        db.upsert_config(mk_cfg(
+            "cpu",
+            "art",
+            HardwareTarget::Cpu,
+            1,
+            ConfigStatus::Queued,
+            100,
+        ))
+        .await
+        .unwrap();
+        let only_cuda = [HardwareTarget::GpuNvidia];
+        let (q, rc, q_all, rc_all) = db
+            .read(move |conn| {
+                Ok((
+                    db_ro::queue_counts(conn, &only_cuda)?,
+                    db_ro::artifact_active_refcount(conn, "art", &only_cuda)?,
+                    db_ro::queue_counts(conn, &[])?,
+                    db_ro::artifact_active_refcount(conn, "art", &[])?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            q.queued_configs, 0,
+            "nothing left to run on enabled devices"
+        );
+        assert_eq!(q.disabled_device_configs, 1);
+        assert_eq!(
+            rc, 0,
+            "weights only a disabled device needs are not referenced"
+        );
+        assert_eq!(
+            (q_all.queued_configs, q_all.disabled_device_configs, rc_all),
+            (1, 0, 1)
+        );
+    }
+
     #[tokio::test]
     async fn resuming_a_paused_model_promotes_its_finished_configs_into_stage3() {
         let dir = tempfile::tempdir().unwrap();
