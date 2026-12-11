@@ -29,6 +29,14 @@ pub struct SandboxOutcome {
     pub charged_secs: Option<f64>,
 }
 
+/// Most tokens one model response may hold (opencode's `limit.output`): a quarter of the
+/// context, at least 4096. No fixed ceiling: a 32K ceiling cut off real responses on 256K
+/// models, and opencode ends the session when a response is still cut off after two
+/// continuations. Runaway generation is stopped by the run's time budget instead.
+pub fn max_output_tokens(context_size: u32) -> u32 {
+    (context_size / 4).max(4096)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_sandbox(
     docker: &DockerCtl,
@@ -65,7 +73,7 @@ pub async fn run_sandbox(
     let oc_cfg_dir = home_dir.join(".config").join("opencode");
     fs::create_dir_all(&oc_cfg_dir)?;
 
-    let max_output = (context_size / 4).clamp(4096, 32768);
+    let max_output = max_output_tokens(context_size);
     let opencode_json = serde_json::json!({
         "$schema": "https://opencode.ai/config.json",
         "model": format!("modelseek/{model_key}"),
@@ -500,6 +508,16 @@ fn count_unrelated_files(changed: &[String], allowed_patterns: &[String]) -> u32
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn output_cap_is_a_quarter_of_the_context_without_a_32k_ceiling() {
+        // 256K context: 64K per response. The old clamp to 32K cut off C07 (opencode gave up
+        // after two continuations at the limit).
+        assert_eq!(max_output_tokens(262_144), 65_536);
+        assert_eq!(max_output_tokens(131_072), 32_768);
+        assert_eq!(max_output_tokens(8_192), 4_096);
+        assert_eq!(max_output_tokens(4_096), 4_096);
+    }
     use crate::evaluator::run_evaluator;
     use crate::logs::RunLogHub;
     use crate::proxy::{LoopLimits, RunProxyHandle, SamplingOverrides};
