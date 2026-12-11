@@ -696,23 +696,35 @@ pub fn select_next_work_unit(
         return None;
     }
 
-    // 1. Config locality within the SAME active stage only (at stage boundaries,
-    //    Stage-1-First newcomers/peers preempt before advancing to Stage 2/3).
+    // 1. Locality: the warm config keeps going on its loaded weights. Within a stage always;
+    //    across a stage boundary (L1 -> L2 -> L3) unless strictly higher-priority work waits,
+    //    so a model is never downloaded, run through L1/L2 and then left before its L3.
     if let Some(w) = warm
-        && let Some(wcfg) = runnable
-            .iter()
-            .find(|c| c.id == w.config_id && active_stage(c) == w.stage)
+        && let Some(wcfg) = runnable.iter().find(|c| c.id == w.config_id)
         && let Some(wu) = next_task_for_config(wcfg, tasks, runs, stage3_repeats)
     {
-        return Some(wu);
+        let same_stage = active_stage(wcfg) == w.stage;
+        let outranked = runnable.iter().any(|c| {
+            c.priority > wcfg.priority
+                && next_task_for_config(c, tasks, runs, stage3_repeats).is_some()
+        });
+        if same_stage || !outranked {
+            return Some(wu);
+        }
     }
-
-    // 2. Cache-aware Stage-1-First ranking:
-    //    Priority DESC (explicit --priority high always preempts),
-    //    then already-cached Stage 1/2 artifacts (finish a downloaded GGUF's Stage 2
-    //    before evicting/re-downloading, preferring same artifact as warm container),
-    //    then Stage ASC (Stage-1-First for uncached peers),
-    //    then device order (gpu:nvidia -> gpu:intel -> cpu), then created_at ASC.
+    // 2. Cache-aware ranking:
+    //    Priority DESC (an explicit higher priority preempts at stage boundaries),
+    //    then a started model whose weights are on disk (finish its L1 -> L2 -> L3 before the
+    //    next model, also after a daemon restart when nothing is warm),
+    //    then any cached artifact (e.g. the prefetched next model) before downloading,
+    //    then the same artifact as the warm container,
+    //    then Stage ASC (Stage-1-First among uncached peers),
+    //    then created_at ASC, then device order (gpu:nvidia -> gpu:intel -> cpu).
+    let started: HashSet<&str> = runs
+        .iter()
+        .filter(|r| r.status.is_finished())
+        .map(|r| r.config_id.as_str())
+        .collect();
     let mut sorted = runnable;
     sorted.sort_by(|a, b| {
         let a_stage = active_stage(a);
@@ -721,20 +733,18 @@ pub fn select_next_work_unit(
         let b_same_art = last_artifact_id == Some(b.artifact_id.as_str());
         let a_cached = cached_artifact_ids.contains(&a.artifact_id);
         let b_cached = cached_artifact_ids.contains(&b.artifact_id);
-        let a_cached_s12 = a_cached && a_stage <= 2;
-        let b_cached_s12 = b_cached && b_stage <= 2;
-
+        let a_resume = a_cached && started.contains(a.id.as_str());
+        let b_resume = b_cached && started.contains(b.id.as_str());
         b.priority
             .cmp(&a.priority)
-            .then_with(|| b_cached_s12.cmp(&a_cached_s12))
+            .then_with(|| b_resume.cmp(&a_resume))
+            .then_with(|| b_cached.cmp(&a_cached))
             .then_with(|| b_same_art.cmp(&a_same_art))
             .then_with(|| a_stage.cmp(&b_stage))
-            .then_with(|| b_cached.cmp(&a_cached))
             .then_with(|| a.created_at.cmp(&b.created_at))
             .then_with(|| a.device.cmp(&b.device))
             .then_with(|| a.artifact_id.cmp(&b.artifact_id))
     });
-
     for cfg in sorted {
         if let Some(wu) = next_task_for_config(cfg, tasks, runs, stage3_repeats) {
             return Some(wu);
@@ -2217,8 +2227,8 @@ mod tests {
         .unwrap();
         assert_eq!(wu_warm.config_id, "old_s2");
 
-        // Bug #2 repro: when warm container JUST promoted from stage 1 -> stage 2 (warm_stage=1 != active_stage=2),
-        // Stage-1 newcomer MUST preempt instead of continuing warm container into Stage 2!
+        // The warm container just finished stage 1 (warm_stage=1, now stage 2): it continues into
+        // Stage 2 on its loaded weights; an equal-priority newcomer waits (no cache thrash).
         let wu_boundary = select_next_work_unit(
             &cfgs,
             &tasks,
@@ -2233,8 +2243,8 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            wu_boundary.config_id, "new_s1",
-            "Stage-1 peer must preempt at stage boundary"
+            wu_boundary.config_id, "old_s2",
+            "a started model continues across the stage boundary"
         );
 
         // When no warm container (stage boundary), Stage-1 newcomer preempts Stage-2 work!
@@ -2302,6 +2312,84 @@ mod tests {
             wu_urgent.config_id, "urgent_s1",
             "explicit high priority must preempt cached Stage-2"
         );
+    }
+
+    #[test]
+    fn started_model_runs_l1_l2_l3_before_the_next_model() {
+        let tasks = vec![
+            mk_task("A01", TaskLevel::L1),
+            mk_task("B01", TaskLevel::L2),
+            mk_task("C01", TaskLevel::L3),
+        ];
+        // "fin" just passed L2 and was promoted to Stage 3; "next" was prefetched (weights on
+        // disk) and has not started. Equal priority.
+        let cfgs = vec![
+            mk_cfg(
+                "fin",
+                "art_fin",
+                HardwareTarget::GpuNvidia,
+                3,
+                ConfigStatus::PassedL2,
+                100,
+            ),
+            mk_cfg(
+                "next",
+                "art_next",
+                HardwareTarget::GpuNvidia,
+                1,
+                ConfigStatus::Queued,
+                100,
+            ),
+        ];
+        let runs = vec![mk_run("fin", "A01", true), mk_run("fin", "B01", true)];
+        let cached: HashSet<String> = ["art_fin".to_string(), "art_next".to_string()].into();
+
+        // L2 -> L3 boundary with the finalist warm: it goes on to L3.
+        let warm = Some(WarmContext {
+            config_id: "fin",
+            stage: 2,
+        });
+        let wu =
+            select_next_work_unit(&cfgs, &tasks, &runs, &cached, warm, Some("art_fin"), 3).unwrap();
+        assert_eq!((wu.config_id.as_str(), wu.stage), ("fin", 3));
+
+        // Same after a daemon restart (no warm container, no last artifact).
+        let wu = select_next_work_unit(&cfgs, &tasks, &runs, &cached, None, None, 3).unwrap();
+        assert_eq!(
+            wu.config_id, "fin",
+            "a started, cached model finishes first"
+        );
+
+        // Strictly higher priority still preempts at the boundary (user's choice).
+        let mut urgent = cfgs.clone();
+        urgent[1].priority = 200;
+        let warm = Some(WarmContext {
+            config_id: "fin",
+            stage: 2,
+        });
+        let wu = select_next_work_unit(&urgent, &tasks, &runs, &cached, warm, Some("art_fin"), 3)
+            .unwrap();
+        assert_eq!(wu.config_id, "next");
+
+        // ...but never in the middle of a stage.
+        let mid_runs = vec![mk_run("fin", "A01", true), mk_run("fin", "B01", true)];
+        let two_l3 = vec![
+            tasks[0].clone(),
+            tasks[1].clone(),
+            tasks[2].clone(),
+            mk_task("C02", TaskLevel::L3),
+        ];
+        let mut mid = mid_runs.clone();
+        let mut r = mk_run("fin", "C01", true);
+        r.repeat_idx = 0;
+        mid.push(r);
+        let warm = Some(WarmContext {
+            config_id: "fin",
+            stage: 3,
+        });
+        let wu = select_next_work_unit(&urgent, &two_l3, &mid, &cached, warm, Some("art_fin"), 3)
+            .unwrap();
+        assert_eq!(wu.config_id, "fin");
     }
 
     #[test]
