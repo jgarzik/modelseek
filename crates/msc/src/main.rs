@@ -9,10 +9,10 @@ use comfy_table::{Table, presets::UTF8_FULL_CONDENSED};
 use ms_core::config::MsConfig;
 use ms_core::db_ro;
 use ms_core::ipc::{
-    AddModelsRequest, AddModelsResponse, AddSuiteRequest, GcRequest, GcResponse, HwResponse,
-    InspectRunResponse, LeaderboardResponse, PatchModelRequest, QuantCliffResponse, QueueResponse,
-    RunControlRequest, RunsQuery, StatusResponse, SuitesResponse, ValidateSuitesRequest,
-    ValidateSuitesResponse,
+    AddModelsRequest, AddModelsResponse, AddSuiteRequest, GcRequest, GcResponse, HealthResponse,
+    HwResponse, InspectRunResponse, LeaderboardResponse, PatchModelRequest, QuantCliffResponse,
+    QueueResponse, RunControlRequest, RunsQuery, StatusResponse, SuitesResponse,
+    ValidateSuitesRequest, ValidateSuitesResponse,
 };
 use ms_core::log_io::{read_run_log_events, read_text_plain_or_zst};
 use ms_core::scoring::{SortMode, build_quant_cliff_reports, score_configs};
@@ -249,12 +249,82 @@ enum SuiteCmd {
 
 #[derive(Debug, Subcommand)]
 enum DaemonCmd {
+    /// Show whether msd is running (and whether its binary is stale)
     Status,
-    Stop,
+    /// Stop msd (cancels the in-flight run unless --drain)
+    Stop {
+        /// Let the in-flight run finish and be recorded before stopping
+        #[arg(long)]
+        drain: bool,
+    },
+    /// Restart msd to pick up a rebuilt binary or suite changes; drains the in-flight run
+    Restart {
+        /// Cancel the in-flight run instead of waiting for it to finish
+        #[arg(long)]
+        now: bool,
+    },
     Logs {
         #[arg(long, default_value_t = 80)]
         tail: usize,
     },
+}
+
+/// Print warnings about daemon lifecycle state that the user should act on.
+async fn warn_daemon_health(client: &MscClient) {
+    let Ok(h) = client.get_json::<HealthResponse>("/v1/health").await else {
+        return;
+    };
+    if h.draining {
+        println!("note: msd is draining: it stops after the in-flight run finishes.");
+    } else if h.binary_stale {
+        println!(
+            "warning: the msd binary was rebuilt after this daemon started; it is still running the old code. \
+             Run `msc daemon restart` to switch over (waits for the in-flight run)."
+        );
+    }
+}
+
+/// Stop msd and wait until its process has exited (so a restart can take the instance lock).
+/// With `drain`, the in-flight run finishes and is recorded first; this can take as long as
+/// one task timeout.
+async fn stop_daemon(client: &MscClient, drain: bool) -> Result<()> {
+    let h: HealthResponse = client.get_json("/v1/health").await?;
+    let pid = h.pid;
+    let resp: serde_json::Value = if drain {
+        client.post_empty("/v1/daemon/drain").await?
+    } else {
+        client.post_empty("/v1/daemon/stop").await?
+    };
+    if resp.get("draining").and_then(serde_json::Value::as_bool) == Some(true) {
+        println!(
+            "Draining: waiting for the in-flight run to finish (Ctrl-C leaves the drain pending)..."
+        );
+    }
+    let started = std::time::Instant::now();
+    let mut last_note = started;
+    while client.is_daemon_running().await {
+        if last_note.elapsed() >= std::time::Duration::from_secs(60) {
+            last_note = std::time::Instant::now();
+            println!(
+                "  still draining ({}s elapsed)...",
+                started.elapsed().as_secs()
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    // IPC is down; wait for container teardown and process exit (releases the instance lock).
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(90);
+    let target = nix::unistd::Pid::from_raw(i32::try_from(pid).unwrap_or(i32::MAX));
+    while nix::sys::signal::kill(target, None).is_ok() {
+        if std::time::Instant::now() >= deadline {
+            bail!(
+                "msd (pid={pid}) stopped serving but has not exited after 90s; inspect `msc daemon logs`"
+            );
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+    }
+    println!("msd stopped cleanly.");
+    Ok(())
 }
 
 fn url_encode(s: &str) -> String {
@@ -354,6 +424,7 @@ async fn main() -> Result<()> {
             if client.is_daemon_running().await {
                 let st: StatusResponse = client.get_json("/v1/status").await?;
                 render::print_status(&st, winner.as_ref());
+                warn_daemon_health(&client).await;
             } else {
                 let st = offline_status(&cfg)?;
                 render::print_status(&st, winner.as_ref());
@@ -1041,25 +1112,25 @@ async fn main() -> Result<()> {
                             snap.daemon_pid, snap.idle_timeout_secs, snap.paused
                         );
                     }
+                    warn_daemon_health(&client).await;
                 } else {
                     println!("daemon: stopped (idle)");
                 }
             }
-            DaemonCmd::Stop => {
+            DaemonCmd::Stop { drain } => {
                 if client.is_daemon_running().await {
-                    let _: serde_json::Value = client.post_empty("/v1/daemon/stop").await?;
-                    // Wait until msd cleanly tears down containers and removes its socket
-                    for _ in 0..150 {
-                        if !client.is_daemon_running().await {
-                            println!("msd stopped cleanly.");
-                            return Ok(());
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-                    }
-                    println!("msd shutdown requested (still tearing down in background).");
+                    stop_daemon(&client, drain).await?;
                 } else {
-                    println!("daemon: already stopped.");
+                    println!("msd is not running.");
                 }
+            }
+            DaemonCmd::Restart { now } => {
+                if client.is_daemon_running().await {
+                    stop_daemon(&client, !now).await?;
+                }
+                client.ensure_daemon().await?;
+                let h: HealthResponse = client.get_json("/v1/health").await?;
+                println!("msd restarted (pid={}, version={}).", h.pid, h.version);
             }
             DaemonCmd::Logs { tail } => {
                 let log_path = cfg.logs_dir().join("msd.log");

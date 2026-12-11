@@ -10,6 +10,12 @@ pub struct HealthResponse {
     pub ok: bool,
     pub version: String,
     pub pid: u32,
+    /// The msd binary on disk was rebuilt/replaced after this daemon started.
+    #[serde(default)]
+    pub binary_stale: bool,
+    /// A drained shutdown is pending (waiting for the in-flight run to finish).
+    #[serde(default)]
+    pub draining: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

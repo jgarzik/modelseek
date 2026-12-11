@@ -1302,6 +1302,13 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
         }
 
         // Execute the single atomic (config, task, repeat) run
+        st.run_in_progress.store(true, Ordering::SeqCst);
+        if st.drain_requested.load(Ordering::SeqCst) {
+            // A drain raced in after the last boundary check: don't start new work.
+            st.run_in_progress.store(false, Ordering::SeqCst);
+            st.request_shutdown();
+            break;
+        }
         if let Some(ref inf) = warm_inf
             && let Err(e) =
                 execute_single_run(&st, &docker, inf, &cfg_rec, &task_rec, next_wu.repeat_idx).await
@@ -1313,6 +1320,8 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
                 "run execution error"
             );
         }
+
+        st.run_in_progress.store(false, Ordering::SeqCst);
 
         // Restore runnable status before stage evaluation so evaluate_stage_transitions sees clean state
         let restore_status = match next_wu.stage {
@@ -1345,6 +1354,13 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
             }
             update_parent_model_completion(&st, &cfg_rec.model_id).await;
             let _ = artifacts::reap_unreferenced_models(&st, None).await;
+        }
+
+        // Drained shutdown: the in-flight run is recorded and stage state is consistent.
+        if st.drain_requested.load(Ordering::SeqCst) {
+            info!("drain requested; in-flight run finished, shutting down");
+            st.request_shutdown();
+            break;
         }
     }
 

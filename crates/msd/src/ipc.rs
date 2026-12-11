@@ -33,6 +33,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/v1/health", get(health))
         .route("/v1/status", get(status))
         .route("/v1/daemon/stop", post(daemon_stop))
+        .route("/v1/daemon/drain", post(daemon_drain))
         .route("/v1/hw", get(get_hw))
         .route("/v1/hw/refresh", post(refresh_hw))
         .route("/v1/hopper/models", post(post_add_models))
@@ -70,6 +71,8 @@ async fn health(State(st): State<Arc<DaemonState>>) -> Json<HealthResponse> {
         ok: true,
         version: env!("CARGO_PKG_VERSION").to_string(),
         pid: std::process::id(),
+        binary_stale: st.binary_stale(),
+        draining: st.drain_requested.load(Ordering::Relaxed),
     })
 }
 
@@ -110,11 +113,14 @@ async fn status(State(st): State<Arc<DaemonState>>) -> Result<Json<StatusRespons
 }
 
 async fn daemon_stop(State(st): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
-    st.shutting_down.store(true, Ordering::Relaxed);
-    st.active_cancel.notify_waiters();
-    st.schedule_notify.notify_waiters();
-    st.shutdown_notify.notify_waiters();
+    st.request_shutdown();
     Json(serde_json::json!({ "stopping": true }))
+}
+
+/// Drained stop: let the in-flight run finish and be recorded, then shut down.
+async fn daemon_drain(State(st): State<Arc<DaemonState>>) -> Json<serde_json::Value> {
+    let immediate = st.request_drain();
+    Json(serde_json::json!({ "stopping": true, "draining": !immediate }))
 }
 
 async fn post_add_models(
