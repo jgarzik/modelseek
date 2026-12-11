@@ -216,6 +216,13 @@ pub fn fixture_snapshot_root(cfg: &MsConfig) -> PathBuf {
 /// Copy a fixture to `<snapshots>/<suite>/<id>-<hash>` (once per content hash) and return
 /// its task record pointing there.
 fn snapshot_fixture(cfg: &MsConfig, f: &LoadedFixture) -> Result<TaskRecord> {
+    // id and suite name become path components: never let them leave the snapshot root.
+    for part in [&f.record.suite_name, &f.record.id] {
+        anyhow::ensure!(
+            is_plain_path_component(part),
+            "'{part}' is not a valid task id / suite name (allowed: A-Z a-z 0-9 . _ -)"
+        );
+    }
     let dest = fixture_snapshot_root(cfg)
         .join(&f.record.suite_name)
         .join(format!("{}-{}", f.record.id, f.record.fixture_hash));
@@ -229,7 +236,8 @@ fn snapshot_fixture(cfg: &MsConfig, f: &LoadedFixture) -> Result<TaskRecord> {
             std::process::id()
         ));
         let _ = fs::remove_dir_all(&tmp);
-        copy_fixture_tree(&f.dir, &tmp)?;
+        // Symlinks stay symlinks (never dereferenced into the snapshot or the sandbox).
+        crate::evaluator::copy_dir_recursive(&f.dir, &tmp)?;
         // An edit landing while we copied would make the snapshot differ from what was hashed.
         if compute_fixture_hash(&tmp)? != f.record.fixture_hash {
             let _ = fs::remove_dir_all(&tmp);
@@ -246,23 +254,13 @@ fn snapshot_fixture(cfg: &MsConfig, f: &LoadedFixture) -> Result<TaskRecord> {
     Ok(rec)
 }
 
-fn copy_fixture_tree(src: &Path, dst: &Path) -> Result<()> {
-    fs::create_dir_all(dst).with_context(|| format!("creating {}", dst.display()))?;
-    for entry in fs::read_dir(src).with_context(|| format!("reading {}", src.display()))? {
-        let entry = entry?;
-        let name = entry.file_name();
-        if name == ".git" || name == "target" {
-            continue;
-        }
-        let from = entry.path();
-        let to = dst.join(&name);
-        if from.is_dir() {
-            copy_fixture_tree(&from, &to)?;
-        } else if from.is_file() {
-            fs::copy(&from, &to).with_context(|| format!("copying {}", from.display()))?;
-        }
-    }
-    Ok(())
+/// A single, non-special path component made of `[A-Za-z0-9._-]`.
+fn is_plain_path_component(s: &str) -> bool {
+    !s.is_empty()
+        && s != "."
+        && s != ".."
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
 }
 
 /// Remove snapshot directories that no active task references.
@@ -459,7 +457,13 @@ fn compute_fixture_hash(dir: &Path) -> Result<String> {
         let rel = f.strip_prefix(dir).unwrap_or(&f);
         h.update(rel.to_string_lossy().as_bytes());
         h.update(b"\0");
-        if let Ok(bytes) = fs::read(&f) {
+        if fs::symlink_metadata(&f).is_ok_and(|m| m.file_type().is_symlink()) {
+            // A link is fixture content by its target text; never follow it.
+            if let Ok(target) = fs::read_link(&f) {
+                h.update(b"symlink:");
+                h.update(target.to_string_lossy().as_bytes());
+            }
+        } else if let Ok(bytes) = fs::read(&f) {
             h.update(&bytes);
         }
         h.update(b"\0");
@@ -475,9 +479,10 @@ fn collect_files_sorted(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
             continue;
         }
         let p = entry.path();
-        if p.is_dir() {
+        let ty = entry.file_type()?; // does not follow symlinks
+        if ty.is_dir() {
             collect_files_sorted(&p, out)?;
-        } else if p.is_file() {
+        } else if ty.is_file() || ty.is_symlink() {
             out.push(p);
         }
     }
@@ -626,5 +631,54 @@ mod tests {
             !Path::new(&rec.fixture_path).exists(),
             "stale snapshot removed"
         );
+    }
+
+    #[tokio::test]
+    async fn snapshot_refuses_ids_that_escape_the_snapshot_root() {
+        let tmp = tempfile::tempdir().unwrap();
+        let src = tmp.path().join("suites");
+        let fx = write_fixture(&src, "T1", "p");
+        // task.toml id decides the snapshot path; a crafted one must not escape the root
+        fs::write(
+            fx.join("task.toml"),
+            "id = \"../../../victim\"\nlevel = \"L3\"\ncategory = \"rust\"\n",
+        )
+        .unwrap();
+        let victim = tmp.path().join("victim-precious");
+        fs::create_dir_all(&victim).unwrap();
+        let cfg = test_cfg(&tmp.path().join("data"));
+        let db = Db::open(cfg.db_path()).unwrap();
+        let n = activate_fixtures(&cfg, &db, discover_fixtures_in_dir(&src).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(n, 0, "fixture with a path-like id must not be activated");
+        assert!(victim.exists());
+        let tasks = db.read(ms_core::db_ro::list_tasks).await.unwrap();
+        assert!(tasks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn snapshot_keeps_symlinks_as_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let secret = tmp.path().join("host-secret.txt");
+        fs::write(&secret, "TOP SECRET").unwrap();
+        let src = tmp.path().join("suites");
+        let fx = write_fixture(&src, "T1", "p");
+        std::os::unix::fs::symlink(&secret, fx.join("repo/leak")).unwrap();
+        let cfg = test_cfg(&tmp.path().join("data"));
+        let db = Db::open(cfg.db_path()).unwrap();
+        activate_fixtures(&cfg, &db, discover_fixtures_in_dir(&src).unwrap())
+            .await
+            .unwrap();
+        let rec = active_task(&db, "T1").await;
+        let snap_link = Path::new(&rec.fixture_path).join("repo/leak");
+        let meta = fs::symlink_metadata(&snap_link).unwrap();
+        assert!(
+            meta.file_type().is_symlink(),
+            "symlink must not be dereferenced into the snapshot"
+        );
+        // the hash covers the link itself, not the file it points to
+        fs::write(&secret, "CHANGED").unwrap();
+        assert_eq!(compute_fixture_hash(&fx).unwrap(), rec.fixture_hash);
     }
 }
