@@ -492,6 +492,13 @@ impl Drop for SseClientGuard {
 async fn events_sse(
     State(st): State<Arc<DaemonState>>,
 ) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+    Sse::new(event_stream(st)).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+}
+
+/// Snapshot followed by live events. Ends when shutdown is requested: an open SSE response
+/// (e.g. an attached `msc watch`) would otherwise keep axum's graceful shutdown waiting
+/// forever, leaving msd alive but no longer serving.
+fn event_stream(st: Arc<DaemonState>) -> impl Stream<Item = Result<Event, Infallible>> {
     st.touch_activity();
     st.active_sse_clients.fetch_add(1, Ordering::Relaxed);
     let guard = SseClientGuard(st.clone());
@@ -514,7 +521,8 @@ async fn events_sse(
         }
     });
 
-    Sse::new(init_ev.chain(live)).keep_alive(KeepAlive::new().interval(Duration::from_secs(10)))
+    let stop = async move { st.shutdown_signaled().await };
+    futures_util::StreamExt::take_until(init_ev.chain(live), stop)
 }
 
 async fn post_gc(
@@ -526,4 +534,29 @@ async fn post_gc(
         .await
         .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
     Ok(Json(resp))
+}
+
+#[cfg(test)]
+mod sse_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn event_stream_ends_on_shutdown() {
+        // An attached `msc watch` used to hold the SSE response open forever, so axum's
+        // graceful shutdown never finished and msd stopped serving without exiting.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let stream = event_stream(st.clone());
+        tokio::pin!(stream);
+        assert!(stream.next().await.is_some(), "initial snapshot event");
+        st.request_shutdown();
+        let end = tokio::time::timeout(Duration::from_secs(2), async {
+            while stream.next().await.is_some() {}
+        })
+        .await;
+        assert!(
+            end.is_ok(),
+            "SSE stream must end once shutdown is requested"
+        );
+    }
 }

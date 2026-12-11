@@ -241,7 +241,7 @@ async fn run_daemon(cfg: MsConfig) -> Result<()> {
                     idle_secs = (now - last) / 1000,
                     "idle timeout reached with no queued work or SSE watchers; shutting down"
                 );
-                idle_state.shutdown_notify.notify_waiters();
+                idle_state.request_shutdown();
                 break;
             }
         }
@@ -274,17 +274,14 @@ async fn run_daemon(cfg: MsConfig) -> Result<()> {
                 info!("received SIGINT; initiating graceful shutdown");
             }
         }
-        sig_state.shutting_down.store(true, Ordering::Relaxed);
-        sig_state.active_cancel.notify_waiters();
-        sig_state.prefetch_cancel.notify_waiters();
-        sig_state.shutdown_notify.notify_waiters();
+        sig_state.request_shutdown();
     });
 
     let app = ipc::build_router(st.clone());
     let shutdown_st = st.clone();
     axum::serve(listener, app)
         .with_graceful_shutdown(async move {
-            shutdown_st.shutdown_notify.notified().await;
+            shutdown_st.shutdown_signaled().await;
         })
         .await
         .map_err(|e| {

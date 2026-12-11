@@ -25,6 +25,9 @@ pub struct DaemonState {
     pub paused: AtomicBool,
     pub shutting_down: AtomicBool,
     pub shutdown_notify: Notify,
+    /// Level-triggered shutdown signal: unlike `shutdown_notify`, tasks that start waiting
+    /// after shutdown was requested still observe it (see `shutdown_signaled`).
+    pub shutdown_tx: watch::Sender<bool>,
     pub schedule_notify: Notify,
     pub active_cancel: Arc<Notify>,
     pub prefetch_cancel: Arc<Notify>,
@@ -104,6 +107,7 @@ impl DaemonState {
             paused: AtomicBool::new(false),
             shutting_down: AtomicBool::new(false),
             shutdown_notify: Notify::new(),
+            shutdown_tx: watch::Sender::new(false),
             schedule_notify: Notify::new(),
             active_cancel: Arc::new(Notify::new()),
             prefetch_cancel: Arc::new(Notify::new()),
@@ -122,6 +126,15 @@ impl DaemonState {
         self.prefetch_cancel.notify_waiters();
         self.schedule_notify.notify_waiters();
         self.shutdown_notify.notify_waiters();
+        self.shutdown_tx.send_replace(true);
+    }
+
+    /// Resolves once shutdown has been requested, including when that happened before
+    /// this was called.
+    pub async fn shutdown_signaled(&self) {
+        let mut rx = self.shutdown_tx.subscribe();
+        // The sender lives in `self`, so the channel cannot close while we wait.
+        let _ = rx.wait_for(|stopping| *stopping).await;
     }
 
     /// Request a drained shutdown. If no run is executing, shut down now (model loads and
@@ -197,10 +210,10 @@ impl DaemonState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn test_state(dir: &std::path::Path) -> Arc<DaemonState> {
+    pub(crate) fn test_state(dir: &std::path::Path) -> Arc<DaemonState> {
         let cfg = MsConfig {
             data_root: dir.to_path_buf(),
             runtime_dir: dir.join("run"),
@@ -240,6 +253,18 @@ mod tests {
 
         std::fs::remove_file(&bin).unwrap();
         assert!(id.is_stale(), "removed binary must be stale");
+    }
+
+    #[tokio::test]
+    async fn shutdown_signal_reaches_late_waiters() {
+        // A waiter that subscribes after request_shutdown() must still see it (Notify's
+        // notify_waiters() only wakes tasks that were already waiting).
+        let dir = tempfile::tempdir().unwrap();
+        let st = test_state(dir.path());
+        st.request_shutdown();
+        tokio::time::timeout(std::time::Duration::from_secs(2), st.shutdown_signaled())
+            .await
+            .expect("late waiter must observe the shutdown signal");
     }
 
     #[tokio::test]
