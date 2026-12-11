@@ -21,6 +21,20 @@ use ms_core::types::{
 };
 use std::str::FromStr;
 
+/// Write a status line to `w`, ignoring write errors. msc's lifecycle notes go through this:
+/// `eprintln!` panics when stderr is a pipe whose reader has gone (`msc status 2>&1 | head
+/// -1`), and a panic between stopping the old daemon and starting the new one leaves no daemon.
+fn note_to(w: &mut dyn std::io::Write, args: std::fmt::Arguments) {
+    let _ = w.write_fmt(args).and_then(|()| w.write_all(b"\n"));
+}
+
+/// `eprintln!` that never panics (see [`note_to`]).
+macro_rules! note {
+    ($($arg:tt)*) => {
+        note_to(&mut std::io::stderr(), format_args!($($arg)*))
+    };
+}
+
 #[derive(Debug, Parser)]
 #[command(name = "msc", version, about = "ModelSeek CLI client")]
 struct Cli {
@@ -369,7 +383,7 @@ async fn switch_if_binary_replaced(client: &MscClient) -> Result<()> {
     match switch_decision(&h, check, opted_out) {
         SwitchDecision::Nothing => Ok(()),
         SwitchDecision::NoteOtherInstall(daemon_exe) => {
-            eprintln!(
+            note!(
                 "note: msd (pid={}) runs {}, not this msc's {}; leaving it alone.",
                 h.pid,
                 daemon_exe.display(),
@@ -378,7 +392,7 @@ async fn switch_if_binary_replaced(client: &MscClient) -> Result<()> {
             Ok(())
         }
         SwitchDecision::WarnOptedOut => {
-            eprintln!(
+            note!(
                 "warning: msd (pid={}) is running an outdated binary ({NO_AUTO_RESTART_ENV} is set, \
                  not restarting). `msc daemon restart` switches to the updated binary.",
                 h.pid
@@ -392,19 +406,19 @@ async fn switch_if_binary_replaced(client: &MscClient) -> Result<()> {
                 .as_ref()
                 .and_then(|s| s.snapshot.as_ref())
                 .is_some_and(|snap| snap.paused);
-            eprintln!(
+            note!(
                 "msd (pid={}) is running an outdated binary; restarting it with the updated msd binary.",
                 h.pid
             );
             if let Some(a) = activity {
-                eprintln!("  cancelling the in-flight {a}; it will be run again.");
+                note!("  cancelling the in-flight {a}; it will be run again.");
             }
             stop_daemon(client, false, false).await?;
             // Start the new daemon already paused: pausing it afterwards would leave a window
             // in which its worker could start a run.
             client.ensure_daemon_with(was_paused).await?;
             let h2: HealthResponse = client.get_json("/v1/health").await?;
-            eprintln!(
+            note!(
                 "msd restarted with the updated binary (pid={}){}.",
                 h2.pid,
                 if was_paused { ", still paused" } else { "" }
@@ -478,8 +492,11 @@ async fn stop_daemon(
         client.post_empty("/v1/daemon/stop").await?
     };
     if resp.get("draining").and_then(serde_json::Value::as_bool) == Some(true) {
-        println!(
-            "Draining: waiting for the in-flight run to finish (Ctrl-C leaves the drain pending)..."
+        note_to(
+            &mut std::io::stdout(),
+            format_args!(
+                "Draining: waiting for the in-flight run to finish (Ctrl-C leaves the drain pending)..."
+            ),
         );
     }
     let started = std::time::Instant::now();
@@ -487,9 +504,12 @@ async fn stop_daemon(
     while client.is_daemon_running().await {
         if last_note.elapsed() >= std::time::Duration::from_secs(60) {
             last_note = std::time::Instant::now();
-            println!(
-                "  still draining ({}s elapsed)...",
-                started.elapsed().as_secs()
+            note_to(
+                &mut std::io::stdout(),
+                format_args!(
+                    "  still draining ({}s elapsed)...",
+                    started.elapsed().as_secs()
+                ),
             );
         }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
@@ -510,7 +530,7 @@ async fn stop_daemon(
         }
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
     }
-    eprintln!("msd stopped cleanly.");
+    note!("msd stopped cleanly.");
     Ok(lock)
 }
 
@@ -524,11 +544,11 @@ async fn acquire_switch_lock(client: &MscClient) -> Option<SwitchLock> {
     match tokio::task::spawn_blocking(move || c.switch_lock(true)).await {
         Ok(Ok(lock)) => lock,
         Ok(Err(e)) => {
-            eprintln!("note: continuing without the msd switch lock: {e:#}");
+            note!("note: continuing without the msd switch lock: {e:#}");
             None
         }
         Err(e) => {
-            eprintln!("note: continuing without the msd switch lock: {e}");
+            note!("note: continuing without the msd switch lock: {e}");
             None
         }
     }
@@ -1484,6 +1504,27 @@ fn load_winner_summary(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A writer whose reader has gone away, like stderr piped into `head -1` after its line.
+    struct ClosedPipe;
+    impl std::io::Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Err(std::io::ErrorKind::BrokenPipe.into())
+        }
+    }
+
+    #[test]
+    fn notes_to_a_closed_pipe_do_not_stop_msc() {
+        // eprintln! panics here, which killed msc between stopping the old daemon and
+        // starting the new one (live 2026-12-11 20:06): no daemon was left running.
+        note_to(&mut ClosedPipe, format_args!("msd stopped cleanly."));
+        let mut buf = Vec::new();
+        note_to(&mut buf, format_args!("pid={}", 7));
+        assert_eq!(buf, b"pid=7\n");
+    }
 
     fn status_with(phase: ms_core::types::ActivePhase) -> StatusResponse {
         serde_json::from_value(serde_json::json!({
