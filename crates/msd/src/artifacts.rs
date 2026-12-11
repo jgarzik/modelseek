@@ -1476,6 +1476,8 @@ async fn download_file_parallel_chunks(
     let session_bytes = Arc::new(AtomicU64::new(0));
     let abort_flag = Arc::new(AtomicBool::new(false));
     let abort_reason: Arc<std::sync::Mutex<Option<String>>> = Arc::new(std::sync::Mutex::new(None));
+    // Set only by the low-disk watchdog: then the partial file is deleted to free space.
+    let discard_partial = AtomicBool::new(false);
     let completed_lock = Arc::new(std::sync::Mutex::new(completed_set));
     let done_path_arc = Arc::new(done_path.to_path_buf());
     let started = Instant::now();
@@ -1741,6 +1743,7 @@ async fn download_file_parallel_chunks(
                     ?mode,
                     "free disk space dropped below safety reserve mid-download; aborting and cleaning .part"
                 );
+                discard_partial.store(true, Ordering::Relaxed);
                 abort_flag.store(true, Ordering::Relaxed);
                 *abort_reason.lock().unwrap() = Some(format!(
                     "skipped:insufficient_disk (live free {:.1} GiB < reserve {:.1} GiB)",
@@ -1765,9 +1768,14 @@ async fn download_file_parallel_chunks(
             .unwrap()
             .clone()
             .unwrap_or_else(|| "parallel download aborted".to_string());
-        // Always remove .part on cancel, shutdown, or low-disk safety abort
-        let _ = fs::remove_file(part_path);
-        let _ = fs::remove_file(done_path);
+        // Keep .part and .part.done on shutdown or cancel, so the next attempt (e.g. after an
+        // msd switch) resumes from the finished chunks instead of starting over. Only the
+        // low-disk watchdog deletes them, because there the space itself is the problem.
+        // A partial whose artifact is no longer needed is removed by reap_unreferenced_models.
+        if discard_partial.load(Ordering::Relaxed) {
+            let _ = fs::remove_file(part_path);
+            let _ = fs::remove_file(done_path);
+        }
         bail!("{msg}");
     }
 
@@ -1808,7 +1816,6 @@ async fn download_file_single_stream(
     let final_file_len: u64;
     loop {
         if st.shutting_down.load(Ordering::Relaxed) {
-            let _ = fs::remove_file(part_path);
             bail!("download cancelled: daemon shutting down");
         }
         let resume_from = fs::metadata(part_path).map(|m| m.len()).unwrap_or(0);
@@ -1837,11 +1844,9 @@ async fn download_file_single_stream(
         let send_res = tokio::select! {
             biased;
             _ = st.shutdown_notify.notified() => {
-                let _ = fs::remove_file(part_path);
                 bail!("download cancelled: daemon shutting down");
             }
             _ = cancel_notify.notified() => {
-                let _ = fs::remove_file(part_path);
                 bail!("download cancelled by user");
             }
             r = req.send() => r,
@@ -1855,11 +1860,9 @@ async fn download_file_single_stream(
                 tokio::select! {
                     biased;
                     _ = st.shutdown_notify.notified() => {
-                        let _ = fs::remove_file(part_path);
                         bail!("download cancelled: daemon shutting down");
                     }
                     _ = cancel_notify.notified() => {
-                        let _ = fs::remove_file(part_path);
                         bail!("download cancelled by user");
                     }
                     _ = tokio::time::sleep(delay) => {}
@@ -1885,11 +1888,9 @@ async fn download_file_single_stream(
                 tokio::select! {
                     biased;
                     _ = st.shutdown_notify.notified() => {
-                        let _ = fs::remove_file(part_path);
                         bail!("download cancelled: daemon shutting down");
                     }
                     _ = cancel_notify.notified() => {
-                        let _ = fs::remove_file(part_path);
                         bail!("download cancelled by user");
                     }
                     _ = tokio::time::sleep(delay) => {}
@@ -1916,19 +1917,16 @@ async fn download_file_single_stream(
         loop {
             if st.shutting_down.load(Ordering::Relaxed) {
                 drop(file);
-                let _ = fs::remove_file(part_path);
                 bail!("download cancelled: daemon shutting down");
             }
             let next_item = tokio::select! {
                 biased;
                 _ = st.shutdown_notify.notified() => {
                     drop(file);
-                    let _ = fs::remove_file(part_path);
                     bail!("download cancelled: daemon shutting down");
                 }
                 _ = cancel_notify.notified() => {
                     drop(file);
-                    let _ = fs::remove_file(part_path);
                     bail!("download cancelled by user");
                 }
                 item = stream.next() => item,
@@ -2010,11 +2008,9 @@ async fn download_file_single_stream(
                 tokio::select! {
                     biased;
                     _ = st.shutdown_notify.notified() => {
-                        let _ = fs::remove_file(part_path);
                         bail!("download cancelled: daemon shutting down");
                     }
                     _ = cancel_notify.notified() => {
-                        let _ = fs::remove_file(part_path);
                         bail!("download cancelled by user");
                     }
                     _ = tokio::time::sleep(delay) => {}
@@ -2153,6 +2149,7 @@ pub async fn reap_unreferenced_models(
     let keep_top = st.cfg.keep_top_n_models;
     let l1_min = st.cfg.l1_min_pass_rate;
     let devices = st.cfg.enabled_devices.clone();
+    let cache_dir = st.cfg.models_cache_dir();
 
     let (unreferenced, pinned) = st
         .db
@@ -2184,7 +2181,9 @@ pub async fn reap_unreferenced_models(
 
             let mut unref = Vec::new();
             for a in arts {
-                if a.hf_repo == "local" || a.local_path.is_none() {
+                // Finished weights, or a partial download kept across a restart or cancel.
+                let on_disk = a.local_path.is_some() || cache_dir.join(&a.id).exists();
+                if a.hf_repo == "local" || !on_disk {
                     continue;
                 }
                 if db_ro::artifact_active_refcount(conn, &a.id, &devices)? == 0 {
@@ -2215,8 +2214,11 @@ pub async fn reap_unreferenced_models(
     Ok((deleted, freed_total))
 }
 
-/// Sweep any incomplete `*.part` files in `cache/models/` on daemon startup.
-pub fn sweep_partial_downloads(cfg: &MsConfig) {
+/// Startup sweep of `cache/models/`: keep resumable progress (`.part` + `.part.done`) for
+/// artifacts in `needed` (an unfinished config still uses them) so a restart does not throw
+/// away a half-finished download; delete partials nothing needs, and half-written chunk lists
+/// (`.done.tmp`) always.
+pub fn sweep_partial_downloads(cfg: &MsConfig, needed: &HashSet<String>) {
     let root = cfg.models_cache_dir();
     if !root.exists() {
         return;
@@ -2230,10 +2232,12 @@ pub fn sweep_partial_downloads(cfg: &MsConfig) {
                 for f in sub.flatten() {
                     let fp = f.path();
                     let fname = fp.file_name().and_then(|x| x.to_str()).unwrap_or("");
-                    if fname.ends_with(".part")
-                        || fname.ends_with(".part.done")
-                        || fname.ends_with(".done.tmp")
-                    {
+                    let needed_here = p
+                        .file_name()
+                        .and_then(|x| x.to_str())
+                        .is_some_and(|id| needed.contains(id));
+                    let partial = fname.ends_with(".part") || fname.ends_with(".part.done");
+                    if fname.ends_with(".done.tmp") || (partial && !needed_here) {
                         let _ = fs::remove_file(&fp);
                     }
                 }
@@ -2776,6 +2780,273 @@ mod tests {
         server_handle.abort();
     }
 
+    /// Serves `payload` with Range support. While `hang` is set, only the first 64 KiB chunk is
+    /// answered; every other request stalls (so a download can be interrupted part-way).
+    async fn hanging_range_server(
+        payload: Arc<Vec<u8>>,
+        hang: Arc<AtomicBool>,
+        req_count: Arc<AtomicUsize>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use axum::{Router, http::HeaderMap, http::StatusCode, routing::get};
+        let app = Router::new().route(
+            "/model.gguf",
+            get(move |headers: HeaderMap| {
+                let data = payload.clone();
+                let hang = hang.clone();
+                let rc = req_count.clone();
+                async move {
+                    rc.fetch_add(1, Ordering::Relaxed);
+                    let total = data.len();
+                    let (start, end) = headers
+                        .get("range")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|r| r.strip_prefix("bytes="))
+                        .and_then(|r| r.split_once('-'))
+                        .map(|(s, e)| {
+                            let s = s.parse::<usize>().unwrap_or(0);
+                            (s, e.parse::<usize>().unwrap_or(total - 1).min(total - 1))
+                        })
+                        .unwrap_or((0, total - 1));
+                    if start > 0 && hang.load(Ordering::Relaxed) {
+                        tokio::time::sleep(Duration::from_secs(60)).await;
+                    }
+                    let mut h = HeaderMap::new();
+                    h.insert(
+                        "content-range",
+                        format!("bytes {start}-{end}/{total}").parse().unwrap(),
+                    );
+                    (StatusCode::PARTIAL_CONTENT, h, data[start..=end].to_vec())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}/model.gguf"), handle)
+    }
+
+    fn download_test_state(dir: &Path) -> Arc<DaemonState> {
+        let cfg = MsConfig {
+            data_root: dir.to_path_buf(),
+            runtime_dir: dir.join("run"),
+            ..Default::default()
+        };
+        let db = Db::open(cfg.db_path()).unwrap();
+        let hw = ms_core::types::HardwareProfile {
+            id: "hw-test".into(),
+            hostname: "localhost".into(),
+            detected_at: "2026-01-01T00:00:00Z".into(),
+            cpu_model: "test".into(),
+            cpu_cores: 8,
+            ram_bytes: 64 * GIB,
+            rapl_readable: false,
+            docker_root_dir: None,
+            docker_root_free_bytes: None,
+            docker_root_on_root_fs: false,
+            data_root_free_bytes: Some(500 * GIB),
+            devices: vec![],
+        };
+        DaemonState::new(cfg, db, hw, vec![])
+    }
+
+    fn download_test_artifact(len: usize) -> ArtifactRecord {
+        ArtifactRecord {
+            id: "art-keep-part".into(),
+            model_id: "org/test".into(),
+            hf_repo: "org/test".into(),
+            hf_commit_sha: "deadbeef".into(),
+            filename: "model.gguf".into(),
+            shard_files: vec![],
+            quantization: "Q4_K_M".into(),
+            format: ArtifactFormat::Gguf,
+            size_bytes: len as u64,
+            sha256: None,
+            local_path: None,
+            gguf_meta: None,
+            fetched_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn shutdown_mid_download_keeps_progress_for_resume() {
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..(300 * 1024))
+                .map(|i| ((i * 7 + 3) & 0xff) as u8)
+                .collect(),
+        );
+        let hang = Arc::new(AtomicBool::new(true));
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let (url, server) = hanging_range_server(payload.clone(), hang.clone(), reqs.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("model.gguf.part");
+        let done = dir.path().join("model.gguf.part.done");
+        let art = download_test_artifact(payload.len());
+        let client = reqwest::Client::new();
+
+        // 1. Chunk 0 lands, chunk 1 stalls, then the daemon shuts down (e.g. an msd switch).
+        let st = download_test_state(dir.path());
+        let task = {
+            let (st, client, url, art, part, done, len) = (
+                st.clone(),
+                client.clone(),
+                url.clone(),
+                art.clone(),
+                part.clone(),
+                done.clone(),
+                payload.len() as u64,
+            );
+            tokio::spawn(async move {
+                download_file_parallel_chunks(
+                    &st,
+                    &client,
+                    &None,
+                    &url,
+                    &art,
+                    "model.gguf",
+                    &part,
+                    &done,
+                    len,
+                    64 * 1024,
+                    0,
+                    1,
+                    0,
+                    DownloadMode::Prefetch,
+                )
+                .await
+            })
+        };
+        let t0 = Instant::now();
+        while !fs::read_to_string(&done).is_ok_and(|s| s.contains("[0]")) {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "chunk 0 never completed"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        st.request_shutdown();
+        assert!(
+            task.await.unwrap().is_err(),
+            "an interrupted download reports an error"
+        );
+        assert!(part.exists(), ".part must survive a shutdown");
+        assert!(done.exists(), ".part.done must survive a shutdown");
+
+        // 2. The next daemon resumes: only chunks 1..=4 are fetched.
+        hang.store(false, Ordering::Relaxed);
+        let before = reqs.load(Ordering::Relaxed);
+        let st2 = download_test_state(dir.path());
+        download_file_parallel_chunks(
+            &st2,
+            &client,
+            &None,
+            &url,
+            &art,
+            "model.gguf",
+            &part,
+            &done,
+            payload.len() as u64,
+            64 * 1024,
+            0,
+            2,
+            0,
+            DownloadMode::Foreground,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reqs.load(Ordering::Relaxed) - before,
+            4,
+            "chunk 0 must not be re-fetched"
+        );
+        assert_eq!(fs::read(&part).unwrap(), *payload);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn single_stream_shutdown_keeps_partial_file() {
+        let payload: Arc<Vec<u8>> = Arc::new(
+            (0..(300 * 1024))
+                .map(|i| ((i * 5 + 1) & 0xff) as u8)
+                .collect(),
+        );
+        let hang = Arc::new(AtomicBool::new(true));
+        let reqs = Arc::new(AtomicUsize::new(0));
+        let (url, server) = hanging_range_server(payload.clone(), hang.clone(), reqs.clone()).await;
+        let dir = tempfile::tempdir().unwrap();
+        let part = dir.path().join("model.gguf.part");
+        // A previous session left the first 64 KiB; the resume request (start > 0) stalls.
+        fs::write(&part, &payload[..64 * 1024]).unwrap();
+        let art = download_test_artifact(payload.len());
+        let st = download_test_state(dir.path());
+        let task = {
+            let (st, url, art, part) = (st.clone(), url.clone(), art.clone(), part.clone());
+            tokio::spawn(async move {
+                download_file_single_stream(
+                    &st,
+                    &reqwest::Client::new(),
+                    &None,
+                    &url,
+                    &art,
+                    "model.gguf",
+                    "model.gguf",
+                    &part,
+                    0,
+                    0,
+                    DownloadMode::Prefetch,
+                )
+                .await
+            })
+        };
+        let t0 = Instant::now();
+        while reqs.load(Ordering::Relaxed) == 0 {
+            assert!(
+                t0.elapsed() < Duration::from_secs(10),
+                "no request was made"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        st.request_shutdown();
+        assert!(task.await.unwrap().is_err());
+        assert_eq!(fs::metadata(&part).map(|m| m.len()).ok(), Some(64 * 1024));
+        server.abort();
+    }
+
+    #[test]
+    fn startup_sweep_keeps_partials_that_are_still_needed() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MsConfig {
+            data_root: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let mk = |art: &str, name: &str| {
+            let d = cfg.models_cache_dir().join(art);
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join(name), b"x").unwrap();
+            d.join(name)
+        };
+        let needed_part = mk("needed", "m.gguf.part");
+        let needed_done = mk("needed", "m.gguf.part.done");
+        let needed_tmp = mk("needed", "m.gguf.part.done.tmp");
+        let orphan_part = mk("orphan", "m.gguf.part");
+        let finished = mk("orphan", "done.gguf");
+        sweep_partial_downloads(&cfg, &HashSet::from(["needed".to_string()]));
+        assert!(
+            needed_part.exists() && needed_done.exists(),
+            "resumable progress is kept"
+        );
+        assert!(
+            !needed_tmp.exists(),
+            "half-written chunk lists are always removed"
+        );
+        assert!(!orphan_part.exists(), "partials nothing needs are removed");
+        assert!(
+            finished.exists(),
+            "finished weights are the reaper's business"
+        );
+    }
+
     #[tokio::test]
     async fn reap_skips_active_artifact_until_cleared() {
         let dir = tempfile::tempdir().unwrap();
@@ -2847,6 +3118,84 @@ mod tests {
         assert!(weight_path.exists());
 
         // Once active_artifact_id is cleared on terminal transition, reap deletes it immediately
+        *st.active_artifact_id.write().await = None;
+        let (deleted_after_clear, freed) = reap_unreferenced_models(&st, None).await.unwrap();
+        assert_eq!(deleted_after_clear, 1);
+        assert_eq!(freed, 4096);
+        assert!(!weight_path.exists());
+    }
+
+    #[tokio::test]
+    async fn reap_removes_partial_downloads_nothing_needs() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MsConfig {
+            data_root: dir.path().to_path_buf(),
+            runtime_dir: dir.path().join("run"),
+            delete_models_on_complete: true,
+            keep_top_n_models: 1,
+            ..Default::default()
+        };
+        let db = Db::open(cfg.db_path()).unwrap();
+        let hw = ms_core::types::HardwareProfile {
+            id: "hw-test".into(),
+            hostname: "localhost".into(),
+            detected_at: "2026-01-01T00:00:00Z".into(),
+            cpu_model: "test".into(),
+            cpu_cores: 8,
+            ram_bytes: 64 * GIB,
+            rapl_readable: false,
+            docker_root_dir: None,
+            docker_root_free_bytes: None,
+            docker_root_on_root_fs: false,
+            data_root_free_bytes: Some(500 * GIB),
+            devices: vec![],
+        };
+        let st = Arc::new(DaemonState::new(cfg.clone(), db, hw, vec![]));
+
+        let art_id = "art-partial-reap";
+        let art_dir = cfg.models_cache_dir().join(art_id);
+        fs::create_dir_all(&art_dir).unwrap();
+        let weight_path = art_dir.join("model.gguf.part");
+        fs::write(&weight_path, vec![1u8; 4096]).unwrap();
+
+        st.db
+            .upsert_model(ms_core::types::ModelRecord {
+                id: "org/m1".into(),
+                display_name: "m1".into(),
+                source_spec: "org/m1".into(),
+                priority: 100,
+                status: ms_core::types::ModelStatus::Completed,
+                error_message: None,
+                added_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .await
+            .unwrap();
+        st.db
+            .upsert_artifact(ArtifactRecord {
+                id: art_id.into(),
+                model_id: "org/m1".into(),
+                hf_repo: "org/m1".into(),
+                hf_commit_sha: "abc".into(),
+                filename: "model.gguf".into(),
+                shard_files: vec![],
+                quantization: "Q4_K_M".into(),
+                format: ArtifactFormat::Gguf,
+                size_bytes: 4096,
+                sha256: None,
+                local_path: None, // a download that never finished
+                gguf_meta: None,
+                fetched_at: None,
+            })
+            .await
+            .unwrap();
+
+        // A partial kept across a restart: protected while it is the active artifact,
+        *st.active_artifact_id.write().await = Some(art_id.into());
+        let (deleted_while_active, _) = reap_unreferenced_models(&st, None).await.unwrap();
+        assert_eq!(deleted_while_active, 0);
+        assert!(weight_path.exists());
+
+        // and deleted once nothing needs it (no unfinished config references it).
         *st.active_artifact_id.write().await = None;
         let (deleted_after_clear, freed) = reap_unreferenced_models(&st, None).await.unwrap();
         assert_eq!(deleted_after_clear, 1);
