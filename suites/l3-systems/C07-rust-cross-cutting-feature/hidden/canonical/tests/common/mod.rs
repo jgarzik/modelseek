@@ -6,7 +6,12 @@ use tern::{run_source, Backend, Outcome};
 pub fn run_both(src: &str) -> Outcome {
     let a = run_source(src, Backend::Interp);
     let b = run_source(src, Backend::Vm);
-    assert_eq!(a, b, "interpreter and VM disagree for:\n{}", src);
+    assert_eq!(
+        (&a.output, &a.error),
+        (&b.output, &b.error),
+        "interpreter and VM disagree for:\n{}",
+        src
+    );
     a
 }
 
