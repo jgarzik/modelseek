@@ -158,6 +158,7 @@ pub fn open_readonly(db_path: &Path) -> Result<Connection> {
     )
     .with_context(|| format!("opening sqlite readonly {}", db_path.display()))?;
     conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")?;
+    crate::schema::check_readable(&conn)?;
     Ok(conn)
 }
 

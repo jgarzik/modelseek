@@ -33,8 +33,16 @@ impl Db {
              PRAGMA foreign_keys = ON;
              PRAGMA busy_timeout = 5000;",
         )?;
-        conn.execute_batch(db_ro::SCHEMA_SQL)
-            .context("applying modelseek sqlite schema")?;
+        let report = ms_core::schema::migrate(&mut conn, Some(&path))
+            .context("upgrading the modelseek database schema")?;
+        if report.from != report.to {
+            tracing::info!(
+                from = report.from,
+                to = report.to,
+                backup = ?report.backup,
+                "upgraded database schema"
+            );
+        }
 
         let (tx, mut rx) = mpsc::channel::<WriteJob>(256);
         std::thread::Builder::new()
