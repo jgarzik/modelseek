@@ -209,8 +209,13 @@ async fn run_daemon(cfg: MsConfig, start_paused: bool) -> Result<()> {
     }
     match hopper::rerun_old_clock_timeouts(&db, &cfg).await {
         Ok(0) => {}
-        Ok(n) => info!(runs = n, "queued old-clock timeouts to run again"),
-        Err(e) => warn!(error = %e, "failed to queue old-clock timeouts for re-running"),
+        Ok(n) => info!(
+            runs = n,
+            "queued timeouts from an older time rule to run again"
+        ),
+        Err(e) => {
+            warn!(error = %e, "failed to queue timeouts from an older time rule for re-running")
+        }
     }
 
     let st = state::DaemonState::new(cfg.clone(), db, hw_profile, hw_warnings);

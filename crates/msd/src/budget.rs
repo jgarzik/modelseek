@@ -12,8 +12,18 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 /// Recorded on each run (`runs.budget_policy`) so results measured under a different rule can
-/// be told apart.
-pub const POLICY: &str = "normalized-v1";
+/// be told apart. v1: time to first token as prompt time (overcharged calls queued behind a
+/// concurrent request). v2: llama.cpp service times; open calls estimated once.
+pub const POLICY: &str = "normalized-v2";
+
+/// Share of real time charged for work done at `measured` tok/s: `min(1, measured /
+/// reference)`, or 1 (real time) if either speed is unknown.
+fn speed_factor(measured: Option<f64>, reference: f64) -> f64 {
+    match measured {
+        Some(m) if m.is_finite() && m > 0.0 && reference > 0.0 => (m / reference).min(1.0),
+        _ => 1.0,
+    }
+}
 
 /// Time to charge for one LLM call: its prefill part (time to first token) at
 /// `min(1, measured prefill / reference prefill)` of real time and its generation part at
@@ -29,12 +39,8 @@ pub fn charge_ms(
     ref_decode_tok_s: f64,
 ) -> f64 {
     let total = total_ms.max(0.0);
-    let factor = |measured: Option<f64>, reference: f64| match measured {
-        Some(m) if m.is_finite() && m > 0.0 && reference > 0.0 => (m / reference).min(1.0),
-        _ => 1.0,
-    };
-    let f_prefill = factor(prefill_tok_s, ref_prefill_tok_s);
-    let f_decode = factor(decode_tok_s, ref_decode_tok_s);
+    let f_prefill = speed_factor(prefill_tok_s, ref_prefill_tok_s);
+    let f_decode = speed_factor(decode_tok_s, ref_decode_tok_s);
     match ttft_ms {
         Some(t) => {
             let prefill = t.clamp(0.0, total);
@@ -44,13 +50,51 @@ pub fn charge_ms(
     }
 }
 
-/// Prompt-processing time of a non-streaming llama.cpp response (`timings.prompt_ms`), used as
-/// its time to first token.
-pub fn prompt_ms_from_timings(val: &serde_json::Value) -> Option<f64> {
-    val.get("timings")?
-        .get("prompt_ms")?
-        .as_f64()
-        .filter(|v| v.is_finite() && *v >= 0.0)
+/// Time llama.cpp spent serving a request, from its `timings`: prompt processing and
+/// generation in ms (the final chunk of a stream, or the whole non-streaming response).
+pub fn llama_service_ms(val: &serde_json::Value) -> (Option<f64>, Option<f64>) {
+    let get = |k: &str| {
+        val.get("timings")
+            .and_then(|t| t.get(k))
+            .and_then(|v| v.as_f64())
+            .filter(|v| v.is_finite() && *v >= 0.0)
+    };
+    (get("prompt_ms"), get("predicted_ms"))
+}
+
+/// What the proxy measured for one LLM call.
+#[derive(Debug, Clone, Default)]
+pub struct CallTiming {
+    pub total_ms: f64,
+    pub ttft_ms: Option<f64>,
+    /// llama.cpp's own prompt-processing and generation times, when it reports them.
+    pub prompt_ms: Option<f64>,
+    pub predicted_ms: Option<f64>,
+    pub prefill_tok_s: Option<f64>,
+    pub decode_tok_s: Option<f64>,
+}
+
+/// Time to charge for one LLM call. With llama.cpp's service times, only those are charged
+/// (each at its reference factor): time the request waited in the server's queue behind the
+/// agent's other, concurrent request is that request's service time, charged there. Never more
+/// than the call's real time. Without them, [`charge_ms`] with the time to first token.
+pub fn charge_call_ms(t: &CallTiming, ref_prefill_tok_s: f64, ref_decode_tok_s: f64) -> f64 {
+    match (t.prompt_ms, t.predicted_ms) {
+        (Some(p), Some(g)) => {
+            let total = t.total_ms.max(0.0);
+            (p * speed_factor(t.prefill_tok_s, ref_prefill_tok_s)
+                + g * speed_factor(t.decode_tok_s, ref_decode_tok_s))
+            .min(total)
+        }
+        _ => charge_ms(
+            t.total_ms,
+            t.ttft_ms,
+            t.prefill_tok_s,
+            t.decode_tok_s,
+            ref_prefill_tok_s,
+            ref_decode_tok_s,
+        ),
+    }
 }
 
 /// Why a run must stop, if it must: budget used up on the normalized clock, or the hard
@@ -92,9 +136,12 @@ struct ClockInner {
     in_flight: HashMap<u32, Instant>,
     /// Normalized seconds charged for finished calls.
     llm_charged: f64,
-    /// Charge factor of the last finished call, applied to calls still in flight so a long
-    /// slow generation is not counted at full real time meanwhile.
+    /// Charge factor of the last finished call (charged / service time), applied to calls
+    /// still in flight so a long slow generation is not counted at full real time meanwhile.
     last_factor: f64,
+    /// When the last call finished: the server (one request at a time) starts serving a
+    /// queued call no earlier than this.
+    last_end: Option<Instant>,
 }
 
 impl RunClock {
@@ -109,6 +156,7 @@ impl RunClock {
                 in_flight: HashMap::new(),
                 llm_charged: 0.0,
                 last_factor: 1.0,
+                last_end: None,
             }),
         })
     }
@@ -134,7 +182,9 @@ impl RunClock {
         g.in_flight.insert(seq_idx, now);
     }
 
-    fn end_at(&self, seq_idx: u32, now: Instant, charged_ms: f64) {
+    /// Close a call charged `charged_ms`. `service_ms` is the server's own time on it (without
+    /// queue wait), for the charge factor; None means its real time.
+    fn end_at(&self, seq_idx: u32, now: Instant, charged_ms: f64, service_ms: Option<f64>) {
         let mut g = self.inner.lock().unwrap();
         let Some(start) = g.in_flight.remove(&seq_idx) else {
             return;
@@ -144,11 +194,14 @@ impl RunClock {
         {
             g.busy_closed += now.saturating_duration_since(since).as_secs_f64();
         }
-        let real = now.saturating_duration_since(start).as_secs_f64();
+        g.last_end = Some(now);
+        let served = service_ms
+            .map(|ms| ms / 1000.0)
+            .unwrap_or_else(|| now.saturating_duration_since(start).as_secs_f64());
         let charged = (charged_ms / 1000.0).max(0.0);
         g.llm_charged += charged;
-        if real > 0.0 {
-            g.last_factor = (charged / real).clamp(0.0, 1.0);
+        if served > 0.0 {
+            g.last_factor = (charged / served).clamp(0.0, 1.0);
         }
     }
 
@@ -164,11 +217,18 @@ impl RunClock {
             + g.busy_since
                 .map(|t| now.saturating_duration_since(t).as_secs_f64())
                 .unwrap_or(0.0);
-        let in_flight: f64 = g
+        // Open calls are served one at a time: the one being served started no earlier than its
+        // send and no earlier than the end of the last finished call (time before that was the
+        // finished call's service, already charged).
+        let in_flight = g
             .in_flight
             .values()
-            .map(|t| now.saturating_duration_since(*t).as_secs_f64())
-            .sum();
+            .min()
+            .map(|oldest| {
+                let from = g.last_end.map_or(*oldest, |e| e.max(*oldest));
+                now.saturating_duration_since(from).as_secs_f64()
+            })
+            .unwrap_or(0.0);
         let llm = (g.llm_charged + in_flight * g.last_factor).min(busy);
         (wall - busy).max(0.0) + llm
     }
@@ -183,22 +243,18 @@ pub struct LlmCall {
 }
 
 impl LlmCall {
-    pub fn finish(
-        mut self,
-        total_ms: f64,
-        ttft_ms: Option<f64>,
-        prefill_tok_s: Option<f64>,
-        decode_tok_s: Option<f64>,
-    ) {
-        let charged = charge_ms(
-            total_ms,
-            ttft_ms,
-            prefill_tok_s,
-            decode_tok_s,
+    pub fn finish(mut self, timing: &CallTiming) {
+        let charged = charge_call_ms(
+            timing,
             self.clock.ref_prefill_tok_s,
             self.clock.ref_decode_tok_s,
         );
-        self.clock.end_at(self.seq_idx, Instant::now(), charged);
+        let service = match (timing.prompt_ms, timing.predicted_ms) {
+            (Some(p), Some(g)) => Some(p + g),
+            _ => None,
+        };
+        self.clock
+            .end_at(self.seq_idx, Instant::now(), charged, service);
         self.done = true;
     }
 }
@@ -207,7 +263,7 @@ impl Drop for LlmCall {
     fn drop(&mut self) {
         if !self.done {
             let real = self.at.elapsed().as_secs_f64() * 1000.0;
-            self.clock.end_at(self.seq_idx, Instant::now(), real);
+            self.clock.end_at(self.seq_idx, Instant::now(), real, None);
         }
     }
 }
@@ -277,10 +333,49 @@ mod tests {
     }
 
     #[test]
-    fn non_streaming_prompt_time_comes_from_llama_timings() {
+    fn service_times_come_from_llama_timings() {
         let v = serde_json::json!({"timings": {"prompt_ms": 50000.0, "predicted_ms": 10000.0}});
-        assert_eq!(prompt_ms_from_timings(&v), Some(50_000.0));
-        assert_eq!(prompt_ms_from_timings(&serde_json::json!({})), None);
+        assert_eq!(llama_service_ms(&v), (Some(50_000.0), Some(10_000.0)));
+        assert_eq!(llama_service_ms(&serde_json::json!({})), (None, None));
+    }
+
+    #[test]
+    fn queued_call_is_charged_for_its_service_time_only() {
+        // Live run C04 repeat 1, turn 50: sent together with turn 49, it waited 272 s in
+        // llama.cpp's queue (one slot). Its time to first token was 272 107 ms, but llama.cpp
+        // spent 202 ms on the prompt and 246 287 ms generating at 133 tok/s. Only that service
+        // time is charged: the queue wait is turn 49's service time, charged to turn 49.
+        let t = CallTiming {
+            total_ms: 518_396.0,
+            ttft_ms: Some(272_107.0),
+            prompt_ms: Some(202.07),
+            predicted_ms: Some(246_286.65),
+            prefill_tok_s: Some(2914.9),
+            decode_tok_s: Some(133.044),
+        };
+        let want = 202.07 + 246_286.65 * (133.044 / 250.0);
+        let got = charge_call_ms(&t, 2000.0, 250.0);
+        assert!((got - want).abs() < 1e-6, "{got} vs {want}");
+        // Never more than the call's real time.
+        let fast = CallTiming {
+            total_ms: 1_000.0,
+            ttft_ms: None,
+            prompt_ms: Some(900.0),
+            predicted_ms: Some(900.0),
+            prefill_tok_s: None,
+            decode_tok_s: None,
+        };
+        assert_eq!(charge_call_ms(&fast, 2000.0, 250.0), 1_000.0);
+        // Without llama.cpp timings: as before (time to first token as the prompt part).
+        let plain = CallTiming {
+            total_ms: 10_000.0,
+            ttft_ms: Some(2_000.0),
+            prompt_ms: None,
+            predicted_ms: None,
+            prefill_tok_s: Some(500.0),
+            decode_tok_s: Some(50.0),
+        };
+        assert!((charge_call_ms(&plain, 2000.0, 250.0) - 2_100.0).abs() < 1e-6);
     }
 
     fn at(clock: &RunClock, secs: u64) -> Instant {
@@ -292,13 +387,54 @@ mod tests {
         let clock = RunClock::new(2000.0, 250.0);
         // 1 s of tool time, then an 8 s call charged 2 s: 3 s.
         clock.begin_at(0, at(&clock, 1));
-        clock.end_at(0, at(&clock, 9), 2_000.0);
+        clock.end_at(0, at(&clock, 9), 2_000.0, None);
         let charged = clock.charged_secs_at(at(&clock, 9));
         assert!((charged - 3.0).abs() < 1e-3, "{charged}");
         // A call in flight for 4 s is charged at the last factor (0.25): 3 + 1 = 4 s.
         clock.begin_at(1, at(&clock, 9));
         let charged = clock.charged_secs_at(at(&clock, 13));
         assert!((charged - 4.0).abs() < 1e-3, "{charged}");
+    }
+
+    #[test]
+    fn concurrent_calls_in_flight_are_estimated_once() {
+        // The server serves one request at a time: two calls open for 100 s at the last
+        // factor 0.25 are estimated at 25 s, not 50 s, so a queued call can't end the run early.
+        let clock = RunClock::new(2000.0, 250.0);
+        clock.begin_at(0, at(&clock, 0));
+        clock.end_at(0, at(&clock, 4), 1_000.0, None); // factor 0.25
+        clock.begin_at(1, at(&clock, 10));
+        clock.begin_at(2, at(&clock, 10));
+        let charged = clock.charged_secs_at(at(&clock, 110));
+        // 6 s tool time + 1 s for call 0 + 25 s estimated for the open pair.
+        assert!((charged - 32.0).abs() < 1e-3, "{charged}");
+    }
+
+    #[test]
+    fn queued_call_estimate_starts_when_the_call_ahead_finishes() {
+        // A and B sent together; the server serves A for 300 s (charged 150 s), then B. Ten
+        // seconds later B has been served ~10 s: estimated 5 s, not 155 s.
+        let clock = RunClock::new(2000.0, 250.0);
+        clock.begin_at(0, at(&clock, 0));
+        clock.begin_at(1, at(&clock, 0));
+        clock.end_at(0, at(&clock, 300), 150_000.0, Some(300_000.0));
+        let charged = clock.charged_secs_at(at(&clock, 310));
+        assert!((charged - 155.0).abs() < 1e-3, "{charged}");
+    }
+
+    #[test]
+    fn charge_factor_ignores_queue_wait() {
+        // A 1 s call that waited 300 s behind another is served at full speed (factor 1), not
+        // 1/301: the next call's estimate must not collapse.
+        let clock = RunClock::new(2000.0, 250.0);
+        clock.begin_at(0, at(&clock, 0));
+        clock.begin_at(1, at(&clock, 0));
+        clock.end_at(0, at(&clock, 300), 150_000.0, Some(300_000.0));
+        clock.end_at(1, at(&clock, 301), 1_000.0, Some(1_000.0));
+        clock.begin_at(2, at(&clock, 301));
+        let charged = clock.charged_secs_at(at(&clock, 401));
+        // 151 s charged for the pair + 100 s estimated at factor 1.
+        assert!((charged - 251.0).abs() < 1e-3, "{charged}");
     }
 
     #[test]
@@ -309,16 +445,16 @@ mod tests {
         clock.begin_at(1, at(&clock, 300));
         let mid = clock.charged_secs_at(at(&clock, 350));
         assert!(mid >= 300.0, "{mid}");
-        clock.end_at(0, at(&clock, 400), 20_000.0);
-        clock.end_at(1, at(&clock, 400), 20_000.0);
+        clock.end_at(0, at(&clock, 400), 20_000.0, None);
+        clock.end_at(1, at(&clock, 400), 20_000.0, None);
         let charged = clock.charged_secs_at(at(&clock, 400));
         assert!((charged - 340.0).abs() < 1e-3, "{charged}");
         // Charged time never exceeds real time.
         let c2 = RunClock::new(2000.0, 250.0);
         c2.begin_at(0, at(&c2, 0));
         c2.begin_at(1, at(&c2, 0));
-        c2.end_at(0, at(&c2, 10), 10_000.0);
-        c2.end_at(1, at(&c2, 10), 10_000.0);
+        c2.end_at(0, at(&c2, 10), 10_000.0, None);
+        c2.end_at(1, at(&c2, 10), 10_000.0, None);
         let charged = c2.charged_secs_at(at(&c2, 10));
         assert!((charged - 10.0).abs() < 1e-3, "{charged}");
     }
