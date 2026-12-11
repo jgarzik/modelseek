@@ -161,7 +161,9 @@ pub fn dir_size_bytes(dir: &Path) -> u64 {
         for e in entries.flatten() {
             if let Ok(meta) = e.metadata() {
                 if meta.is_file() {
-                    total += meta.len();
+                    // Allocated bytes, not apparent length: a kept parallel `.part` is
+                    // full-length but sparse until its chunks arrive.
+                    total += std::os::unix::fs::MetadataExt::blocks(&meta) * 512;
                 } else if meta.is_dir() {
                     total += dir_size_bytes(&e.path());
                 }
