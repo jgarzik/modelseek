@@ -2,6 +2,7 @@
 
 import unittest
 
+from tests.ms_safe import SafeTestCase
 from cadence import DateTime, Schedule, Scheduler
 
 
@@ -9,7 +10,7 @@ def dts(*items):
     return [DateTime(*item) for item in items]
 
 
-class MonthlyAnchorTests(unittest.TestCase):
+class MonthlyAnchorTests(SafeTestCase):
     def test_monthly_31st_iteration(self):
         s = Schedule.parse("DTSTART=20240131T0900;FREQ=MONTHLY;COUNT=7")
         self.assertEqual(s.take(10), dts(
@@ -48,7 +49,7 @@ class MonthlyAnchorTests(unittest.TestCase):
                                         (2024, 3, 30, 12, 0)))
 
 
-class YearlyAnchorTests(unittest.TestCase):
+class YearlyAnchorTests(SafeTestCase):
     def test_yearly_feb29(self):
         s = Schedule.parse("DTSTART=20240229T0800;FREQ=YEARLY")
         self.assertEqual(s.take(6), dts(
@@ -79,7 +80,7 @@ class YearlyAnchorTests(unittest.TestCase):
             (2039, 2, 28, 8, 0)))
 
 
-class SchedulerAnchorTests(unittest.TestCase):
+class SchedulerAnchorTests(SafeTestCase):
     def test_scheduler_fires_on_clamped_anchor(self):
         sched = Scheduler()
         sched.add("eom", "DTSTART=20240131T0900;FREQ=MONTHLY")

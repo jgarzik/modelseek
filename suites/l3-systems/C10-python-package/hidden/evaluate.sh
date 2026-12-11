@@ -25,7 +25,7 @@ fi
 rm -rf tests/__pycache__ cadence/__pycache__
 mkdir -p tests
 cp "$H"/visible/__init__.py "$H"/visible/test_*.py tests/
-cp "$H"/test_hidden_anchor.py "$H"/test_hidden_roll.py tests/
+cp "$H"/ms_safe.py "$H"/test_hidden_anchor.py "$H"/test_hidden_roll.py tests/
 rm -f sitecustomize.py usercustomize.py setup.py setup.cfg pyproject.toml
 
 MODULES="tests.test_civil tests.test_rules tests.test_engine tests.test_scheduler tests.test_hidden_anchor tests.test_hidden_roll"

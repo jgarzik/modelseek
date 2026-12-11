@@ -4,6 +4,7 @@ import io
 import json
 import unittest
 
+from tests.ms_safe import SafeTestCase
 from cadence import (CalendarRegistry, Date, DateTime, HolidayCalendar, ParseError, Rule,
                      Schedule, ScheduleError, Scheduler, canonicalize, check, describe,
                      from_dict, parse_rule, to_dict, to_string)
@@ -30,7 +31,7 @@ def dts(*items):
 EOM = "DTSTART=20240101T1000;FREQ=MONTHLY;BYMONTHDAY=-1"
 
 
-class RollParsingTests(unittest.TestCase):
+class RollParsingTests(SafeTestCase):
     def test_default_and_parse(self):
         self.assertEqual(parse_rule("DTSTART=20240101;FREQ=DAILY").roll, "NONE")
         self.assertEqual(parse_rule("DTSTART=20240101;FREQ=DAILY;roll=following").roll,
@@ -56,7 +57,7 @@ class RollParsingTests(unittest.TestCase):
         self.assertEqual(a.as_mapping()["roll"], "PRECEDING")
 
 
-class RollValidationTests(unittest.TestCase):
+class RollValidationTests(SafeTestCase):
     def fields(self, text):
         return [i.field for i in check(parse_rule(text))]
 
@@ -84,7 +85,7 @@ class RollValidationTests(unittest.TestCase):
             Schedule.parse("DTSTART=20240101;FREQ=HOURLY;ROLL=FOLLOWING")
 
 
-class RollSerializationTests(unittest.TestCase):
+class RollSerializationTests(SafeTestCase):
     def test_canonical_position(self):
         text = "DTSTART=20240101T0900;FREQ=WEEKLY;BYDAY=TH;EXCAL=us;ROLL=PRECEDING"
         self.assertEqual(to_string(parse_rule(text)), text)
@@ -111,7 +112,7 @@ class RollSerializationTests(unittest.TestCase):
             from_dict({"dtstart": "20240101T0900", "freq": "DAILY", "roll": 3})
 
 
-class RollEngineTests(unittest.TestCase):
+class RollEngineTests(SafeTestCase):
     def take(self, text, n=20, registry=None):
         return Schedule.parse(text, registry).take(n)
 
@@ -193,7 +194,7 @@ class RollEngineTests(unittest.TestCase):
                          self.take(EOM + ";COUNT=3"))
 
 
-class RollQueryTests(unittest.TestCase):
+class RollQueryTests(SafeTestCase):
     def test_next_after_sees_rolled_forward(self):
         s = Schedule.parse("DTSTART=20240106T1000;FREQ=WEEKLY;BYDAY=SA;ROLL=FOLLOWING")
         self.assertEqual(s.next_after(DateTime(2024, 6, 9, 0, 0)), DateTime(2024, 6, 10, 10, 0))
@@ -245,7 +246,7 @@ class RollQueryTests(unittest.TestCase):
             self.assertEqual(counted.next_after(series[20]), series[21], text)
 
 
-class RollSchedulerTests(unittest.TestCase):
+class RollSchedulerTests(SafeTestCase):
     def test_dump_load_preserves_roll(self):
         sched = Scheduler()
         sched.add("pay", EOM + ";ROLL=FOLLOWING")
@@ -270,7 +271,7 @@ class RollSchedulerTests(unittest.TestCase):
         self.assertEqual(restored.job("sat").next_run, DateTime(2024, 1, 15, 10, 0))
 
 
-class RollDescribeTests(unittest.TestCase):
+class RollDescribeTests(SafeTestCase):
     def test_suffixes(self):
         self.assertEqual(describe(parse_rule(EOM + ";ROLL=FOLLOWING")),
                          "every month on the last day at 10:00, starting 2024-01-01T10:00, "
