@@ -288,7 +288,7 @@ async fn resolve_and_expand_model(
                     &kv_cache_type,
                 );
 
-                let (context_size, status, reason) = match feas {
+                let (context_size, status, reason, hybrid) = match feas {
                     Feasibility::Feasible { context_size, .. } => {
                         feasible_count += 1;
                         let init_status = if no_start {
@@ -296,28 +296,64 @@ async fn resolve_and_expand_model(
                         } else {
                             ConfigStatus::Queued
                         };
-                        (context_size, init_status, None)
+                        (context_size, init_status, None, false)
                     }
                     Feasibility::Skipped { reason } => {
-                        skipped_count += 1;
-                        (
-                            explicit_ctx.unwrap_or(st.cfg.default_ctx),
-                            ConfigStatus::Skipped,
-                            Some(reason),
-                        )
+                        // On NVIDIA dGPU, fall back to hybrid GPU+CPU offload (`--fit on`)
+                        // when an explicit quant exceeds VRAM alone (e.g. large MoE or PLE models).
+                        let hyb = if target == HardwareTarget::GpuNvidia {
+                            Some(evaluate_hybrid_feasibility(
+                                &hw_profile,
+                                target,
+                                art.size_bytes,
+                                art.gguf_meta.as_ref(),
+                                explicit_ctx,
+                                &st.cfg,
+                                &kv_cache_type,
+                            ))
+                        } else {
+                            None
+                        };
+                        match hyb {
+                            Some(Feasibility::Feasible { context_size, .. }) => {
+                                feasible_count += 1;
+                                let init_status = if no_start {
+                                    ConfigStatus::Paused
+                                } else {
+                                    ConfigStatus::Queued
+                                };
+                                info!(
+                                    model_id = %model_id,
+                                    target = %target,
+                                    quant = %art.quantization,
+                                    ctx = context_size,
+                                    "explicit quant exceeds VRAM; enabling hybrid GPU+CPU --fit on"
+                                );
+                                (context_size, init_status, None, true)
+                            }
+                            _ => {
+                                skipped_count += 1;
+                                (
+                                    explicit_ctx.unwrap_or(st.cfg.default_ctx),
+                                    ConfigStatus::Skipped,
+                                    Some(reason),
+                                    false,
+                                )
+                            }
+                        }
                     }
                 };
 
                 let runtime_params = RuntimeParams {
                     kv_cache_type: kv_cache_type.clone(),
                     flash_attn,
-                    threads: if target == HardwareTarget::Cpu {
+                    threads: if target == HardwareTarget::Cpu || hybrid {
                         Some(recommended_cpu_threads(hw_profile.cpu_cores))
                     } else {
                         None
                     },
-                    ngl: if target == HardwareTarget::Cpu { 0 } else { 999 },
-                    hybrid_offload: false,
+                    ngl: if target == HardwareTarget::Cpu || hybrid { 0 } else { 999 },
+                    hybrid_offload: hybrid,
                     temperature: st.cfg.default_temperature,
                     top_p: st.cfg.default_top_p,
                     seed: st.cfg.default_seed,

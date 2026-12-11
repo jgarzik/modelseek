@@ -531,15 +531,15 @@ pub fn detect_quant_from_filename(filename: &str) -> Option<String> {
         "UD-IQ4_NL", "UD-IQ4_XS",
         "UD-Q3_K_XL", "UD-Q3_K_M", "UD-Q3_K_S",
         "UD-IQ3_XXS", "UD-IQ3_XS", "UD-IQ3_M", "UD-IQ3_S",
-        "UD-Q2_K_XL", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_M",
+        "UD-Q2_K_XL", "UD-Q2_0", "UD-IQ2_XXS", "UD-IQ2_XS", "UD-IQ2_S", "UD-IQ2_M",
         "UD-IQ1_M", "UD-IQ1_S",
-        "MXFP4_MOE",
+        "MXFP4_MOE", "MXFP4", "NVFP4",
         "IQ4_NL", "IQ4_XS", "IQ3_XXS", "IQ3_XS", "IQ3_M", "IQ3_S",
-        "IQ2_XXS", "IQ2_XS", "IQ2_M", "IQ1_M", "IQ1_S",
-        "Q8_0", "Q6_K", "Q5_K_M", "Q5_K_S", "Q5_K_L", "Q5_0", "Q5_1",
-        "Q4_K_M", "Q4_K_S", "Q4_K_L", "Q4_0", "Q4_1",
+        "IQ2_XXS", "IQ2_XS", "IQ2_S", "IQ2_M", "IQ1_M", "IQ1_S",
+        "Q8_0", "Q6_K_L", "Q6_K", "Q5_K_M", "Q5_K_S", "Q5_K_L", "Q5_0", "Q5_1",
+        "Q4_K_M", "Q4_K_S", "Q4_K_L", "Q4_K", "Q4_0", "Q4_1",
         "Q3_K_XL", "Q3_K_L", "Q3_K_M", "Q3_K_S",
-        "Q2_K_L", "Q2_K", "Q1_0", "FP8", "BF16", "F16", "F32",
+        "Q2_K_L", "Q2_K_S", "Q2_K", "Q2_0", "Q1_0", "FP8", "BF16", "F16", "F32",
     ];
     for &pat in KNOWN {
         if upper.contains(pat) {
@@ -697,6 +697,8 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
     let mut arch = String::new();
     let mut embedding_len: Option<u32> = None;
     let mut head_count: Option<u32> = None;
+    let mut full_attention_interval: Option<u32> = None;
+    let mut swa_full_layers: Option<u32> = None;
 
     for _ in 0..kv_count.min(4096) {
         let Ok(key) = read_gguf_str(&mut cur) else {
@@ -721,6 +723,10 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
                     embedding_len = Some(v);
                 } else if key.ends_with(".context_length") {
                     meta.context_length = Some(v);
+                } else if key.ends_with(".full_attention_interval") {
+                    full_attention_interval = Some(v);
+                } else if key.ends_with(".attention.kv_lora_rank") && v > 0 {
+                    meta.kv_latent_dim = Some(v.saturating_add(64));
                 }
             }
             // STRING
@@ -735,7 +741,71 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
                     meta.chat_template_hash = Some(hex::encode(h.finalize())[..16].to_string());
                 }
             }
-            // ARRAY or other scalar types: skip safely
+            // ARRAY: parse per-layer KV head arrays (hybrid Mamba/MoE/looped) and SWA patterns
+            9 => {
+                let Ok(elem_ty) = read_u32(&mut cur) else { break; };
+                let Ok(count) = read_u64(&mut cur) else { break; };
+                if count <= 512
+                    && (elem_ty == 4 || elem_ty == 5)
+                    && (key.ends_with(".attention.head_count_kv")
+                        || key.ends_with(".attention.head_count"))
+                {
+                    let mut vals = Vec::with_capacity(count as usize);
+                    let mut ok = true;
+                    for _ in 0..count {
+                        let Ok(raw) = read_u32(&mut cur) else {
+                            ok = false;
+                            break;
+                        };
+                        let v = if elem_ty == 5 {
+                            (raw as i32).max(0) as u32
+                        } else {
+                            raw
+                        };
+                        vals.push(v);
+                    }
+                    if !ok {
+                        break;
+                    }
+                    let max_v = vals.iter().copied().max().unwrap_or(0);
+                    let nonzero = vals.iter().filter(|&&v| v > 0).count() as u32;
+                    if key.ends_with(".attention.head_count_kv") {
+                        if nonzero > 0 {
+                            meta.kv_layers = Some(nonzero);
+                            meta.n_kv_heads = Some(max_v);
+                        }
+                    } else if max_v > 0 {
+                        head_count = Some(max_v);
+                    }
+                } else if count <= 512
+                    && elem_ty == 7
+                    && key.ends_with(".attention.sliding_window_pattern")
+                {
+                    let mut buf = vec![0u8; count as usize];
+                    if cur.read_exact(&mut buf).is_err() {
+                        break;
+                    }
+                    let full_layers = buf.iter().filter(|&&b| b == 0).count() as u32;
+                    if full_layers > 0 {
+                        swa_full_layers = Some(full_layers);
+                    }
+                } else {
+                    if count > 1_000_000 {
+                        break;
+                    }
+                    let mut ok = true;
+                    for _ in 0..count {
+                        if skip_gguf_value(&mut cur, elem_ty).is_err() {
+                            ok = false;
+                            break;
+                        }
+                    }
+                    if !ok {
+                        break;
+                    }
+                }
+            }
+            // Other scalar types: skip safely
             other => {
                 if skip_gguf_value(&mut cur, other).is_err() {
                     break;
@@ -744,6 +814,14 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
         }
     }
 
+    if meta.kv_layers.is_none()
+        && let (Some(n), Some(iv)) = (meta.n_layers, full_attention_interval)
+            && iv > 1 {
+                meta.kv_layers = Some(n.div_ceil(iv));
+            }
+    if let Some(full) = swa_full_layers {
+        meta.kv_layers = Some(meta.kv_layers.map_or(full, |existing| existing.min(full)));
+    }
     if meta.head_dim.is_none()
         && let (Some(emb), Some(hc)) = (embedding_len, head_count)
             && hc > 0 {
@@ -2226,6 +2304,76 @@ mod tests {
         assert_eq!(meta.n_kv_heads, Some(4));
         assert_eq!(meta.context_length, Some(262144));
         assert!(meta.chat_template_hash.is_some());
+    }
+
+    #[test]
+    fn detects_late_2026_quants_and_parses_hybrid_gguf_headers() {
+        assert_eq!(detect_quant_from_filename("Flint-v1.1-NVFP4.gguf").as_deref(), Some("NVFP4"));
+        assert_eq!(detect_quant_from_filename("Ergo-MXFP4-00001-of-00007.gguf").as_deref(), Some("MXFP4"));
+        assert_eq!(detect_quant_from_filename("Qwen4-35B-A3B-Q4_K-00001-of-00003.gguf").as_deref(), Some("Q4_K"));
+        assert_eq!(detect_quant_from_filename("Qwen4-35B-A3B-Q4_K_M-00001-of-00003.gguf").as_deref(), Some("Q4_K_M"));
+        assert_eq!(detect_quant_from_filename("Qwen4-35B-A3B-UD-Q4_K_XL.gguf").as_deref(), Some("UD-Q4_K_XL"));
+        assert_eq!(detect_quant_from_filename("Qwen3.8-Flash-Next-UD-Q2_0.gguf").as_deref(), Some("UD-Q2_0"));
+        assert_eq!(detect_quant_from_filename("Qwen4-35B-A3B-UD-IQ2_S.gguf").as_deref(), Some("UD-IQ2_S"));
+        assert_eq!(detect_quant_from_filename("Qwen4-35B-A3B-Q6_K_L.gguf").as_deref(), Some("Q6_K_L"));
+        assert!(ms_core::scoring::quant_rank("NVFP4") >= 40);
+        assert!(ms_core::scoring::quant_rank("Q4_K") >= 40);
+
+        let write_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+
+        // 1. Qwen4 full_attention_interval=4 over 40 blocks -> kv_layers=10
+        let mut q4 = Vec::new();
+        q4.extend_from_slice(b"GGUF");
+        q4.extend_from_slice(&3u32.to_le_bytes());
+        q4.extend_from_slice(&0u64.to_le_bytes());
+        q4.extend_from_slice(&4u64.to_le_bytes());
+        write_str(&mut q4, "general.architecture");
+        q4.extend_from_slice(&8u32.to_le_bytes());
+        write_str(&mut q4, "qwen4exp");
+        write_str(&mut q4, "qwen4exp.block_count");
+        q4.extend_from_slice(&4u32.to_le_bytes());
+        q4.extend_from_slice(&40u32.to_le_bytes());
+        write_str(&mut q4, "qwen4exp.attention.head_count_kv");
+        q4.extend_from_slice(&4u32.to_le_bytes());
+        q4.extend_from_slice(&2u32.to_le_bytes());
+        write_str(&mut q4, "qwen4exp.full_attention_interval");
+        q4.extend_from_slice(&4u32.to_le_bytes());
+        q4.extend_from_slice(&4u32.to_le_bytes());
+        let m_q4 = parse_gguf_header(&q4).unwrap();
+        assert_eq!(m_q4.kv_layers, Some(10));
+        assert_eq!(m_q4.n_kv_heads, Some(2));
+
+        // 2. Nemotron-H INT32 array head_count_kv + Ling MLA kv_lora_rank
+        let mut nem = Vec::new();
+        nem.extend_from_slice(b"GGUF");
+        nem.extend_from_slice(&3u32.to_le_bytes());
+        nem.extend_from_slice(&0u64.to_le_bytes());
+        nem.extend_from_slice(&4u64.to_le_bytes());
+        write_str(&mut nem, "nemotron_h_moe.block_count");
+        nem.extend_from_slice(&4u32.to_le_bytes());
+        nem.extend_from_slice(&8u32.to_le_bytes());
+        write_str(&mut nem, "nemotron_h_moe.attention.head_count_kv");
+        nem.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        nem.extend_from_slice(&5u32.to_le_bytes()); // INT32
+        nem.extend_from_slice(&8u64.to_le_bytes());
+        for v in [0i32, 0, 2, 0, 0, 2, 0, 2] {
+            nem.extend_from_slice(&v.to_le_bytes());
+        }
+        write_str(&mut nem, "nemotron_h_moe.attention.sliding_window_pattern");
+        nem.extend_from_slice(&9u32.to_le_bytes()); // ARRAY
+        nem.extend_from_slice(&7u32.to_le_bytes()); // BOOL
+        nem.extend_from_slice(&8u64.to_le_bytes());
+        nem.extend_from_slice(&[1u8, 1, 0, 1, 1, 0, 1, 1]); // 2 full-attention layers
+        write_str(&mut nem, "bailingmoe3.attention.kv_lora_rank");
+        nem.extend_from_slice(&4u32.to_le_bytes());
+        nem.extend_from_slice(&512u32.to_le_bytes());
+        let m_nem = parse_gguf_header(&nem).unwrap();
+        assert_eq!(m_nem.kv_layers, Some(2));
+        assert_eq!(m_nem.n_kv_heads, Some(2));
+        assert_eq!(m_nem.kv_latent_dim, Some(576));
     }
 
     #[test]

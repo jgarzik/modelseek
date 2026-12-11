@@ -457,7 +457,7 @@ pub fn evaluate_hybrid_feasibility(
     }
 
     // Combined VRAM + host RAM budget leaving OS/sandbox/build headroom.
-    let budget_bytes = ((dev.memory_bytes as f64 * 0.85) + (profile.ram_bytes as f64 * 0.70)) as u64;
+    let budget_bytes = ((dev.memory_bytes as f64 * 0.85) + (profile.ram_bytes as f64 * 0.80)) as u64;
     evaluate_with_budget(
         budget_bytes,
         "skipped:hybrid_oom",
