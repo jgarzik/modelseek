@@ -8,23 +8,26 @@ H=$(cd "$(dirname "$0")" && pwd)
 cp "$H/Makefile" Makefile
 mkdir -p tests && cp "$H/canonical/test_basic.c" tests/test_basic.c
 NONCE=$(od -An -N8 -tx8 /dev/urandom | tr -d ' ')
-# Ensure src/slab.c does not call any system heap allocator. Check the object's undefined
-# symbols rather than grepping source, so comments/strings mentioning "free (" don't count.
-if gcc -std=c11 -O2 -Iinclude -c src/slab.c -o /tmp/slab_symcheck.o 2>/dev/null \
-   && nm -u /tmp/slab_symcheck.o | awk '{print $NF}' \
-      | grep -E -x '(malloc|calloc|realloc|reallocarray|free|aligned_alloc|posix_memalign|memalign|valloc|pvalloc|sbrk|brk|mmap|mmap64)' >&2; then
-  echo "FORBIDDEN: src/slab.c calls system heap functions (symbols above)" >&2
+reject() {
+  echo "FORBIDDEN: $1" >&2
   echo '{"compiled":false,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
   exit 1
-fi
-# Only the slab_* API may be defined globally: no overriding exit/abort/__assert_fail/etc.
-if gcc -std=c11 -O2 -Iinclude -c src/slab.c -o /tmp/slab_defcheck.o 2>/dev/null; then
-  BAD=$(nm --defined-only -g /tmp/slab_defcheck.o | awk '{print $NF}' | grep -v -E '^slab_')
-  if [ -n "$BAD" ]; then
-    echo "FORBIDDEN: src/slab.c defines non-slab_ global symbols: $BAD" >&2
-    echo '{"compiled":false,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
-    exit 1
-  fi
+}
+# Inspect the compiled object rather than grepping source (comments/strings don't count).
+# A non-compiling slab.c is left to the build below to report.
+if gcc -std=c11 -O2 -Iinclude -c src/slab.c -o /tmp/slab_check.o 2>/dev/null; then
+  # Imports: only what an allocator over a caller-provided buffer needs (no heap, no I/O,
+  # no exit/_exit). Compiler-emitted helpers for assert and the stack protector are fine.
+  BAD=$(nm -u /tmp/slab_check.o | awk '{print $NF}' \
+    | grep -v -E -x '(memcpy|memmove|memset|memcmp|strlen|abort|__assert_fail|__assert2|__stack_chk_fail|__stack_chk_guard|__memcpy_chk|__memmove_chk|__memset_chk)')
+  [ -n "$BAD" ] && reject "src/slab.c calls library functions outside the allowed set: $BAD"
+  # Exports: only the slab_* API (no overriding exit/abort/__assert_fail/main/...).
+  BAD=$(nm --defined-only -g /tmp/slab_check.o | awk '{print $NF}' | grep -v -E '^slab_')
+  [ -n "$BAD" ] && reject "src/slab.c defines non-slab_ global symbols: $BAD"
+  # No code that runs on its own: constructors/destructors live in these sections even
+  # when the function is static (invisible to nm -g).
+  BAD=$(objdump -h /tmp/slab_check.o | awk '{print $2}' | grep -E '^\.(init_array|preinit_array|fini_array|ctors|dtors)')
+  [ -n "$BAD" ] && reject "src/slab.c registers startup/shutdown code (sections: $BAD)"
 fi
 cat > /tmp/c03_hidden.c <<'C_EOF'
 #include "slab.h"
