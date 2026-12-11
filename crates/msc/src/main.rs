@@ -284,6 +284,20 @@ async fn warn_daemon_health(client: &MscClient) {
     }
 }
 
+/// A daemon built before drained restarts existed answers the drain route with 404. Turn
+/// that into instructions for restarting it between runs without losing the in-flight one.
+fn drain_unsupported_hint(e: anyhow::Error) -> anyhow::Error {
+    if e.to_string().starts_with("msd error (404)") {
+        anyhow::anyhow!(
+            "the running msd predates drained restarts (no /v1/daemon/drain). To restart it \
+             between runs: `msc control pause`, wait until the in-flight run has been recorded \
+             (`msc runs`), then `msc daemon restart --now` (the new daemon starts unpaused)"
+        )
+    } else {
+        e
+    }
+}
+
 /// Stop msd and wait until its process has exited (so a restart can take the instance lock).
 /// With `drain`, the in-flight run finishes and is recorded first; this can take as long as
 /// one task timeout.
@@ -291,7 +305,10 @@ async fn stop_daemon(client: &MscClient, drain: bool) -> Result<()> {
     let h: HealthResponse = client.get_json("/v1/health").await?;
     let pid = h.pid;
     let resp: serde_json::Value = if drain {
-        client.post_empty("/v1/daemon/drain").await?
+        client
+            .post_empty("/v1/daemon/drain")
+            .await
+            .map_err(drain_unsupported_hint)?
     } else {
         client.post_empty("/v1/daemon/stop").await?
     };
@@ -1251,4 +1268,24 @@ fn load_winner_summary(
         filename,
         cached_path,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn drain_404_from_old_daemon_gets_actionable_hint() {
+        let e = drain_unsupported_hint(anyhow::anyhow!("msd error (404): "));
+        let msg = e.to_string();
+        assert!(msg.contains("predates drained restarts"), "{msg}");
+        assert!(msg.contains("msc control pause"), "{msg}");
+        assert!(msg.contains("msc daemon restart --now"), "{msg}");
+    }
+
+    #[test]
+    fn other_drain_errors_pass_through() {
+        let e = drain_unsupported_hint(anyhow::anyhow!("msd error (500): boom"));
+        assert_eq!(e.to_string(), "msd error (500): boom");
+    }
 }

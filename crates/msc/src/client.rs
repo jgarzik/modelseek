@@ -16,6 +16,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 use tokio::net::UnixStream;
 
+/// How long `ensure_daemon` waits for a freshly spawned msd to answer /v1/health.
+const STARTUP_TIMEOUT_SECS: u64 = 60;
+
 pub struct MscClient {
     pub cfg: MsConfig,
 }
@@ -68,8 +71,10 @@ impl MscClient {
         cmd.spawn()
             .with_context(|| format!("auto-spawning {}", msd_bin.display()))?;
 
-        // Poll /v1/health with 50ms backoff up to 5 seconds
-        let deadline = Instant::now() + Duration::from_secs(5);
+        // Poll /v1/health with 50ms backoff. Startup runs crash recovery, the suite sync
+        // (hashing every fixture), Stage-3 retro-promotion and orphan reaping before the
+        // socket is bound, so allow well beyond the usual sub-second start.
+        let deadline = Instant::now() + Duration::from_secs(STARTUP_TIMEOUT_SECS);
         while Instant::now() < deadline {
             if self.is_daemon_running().await {
                 return Ok(());
@@ -79,7 +84,7 @@ impl MscClient {
 
         let log_hint = self.cfg.logs_dir().join("msd.log");
         bail!(
-            "msd did not become healthy within 5s after auto-spawn; inspect {}",
+            "msd did not become healthy within {STARTUP_TIMEOUT_SECS}s after auto-spawn; inspect {}",
             log_hint.display()
         )
     }
