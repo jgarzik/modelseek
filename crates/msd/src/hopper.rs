@@ -907,6 +907,218 @@ pub fn stage3_retro_promotions(
         .collect()
 }
 
+/// Gates the re-run decision needs (from MsConfig).
+pub struct RerunRules {
+    pub l1_fail_fast: u32,
+    pub l1_min_pass_rate: f64,
+    pub top_k: usize,
+    pub margin: f64,
+}
+
+/// Runs of one config to re-run, and where the config goes back to.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TimeoutRerun {
+    pub config_id: String,
+    pub model_id: String,
+    pub run_ids: Vec<String>,
+    pub reopen_status: ConfigStatus,
+    pub reopen_stage: u32,
+}
+
+/// Failed runs that timed out under the old plain wall clock (`budget_policy` unset), per
+/// config, where re-running them on the normalized clock could change the outcome:
+/// - configs still in progress, or Completed at Stage 3: their score can change;
+/// - Pruned, or Completed at Stage 2: only if counting those timeouts as passes would clear
+///   the Stage-2 gate (top-K or within the margin of the leader);
+/// - Disqualified at L1: only if, with those timeouts and the L1 tasks never run counted as
+///   passes, it would clear both the fail-fast limit and the L1 pass-rate floor.
+///
+/// Skipped: held models (paused, dropped, ...), configs on devices outside `enabled` (empty =
+/// all; they are looked at again once re-enabled), and configs that errored, were skipped or
+/// dropped. The config re-opens at the lowest level among the runs to repeat, so the normal
+/// stage machine re-runs them and re-applies its gates.
+pub fn timed_out_reruns(
+    all_cfgs: &[ConfigRecord],
+    tasks: &[TaskRecord],
+    runs: &[RunRecord],
+    held_models: &std::collections::HashSet<String>,
+    enabled: &[HardwareTarget],
+    rules: &RerunRules,
+) -> Vec<TimeoutRerun> {
+    let level: HashMap<&str, TaskLevel> = tasks.iter().map(|t| (t.id.as_str(), t.level)).collect();
+    let mut out = Vec::new();
+    for c in all_cfgs {
+        if held_models.contains(&c.model_id)
+            || !(enabled.is_empty() || enabled.contains(&c.device))
+            || matches!(
+                c.status,
+                ConfigStatus::Error | ConfigStatus::Skipped | ConfigStatus::Dropped
+            )
+        {
+            continue;
+        }
+        let stale: Vec<&RunRecord> = runs
+            .iter()
+            .filter(|r| {
+                r.config_id == c.id
+                    && r.status == RunStatus::Timeout
+                    && r.budget_policy.is_none()
+                    && r.passed != Some(true)
+                    && level.contains_key(r.task_id.as_str())
+            })
+            .collect();
+        if stale.is_empty() {
+            continue;
+        }
+        let stale_ids: HashSet<&str> = stale.iter().map(|r| r.id.as_str()).collect();
+        // Finished Stage 2 without reaching Stage 3: pruned, or completed at Stage 2 (below
+        // the gate, or no L3 tasks).
+        let below_gate = c.status == ConfigStatus::Pruned
+            || (c.status == ConfigStatus::Completed && c.stage <= 2);
+        let can_flip = match c.status {
+            _ if below_gate => {
+                let best: Vec<RunRecord> = runs
+                    .iter()
+                    .map(|r| {
+                        let mut r = r.clone();
+                        if stale_ids.contains(r.id.as_str()) {
+                            r.passed = Some(true);
+                        }
+                        r
+                    })
+                    .collect();
+                let scores = stage2_scores(all_cfgs, tasks, &best);
+                let (rank, score, leader) = stage2_standing(&c.id, &scores);
+                stage2_qualifies(rank, score, leader, rules.top_k, rules.margin)
+            }
+            ConfigStatus::Disqualified => {
+                let l1: Vec<&TaskRecord> =
+                    tasks.iter().filter(|t| t.level == TaskLevel::L1).collect();
+                let mine: Vec<&RunRecord> = runs
+                    .iter()
+                    .filter(|r| r.config_id == c.id && r.status.is_finished())
+                    .filter(|r| level.get(r.task_id.as_str()) == Some(&TaskLevel::L1))
+                    .collect();
+                let real_fails = mine
+                    .iter()
+                    .filter(|r| r.passed != Some(true) && !stale_ids.contains(r.id.as_str()))
+                    .count() as u32;
+                let possible_passes = l1.len() as u32 - real_fails;
+                real_fails < rules.l1_fail_fast
+                    && (l1.is_empty()
+                        || f64::from(possible_passes) / l1.len() as f64 >= rules.l1_min_pass_rate)
+            }
+            _ => true,
+        };
+        if !can_flip {
+            continue;
+        }
+        let lowest = stale
+            .iter()
+            .filter_map(|r| level.get(r.task_id.as_str()).copied())
+            .min_by_key(|l| match l {
+                TaskLevel::L1 => 1,
+                TaskLevel::L2 => 2,
+                TaskLevel::L3 => 3,
+            })
+            .unwrap_or(TaskLevel::L3);
+        let (reopen_status, reopen_stage) = match lowest {
+            TaskLevel::L1 => (ConfigStatus::Queued, 1),
+            TaskLevel::L2 => (ConfigStatus::PassedL1, 2),
+            TaskLevel::L3 => (ConfigStatus::PassedL2, 3),
+        };
+        // A config still in progress at that stage or further back stays as it is.
+        let in_progress = c.status.is_runnable()
+            || matches!(c.status, ConfigStatus::Running | ConfigStatus::Fetching);
+        let (reopen_status, reopen_stage) = if in_progress && active_stage(c) <= reopen_stage {
+            (c.status, c.stage)
+        } else {
+            (reopen_status, reopen_stage)
+        };
+        out.push(TimeoutRerun {
+            config_id: c.id.clone(),
+            model_id: c.model_id.clone(),
+            run_ids: stale.iter().map(|r| r.id.clone()).collect(),
+            reopen_status,
+            reopen_stage,
+        });
+    }
+    out
+}
+
+/// Re-run failed runs that timed out under the old wall clock where the outcome could change
+/// (see [`timed_out_reruns`]): archive them as superseded and re-open their configs. Run at
+/// startup after suite sync and retro-promotion. Idempotent: re-runs record the new policy.
+pub async fn rerun_old_clock_timeouts(
+    db: &crate::db::Db,
+    cfg: &ms_core::config::MsConfig,
+) -> Result<usize> {
+    let (models, all_cfgs, tasks, runs) = db
+        .read(|conn| {
+            Ok((
+                db_ro::list_models(conn)?,
+                db_ro::list_configs(conn)?,
+                db_ro::list_tasks(conn)?,
+                db_ro::list_runs(
+                    conn,
+                    &RunsQuery {
+                        model_id: None,
+                        config_id: None,
+                        status: None,
+                        level: None,
+                        limit: None,
+                    },
+                )?,
+            ))
+        })
+        .await?;
+    let held_models: std::collections::HashSet<String> = models
+        .iter()
+        .filter(|m| !matches!(m.status, ModelStatus::Completed | ModelStatus::Active))
+        .map(|m| m.id.clone())
+        .collect();
+    let rules = RerunRules {
+        l1_fail_fast: cfg.l1_fail_fast_failures,
+        l1_min_pass_rate: cfg.l1_min_pass_rate,
+        top_k: cfg.stage2_top_k,
+        margin: cfg.stage2_leader_margin,
+    };
+    let plan = timed_out_reruns(
+        &all_cfgs,
+        &tasks,
+        &runs,
+        &held_models,
+        &cfg.enabled_devices,
+        &rules,
+    );
+    let mut total = 0;
+    for r in &plan {
+        let n = db
+            .supersede_runs(
+                r.run_ids.clone(),
+                "timed out under the old wall clock; re-run on the normalized clock".into(),
+            )
+            .await?;
+        db.update_config_status(
+            r.config_id.clone(),
+            r.reopen_status,
+            Some(r.reopen_stage),
+            None,
+        )
+        .await?;
+        db.update_model_status(r.model_id.clone(), ModelStatus::Active, None)
+            .await?;
+        info!(
+            config_id = %r.config_id,
+            runs = n,
+            stage = r.reopen_stage,
+            "re-running runs that timed out under the old wall clock"
+        );
+        total += n;
+    }
+    Ok(total)
+}
+
 /// Re-open Stage-2 finishers for Stage 3 after L3 tasks appear (run once at startup, after
 /// suite sync). Returns the number of configs promoted.
 pub async fn retro_promote_into_stage3(
@@ -2634,6 +2846,193 @@ mod tests {
 
     fn no_holds() -> std::collections::HashSet<String> {
         std::collections::HashSet::new()
+    }
+
+    fn old_timeout(cfg: &str, task: &str) -> RunRecord {
+        let mut r = mk_run(cfg, task, false);
+        r.status = RunStatus::Timeout;
+        r
+    }
+
+    fn rerun_rules() -> RerunRules {
+        RerunRules {
+            l1_fail_fast: 2,
+            l1_min_pass_rate: 0.95,
+            top_k: 1,
+            margin: 0.15,
+        }
+    }
+
+    #[test]
+    fn old_timeouts_rerun_where_the_outcome_can_change() {
+        let tasks = suite(true);
+        // "act": in progress at Stage 3 with an L2 timeout -> back to Stage 2.
+        // "best": leader, all passed. "close": pruned at 3/4 L2 with its only failure a
+        // timeout -> would tie the leader, so re-run. "far": finished Stage 2 below the gate
+        // (Completed@2) at 0/4 with one timeout -> 1/4 at best, can't reach L3, left alone.
+        // "run3": running at Stage 3 with an L3 timeout -> stays Running at Stage 3.
+        let mut cfgs = vec![
+            mk_cfg(
+                "act",
+                "a1",
+                HardwareTarget::GpuNvidia,
+                3,
+                ConfigStatus::PassedL2,
+                100,
+            ),
+            mk_cfg(
+                "best",
+                "a2",
+                HardwareTarget::GpuNvidia,
+                3,
+                ConfigStatus::PassedL2,
+                100,
+            ),
+            mk_cfg(
+                "close",
+                "a3",
+                HardwareTarget::GpuNvidia,
+                2,
+                ConfigStatus::Pruned,
+                100,
+            ),
+            mk_cfg(
+                "far",
+                "a4",
+                HardwareTarget::GpuNvidia,
+                2,
+                ConfigStatus::Completed,
+                100,
+            ),
+            mk_cfg(
+                "run3",
+                "a5",
+                HardwareTarget::GpuNvidia,
+                3,
+                ConfigStatus::Running,
+                100,
+            ),
+        ];
+        let mut runs = runs_for("best", 4);
+        runs.extend(runs_for("act", 3));
+        runs.retain(|r| !(r.config_id == "act" && r.task_id == "B03"));
+        runs.push(old_timeout("act", "B03"));
+        runs.extend(runs_for("close", 3));
+        runs.retain(|r| !(r.config_id == "close" && r.task_id == "B03"));
+        runs.push(old_timeout("close", "B03"));
+        runs.extend(runs_for("far", 0));
+        runs.retain(|r| !(r.config_id == "far" && r.task_id == "B03"));
+        runs.push(old_timeout("far", "B03"));
+        runs.extend(runs_for("run3", 4));
+        runs.push(old_timeout("run3", "C01"));
+        // A timeout under the new clock, and an old timeout that still passed: not re-run.
+        let mut new_clock = old_timeout("best", "C01");
+        new_clock.budget_policy = Some("normalized-v1".into());
+        runs.push(new_clock);
+        let mut passed_anyway = old_timeout("best", "B03");
+        passed_anyway.passed = Some(true);
+        runs.retain(|r| !(r.config_id == "best" && r.task_id == "B03"));
+        runs.push(passed_anyway);
+
+        let mut got = timed_out_reruns(&cfgs, &tasks, &runs, &no_holds(), &[], &rerun_rules());
+        got.sort_by(|a, b| a.config_id.cmp(&b.config_id));
+        let summary: Vec<(&str, usize, ConfigStatus, u32)> = got
+            .iter()
+            .map(|r| {
+                (
+                    r.config_id.as_str(),
+                    r.run_ids.len(),
+                    r.reopen_status,
+                    r.reopen_stage,
+                )
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                ("act", 1, ConfigStatus::PassedL1, 2),
+                ("close", 1, ConfigStatus::PassedL1, 2),
+                ("run3", 1, ConfigStatus::Running, 3),
+            ]
+        );
+
+        // Held models and disabled devices are left for later.
+        let held: std::collections::HashSet<String> = ["m".to_string()].into();
+        assert!(timed_out_reruns(&cfgs, &tasks, &runs, &held, &[], &rerun_rules()).is_empty());
+        cfgs.iter_mut().for_each(|c| c.device = HardwareTarget::Cpu);
+        assert!(
+            timed_out_reruns(
+                &cfgs,
+                &tasks,
+                &runs,
+                &no_holds(),
+                &[HardwareTarget::GpuNvidia],
+                &rerun_rules()
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn disqualified_at_l1_reruns_only_if_it_could_clear_the_gate() {
+        let tasks: Vec<TaskRecord> = (0..4)
+            .map(|i| mk_task(&format!("A0{i}"), TaskLevel::L1))
+            .collect();
+        let cfgs = vec![
+            mk_cfg(
+                "dq_timeout",
+                "a1",
+                HardwareTarget::GpuNvidia,
+                1,
+                ConfigStatus::Disqualified,
+                100,
+            ),
+            mk_cfg(
+                "dq_real",
+                "a2",
+                HardwareTarget::GpuNvidia,
+                1,
+                ConfigStatus::Disqualified,
+                100,
+            ),
+        ];
+        // dq_timeout: fail-fast after one real fail and one timeout; best case 1 fail -> under
+        // the fail-fast limit, and 3/4 still below 95%... so it can't clear the gate either.
+        // dq_real2 below has both failures as timeouts -> 4/4 possible -> re-run from L1.
+        let runs = vec![
+            mk_run("dq_timeout", "A00", true),
+            mk_run("dq_timeout", "A01", false),
+            old_timeout("dq_timeout", "A02"),
+            mk_run("dq_real", "A00", false),
+            mk_run("dq_real", "A01", false),
+        ];
+        assert!(
+            timed_out_reruns(&cfgs, &tasks, &runs, &no_holds(), &[], &rerun_rules()).is_empty()
+        );
+
+        let cfgs2 = vec![mk_cfg(
+            "dq2",
+            "a3",
+            HardwareTarget::GpuNvidia,
+            1,
+            ConfigStatus::Disqualified,
+            100,
+        )];
+        let runs2 = vec![
+            mk_run("dq2", "A00", true),
+            old_timeout("dq2", "A01"),
+            old_timeout("dq2", "A02"),
+        ];
+        let got = timed_out_reruns(&cfgs2, &tasks, &runs2, &no_holds(), &[], &rerun_rules());
+        assert_eq!(got.len(), 1);
+        assert_eq!(
+            (
+                got[0].run_ids.len(),
+                got[0].reopen_status,
+                got[0].reopen_stage
+            ),
+            (2, ConfigStatus::Queued, 1)
+        );
     }
 
     #[test]
