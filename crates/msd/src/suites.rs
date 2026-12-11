@@ -298,9 +298,48 @@ fn path_component(s: &str) -> String {
     }
 }
 
-/// Fixtures are copied (snapshots, sandbox workspaces) with symlinks preserved, so a link
-/// that points outside the fixture would dangle there, or worse, resolve to a host file.
+/// Fixtures are copied (snapshots, sandbox workspaces) with symlinks preserved, so every
+/// link must resolve inside the fixture, the same way in the source and in every copy.
+/// Each link is resolved one component at a time from its directory: going above the
+/// fixture root, absolute targets, passing through another symlink (whose own target
+/// would change the meaning of later `..`), and dangling targets are all rejected, so the
+/// lexical walk is exactly the real resolution. `.git` and `target` are skipped, as the
+/// copy skips them.
 fn reject_escaping_symlinks(root: &Path) -> Result<()> {
+    fn check_link(root: &Path, link: &Path) -> Result<()> {
+        let target = fs::read_link(link)?;
+        let show = || {
+            format!(
+                "symlink {} -> {}",
+                link.strip_prefix(root).unwrap_or(link).display(),
+                target.display()
+            )
+        };
+        anyhow::ensure!(!target.is_absolute(), "{} is absolute", show());
+        let mut cur = link.parent().context("link has a parent")?.to_path_buf();
+        let comps: Vec<_> = target.components().collect();
+        for (i, c) in comps.iter().enumerate() {
+            match c {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    anyhow::ensure!(cur != root, "{} points outside the fixture", show());
+                    cur.pop();
+                }
+                std::path::Component::Normal(n) => {
+                    cur.push(n);
+                    let meta = fs::symlink_metadata(&cur)
+                        .map_err(|_| anyhow::anyhow!("{} is dangling", show()))?;
+                    anyhow::ensure!(
+                        i + 1 == comps.len() || !meta.file_type().is_symlink(),
+                        "{} passes through another symlink",
+                        show()
+                    );
+                }
+                _ => anyhow::bail!("{} has an unsupported target", show()),
+            }
+        }
+        Ok(())
+    }
     fn walk(root: &Path, dir: &Path) -> Result<()> {
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
@@ -311,29 +350,7 @@ fn reject_escaping_symlinks(root: &Path) -> Result<()> {
                     walk(root, &p)?;
                 }
             } else if ty.is_symlink() {
-                let target = fs::read_link(&p)?;
-                let rel_dir = p
-                    .parent()
-                    .and_then(|d| d.strip_prefix(root).ok())
-                    .unwrap_or(Path::new(""));
-                let mut depth: i64 = rel_dir.components().count() as i64;
-                let mut escapes = target.is_absolute();
-                for c in target.components() {
-                    match c {
-                        std::path::Component::ParentDir => depth -= 1,
-                        std::path::Component::Normal(_) => depth += 1,
-                        _ => {}
-                    }
-                    if depth < 0 {
-                        escapes = true;
-                    }
-                }
-                anyhow::ensure!(
-                    !escapes,
-                    "symlink {} -> {} points outside the fixture",
-                    p.strip_prefix(root).unwrap_or(&p).display(),
-                    target.display()
-                );
+                check_link(root, &p)?;
             }
         }
         Ok(())
@@ -795,6 +812,34 @@ mod tests {
             .map(|t| t.id)
             .collect();
         assert_eq!(ids, vec!["OK".to_string()]);
+    }
+
+    #[test]
+    fn chained_and_dangling_symlinks_are_rejected() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fx = write_fixture(&tmp.path().join("suites"), "T1", "p");
+        // Each link looks fine on its own text, but `dir/up` is the fixture root, so
+        // `dir/up/..` is the parent of the fixture.
+        fs::create_dir_all(fx.join("repo/dir")).unwrap();
+        std::os::unix::fs::symlink("..", fx.join("repo/dir/up")).unwrap();
+        assert!(
+            reject_escaping_symlinks(&fx).is_ok(),
+            "dir/up -> .. stays inside"
+        );
+        std::os::unix::fs::symlink("dir/up/../..", fx.join("repo/esc")).unwrap();
+        assert!(
+            reject_escaping_symlinks(&fx).is_err(),
+            "chained link escapes"
+        );
+        fs::remove_file(fx.join("repo/esc")).unwrap();
+        std::os::unix::fs::symlink("no-such-file", fx.join("repo/dangling")).unwrap();
+        assert!(
+            reject_escaping_symlinks(&fx).is_err(),
+            "dangling link cannot be checked"
+        );
+        fs::remove_file(fx.join("repo/dangling")).unwrap();
+        std::os::unix::fs::symlink("dir/../lib.rs", fx.join("repo/ok")).unwrap();
+        assert!(reject_escaping_symlinks(&fx).is_ok());
     }
 
     #[tokio::test]
