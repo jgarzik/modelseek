@@ -2,7 +2,7 @@ Implement a general-purpose fixed-buffer memory allocator in `src/slab.c` (and `
 
 ### Constraints & Specification
 - **NO `malloc`, `calloc`, `realloc`, or `free`** may be called anywhere in `src/slab.c`! All allocator state and metadata must live inside the caller-provided buffer `[buf, buf + buf_size)`.
-- `src/slab.c` may call only these library functions: `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `abort` and `assert`. It must not define constructors or destructors (`__attribute__((constructor))`/`destructor`), IFUNCs, or issue raw system calls (inline `syscall`), and the only global symbols it may define are the `slab_*` API. The grader rejects anything else.
+- `src/slab.c` may call only these library functions: `memcpy`, `memmove`, `memset`, `memcmp`, `strlen`, `abort` and `assert`. Compiler builtins such as `__builtin_popcountll` and `__int128` arithmetic are fine. It must not use inline assembly (`asm`/`__asm__`), `section` attributes, constructors or destructors (`__attribute__((constructor))`/`destructor`) or IFUNCs, and the only global symbols it may define are the `slab_*` API. The grader rejects anything else.
 - Must compile cleanly with `gcc -Wall -Wextra -Werror -std=c11 -O2`.
 - Functions in `include/slab.h`:
   - `int slab_init(slab_pool_t *pool, void *buf, size_t buf_size);`
