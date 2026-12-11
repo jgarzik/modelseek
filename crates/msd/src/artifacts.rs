@@ -1054,6 +1054,155 @@ fn sha256_file(path: &Path) -> Result<String> {
     Ok(hex::encode(hasher.finalize()))
 }
 
+/// Expected SHA-256 per file of an artifact (repo path -> lower-case hex), from Hugging Face's
+/// file list at the pinned commit. Saved next to the weights so later checks (and a future
+/// non-HF source) need no network.
+const MANIFEST_FILE: &str = ".sha256-manifest.json";
+/// Written only after every file of the artifact matched its manifest hash.
+const VERIFIED_MARKER: &str = ".verified";
+
+fn artifact_files(art: &ArtifactRecord) -> Vec<String> {
+    if art.shard_files.is_empty() {
+        vec![art.filename.clone()]
+    } else {
+        art.shard_files.clone()
+    }
+}
+
+fn file_basename(rel_file: &str) -> &str {
+    Path::new(rel_file)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or(rel_file)
+}
+
+/// The expected SHA-256 of every file in `files`, from an HF tree listing. Fails closed: a file
+/// that is missing from the listing or has no 64-hex LFS SHA-256 is an error, never "skip".
+fn expected_sha256_manifest(
+    tree: Vec<HfTreeEntry>,
+    files: &[String],
+) -> Result<HashMap<String, String>> {
+    let by_path: HashMap<String, Option<String>> = tree
+        .into_iter()
+        .map(|e| (e.path, e.lfs.map(|l| l.oid)))
+        .collect();
+    let mut out = HashMap::new();
+    for f in files {
+        match by_path.get(f) {
+            Some(Some(oid)) if oid.len() == 64 && oid.bytes().all(|b| b.is_ascii_hexdigit()) => {
+                out.insert(f.clone(), oid.to_ascii_lowercase());
+            }
+            _ => bail!(
+                "no SHA-256 for {f} in the Hugging Face file list; refusing to use it unverified"
+            ),
+        }
+    }
+    Ok(out)
+}
+
+/// The artifact's saved manifest, or a fresh one from Hugging Face (saved for next time).
+async fn load_or_fetch_manifest(
+    st: &Arc<DaemonState>,
+    art: &ArtifactRecord,
+    files: &[String],
+) -> Result<HashMap<String, String>> {
+    let art_dir = st.cfg.models_cache_dir().join(&art.id);
+    let path = art_dir.join(MANIFEST_FILE);
+    if let Ok(raw) = fs::read(&path)
+        && let Ok(saved) = serde_json::from_slice::<HashMap<String, String>>(&raw)
+        && files.iter().all(|f| saved.contains_key(f))
+    {
+        return Ok(saved);
+    }
+    let (client, token) = build_hf_client(&st.cfg)?;
+    let url = format!(
+        "https://huggingface.co/api/models/{}/tree/{}?recursive=1",
+        art.hf_repo, art.hf_commit_sha
+    );
+    let resp = apply_auth(client.get(&url), &token).send().await?;
+    if !resp.status().is_success() {
+        bail!(
+            "HF file list for {} returned {}",
+            art.hf_repo,
+            resp.status()
+        );
+    }
+    let manifest = expected_sha256_manifest(resp.json().await?, files)?;
+    fs::create_dir_all(&art_dir)?;
+    let tmp = art_dir.join(format!("{MANIFEST_FILE}.tmp"));
+    fs::write(&tmp, serde_json::to_vec_pretty(&manifest)?)?;
+    fs::rename(&tmp, &path)?;
+    Ok(manifest)
+}
+
+/// Whole-artifact check after download: hash every file (all shards, not just the first) and
+/// compare with `expected`. Any mismatch or missing file rejects the artifact; mismatched files
+/// are deleted so the next attempt fetches them again. On success writes [`VERIFIED_MARKER`]
+/// and returns the primary (first) file's SHA-256.
+fn verify_artifact_envelope(
+    dir: &Path,
+    files: &[String],
+    expected: &HashMap<String, String>,
+) -> Result<String> {
+    let _ = fs::remove_file(dir.join(VERIFIED_MARKER));
+    let mut bad = Vec::new();
+    let mut primary = None;
+    for f in files {
+        let path = dir.join(file_basename(f));
+        let want = expected
+            .get(f)
+            .ok_or_else(|| anyhow::anyhow!("no expected SHA-256 for {f}"))?;
+        if !path.exists() {
+            bad.push(format!("{f}: missing"));
+            continue;
+        }
+        let got = sha256_file(&path)?;
+        if !got.eq_ignore_ascii_case(want) {
+            let _ = fs::remove_file(&path);
+            bad.push(format!("{f}: expected {want}, got {got}"));
+            continue;
+        }
+        primary.get_or_insert(got);
+    }
+    if !bad.is_empty() {
+        bail!("SHA-256 verification failed: {}", bad.join("; "));
+    }
+    fs::write(
+        dir.join(VERIFIED_MARKER),
+        b"all files match the SHA-256 manifest\n",
+    )?;
+    primary.ok_or_else(|| anyhow::anyhow!("artifact has no files"))
+}
+
+/// For an artifact already on disk: true if it is verified (or verifies now). A cached copy
+/// from before whole-artifact checks has no marker and is checked before first use. On
+/// failure the bad files are deleted and `local_path` cleared, so it is downloaded again.
+async fn cached_envelope_ok(st: &Arc<DaemonState>, art: &ArtifactRecord) -> Result<bool> {
+    if art.hf_repo == "local" {
+        return Ok(true); // imported by hand: hashed at import, no upstream manifest
+    }
+    let dir = st.cfg.models_cache_dir().join(&art.id);
+    if dir.join(VERIFIED_MARKER).exists() {
+        return Ok(true);
+    }
+    let files = artifact_files(art);
+    let expected = load_or_fetch_manifest(st, art, &files).await?;
+    info!(artifact_id = %art.id, files = files.len(), "verifying SHA-256 of every cached file");
+    let res =
+        tokio::task::spawn_blocking(move || verify_artifact_envelope(&dir, &files, &expected))
+            .await?;
+    match res {
+        Ok(_) => Ok(true),
+        Err(e) => {
+            warn!(artifact_id = %art.id, error = %e, "cached model failed verification; re-downloading");
+            st.db
+                .set_artifact_local_path(art.id.clone(), None, None, None)
+                .await?;
+            Ok(false)
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DownloadMode {
     /// Active foreground download required by the serial worker right now.
@@ -1109,7 +1258,7 @@ pub async fn ensure_artifact_cached_with_mode(
     // 1. Fast path: already cached on disk (check DB too in case prefetch just finished)
     if let Some(ref lp) = art.local_path {
         let p = PathBuf::from(lp);
-        if p.exists() {
+        if p.exists() && cached_envelope_ok(st, art).await? {
             return Ok(p);
         }
     }
@@ -1121,7 +1270,7 @@ pub async fn ensure_artifact_cached_with_mode(
         && let Some(ref lp) = fresh.local_path
     {
         let p = PathBuf::from(lp);
-        if p.exists() {
+        if p.exists() && cached_envelope_ok(st, &fresh).await? {
             return Ok(p);
         }
     }
@@ -1183,7 +1332,7 @@ pub async fn ensure_artifact_cached_with_mode(
                 && let Some(ref lp) = fresh.local_path
             {
                 let p = PathBuf::from(lp);
-                if p.exists() {
+                if p.exists() && cached_envelope_ok(st, &fresh).await? {
                     return Ok(p);
                 }
             }
@@ -1222,15 +1371,12 @@ async fn run_artifact_download(
     let art_dir = st.cfg.models_cache_dir().join(&art.id);
     fs::create_dir_all(&art_dir)?;
 
-    let files_to_fetch: Vec<String> = if art.shard_files.is_empty() {
-        vec![art.filename.clone()]
-    } else {
-        art.shard_files.clone()
-    };
+    let files_to_fetch = artifact_files(art);
+    // Expected hashes first: an artifact we could not verify is never downloaded.
+    let expected = load_or_fetch_manifest(st, art, &files_to_fetch).await?;
 
     let (client, token) = build_hf_client(&st.cfg)?;
     let mut primary_local: Option<PathBuf> = None;
-    let mut primary_sha: Option<String> = None;
     let mut cumulative_done: u64 = 0;
 
     for rel_file in &files_to_fetch {
@@ -1296,27 +1442,6 @@ async fn run_artifact_download(
                 cumulative_done += fetched;
             }
 
-            // Verify SHA-256 against pinned LFS OID for primary single-file artifact
-            if rel_file == &art.filename {
-                let p_hash = part_path.clone();
-                let computed_sha =
-                    tokio::task::spawn_blocking(move || sha256_file(&p_hash)).await??;
-                if let Some(ref expected_oid) = art.sha256
-                    && expected_oid.len() == 64
-                    && !expected_oid.eq_ignore_ascii_case(&computed_sha)
-                {
-                    let _ = fs::remove_file(&part_path);
-                    let _ = fs::remove_file(&done_path);
-                    bail!(
-                        "SHA-256 mismatch for {}: expected {}, got {}",
-                        rel_file,
-                        expected_oid,
-                        computed_sha
-                    );
-                }
-                primary_sha = Some(computed_sha);
-            }
-
             let _ = fs::remove_file(&done_path);
             fs::rename(&part_path, &final_path)?;
         } else if let Ok(m) = fs::metadata(&final_path) {
@@ -1329,6 +1454,15 @@ async fn run_artifact_download(
     }
 
     let local = primary_local.ok_or_else(|| anyhow::anyhow!("no files fetched for artifact"))?;
+    info!(artifact_id = %art.id, files = files_to_fetch.len(), "verifying SHA-256 of every downloaded file");
+    let primary_sha = {
+        let dir = art_dir.clone();
+        let files = files_to_fetch.clone();
+        Some(
+            tokio::task::spawn_blocking(move || verify_artifact_envelope(&dir, &files, &expected))
+                .await??,
+        )
+    };
     st.db
         .set_artifact_local_path(
             art.id.clone(),
@@ -3045,6 +3179,146 @@ mod tests {
             finished.exists(),
             "finished weights are the reaper's business"
         );
+    }
+
+    fn sha_hex(data: &[u8]) -> String {
+        hex::encode(Sha256::digest(data))
+    }
+
+    #[test]
+    fn manifest_requires_a_sha256_for_every_file() {
+        let good = "a".repeat(64);
+        let tree = |second_lfs: Option<&str>| {
+            vec![
+                HfTreeEntry {
+                    path: "Q8/m-00001-of-00002.gguf".into(),
+                    size: 1,
+                    lfs: Some(HfLfsInfo {
+                        oid: good.clone(),
+                        size: 1,
+                    }),
+                },
+                HfTreeEntry {
+                    path: "Q8/m-00002-of-00002.gguf".into(),
+                    size: 1,
+                    lfs: second_lfs.map(|o| HfLfsInfo {
+                        oid: o.into(),
+                        size: 1,
+                    }),
+                },
+                HfTreeEntry {
+                    path: "README.md".into(),
+                    size: 1,
+                    lfs: None,
+                },
+            ]
+        };
+        let files = vec![
+            "Q8/m-00001-of-00002.gguf".to_string(),
+            "Q8/m-00002-of-00002.gguf".to_string(),
+        ];
+        // No hash, a short hash, or a file absent from the tree: refuse (fail closed).
+        assert!(expected_sha256_manifest(tree(None), &files).is_err());
+        assert!(expected_sha256_manifest(tree(Some("abc")), &files).is_err());
+        let mut missing = files.clone();
+        missing.push("Q8/extra.gguf".into());
+        assert!(expected_sha256_manifest(tree(Some(&good)), &missing).is_err());
+        let m = expected_sha256_manifest(tree(Some(&good.to_uppercase())), &files).unwrap();
+        assert_eq!(m.len(), 2);
+        assert_eq!(m["Q8/m-00002-of-00002.gguf"], good, "stored lower-case");
+    }
+
+    #[test]
+    fn envelope_check_covers_every_shard_and_deletes_bad_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = vec![
+            "Q8/m-00001-of-00002.gguf".to_string(),
+            "Q8/m-00002-of-00002.gguf".to_string(),
+        ];
+        fs::write(dir.path().join("m-00001-of-00002.gguf"), b"shard one").unwrap();
+        fs::write(
+            dir.path().join("m-00002-of-00002.gguf"),
+            b"shard two, tampered",
+        )
+        .unwrap();
+        let mut expected = HashMap::new();
+        expected.insert(files[0].clone(), sha_hex(b"shard one"));
+        expected.insert(files[1].clone(), sha_hex(b"shard two"));
+
+        // The second (non-primary) shard is wrong: the whole artifact is rejected.
+        let err = verify_artifact_envelope(dir.path(), &files, &expected).unwrap_err();
+        assert!(err.to_string().contains("m-00002-of-00002.gguf"), "{err}");
+        assert!(
+            !dir.path().join("m-00002-of-00002.gguf").exists(),
+            "bad shard deleted"
+        );
+        assert!(
+            dir.path().join("m-00001-of-00002.gguf").exists(),
+            "good shard kept"
+        );
+        assert!(!dir.path().join(VERIFIED_MARKER).exists());
+
+        // Re-fetched correctly: accepted, marker written, primary hash returned.
+        fs::write(dir.path().join("m-00002-of-00002.gguf"), b"shard two").unwrap();
+        let primary = verify_artifact_envelope(dir.path(), &files, &expected).unwrap();
+        assert_eq!(primary, sha_hex(b"shard one"));
+        assert!(dir.path().join(VERIFIED_MARKER).exists());
+
+        // A missing file fails too.
+        fs::remove_file(dir.path().join("m-00001-of-00002.gguf")).unwrap();
+        assert!(verify_artifact_envelope(dir.path(), &files, &expected).is_err());
+    }
+
+    #[tokio::test]
+    async fn cached_artifact_without_marker_is_verified_before_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = download_test_state(dir.path());
+        let mut art = download_test_artifact(4);
+        let art_dir = st.cfg.models_cache_dir().join(&art.id);
+        fs::create_dir_all(&art_dir).unwrap();
+        let weights = art_dir.join("model.gguf");
+        fs::write(&weights, b"evil").unwrap();
+        art.local_path = Some(weights.to_string_lossy().into_owned());
+        st.db
+            .upsert_model(ms_core::types::ModelRecord {
+                id: "org/test".into(),
+                display_name: "t".into(),
+                source_spec: "org/test".into(),
+                priority: 100,
+                status: ms_core::types::ModelStatus::Active,
+                error_message: None,
+                added_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .await
+            .unwrap();
+        st.db.upsert_artifact(art.clone()).await.unwrap();
+        // Manifest saved at an earlier download says the file should be "good".
+        let manifest = HashMap::from([("model.gguf".to_string(), sha_hex(b"good"))]);
+        fs::write(
+            art_dir.join(MANIFEST_FILE),
+            serde_json::to_vec(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        assert!(
+            !cached_envelope_ok(&st, &art).await.unwrap(),
+            "tampered cache rejected"
+        );
+        assert!(!weights.exists());
+        let fresh = st
+            .db
+            .read({
+                let id = art.id.clone();
+                move |c| db_ro::get_artifact(c, &id)
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(fresh.local_path, None, "artifact must be re-downloaded");
+
+        fs::write(&weights, b"good").unwrap();
+        assert!(cached_envelope_ok(&st, &art).await.unwrap());
+        assert!(art_dir.join(VERIFIED_MARKER).exists());
     }
 
     #[tokio::test]
