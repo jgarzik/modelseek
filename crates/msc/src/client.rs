@@ -293,15 +293,50 @@ mod binary_check_tests {
     use super::*;
     use std::process::{Child, Command};
 
-    /// Run a copy of /bin/sleep as `<dir>/msd`, like a daemon started from target/release.
+    const FAKE_DAEMON_ENV: &str = "MSC_TEST_FAKE_DAEMON";
+
+    /// Not a real test: the body of the fake daemon. Run directly it returns at once; run as
+    /// a fake daemon (env var set) it stays alive until killed.
+    #[test]
+    fn fake_daemon_main() {
+        if std::env::var_os(FAKE_DAEMON_ENV).is_some() {
+            std::thread::sleep(Duration::from_secs(60));
+        }
+    }
+
+    /// A binary that keeps running under any name. A copy of /bin/sleep does not: on
+    /// multi-call coreutils (uutils on Ubuntu 26.04, busybox) a copy named `msd` exits
+    /// at once ("unknown utility"), so use a copy of this test binary instead.
+    fn copy_fake_daemon_binary(to: &Path) {
+        fs::copy(std::env::current_exe().unwrap(), to).unwrap();
+    }
+
+    /// Run the fake daemon as `<dir>/msd`, like a daemon started from target/release.
     fn spawn_fake_daemon(dir: &Path) -> (PathBuf, Child) {
         let bin = dir.join("msd");
-        fs::copy("/bin/sleep", &bin).unwrap();
+        copy_fake_daemon_binary(&bin);
         // A concurrent test's fork can briefly hold our just-written file open for
         // writing (until its exec closes it), which makes exec fail with ETXTBSY.
         for _ in 0..50 {
-            match Command::new(&bin).arg("30").spawn() {
-                Ok(child) => return (bin, child),
+            let spawned = Command::new(&bin)
+                .args([
+                    "--exact",
+                    "client::binary_check_tests::fake_daemon_main",
+                    "--quiet",
+                ])
+                .env(FAKE_DAEMON_ENV, "1")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn();
+            match spawned {
+                Ok(mut child) => {
+                    std::thread::sleep(Duration::from_millis(100));
+                    assert!(
+                        child.try_wait().unwrap().is_none(),
+                        "fake daemon exited at once; it must stay alive for the test"
+                    );
+                    return (bin, child);
+                }
                 Err(e) if e.raw_os_error() == Some(nix::libc::ETXTBSY) => {
                     std::thread::sleep(Duration::from_millis(20));
                 }
@@ -314,7 +349,7 @@ mod binary_check_tests {
     /// Replace the binary the way cargo does: a new file renamed over the old path.
     fn replace_binary(bin: &Path) {
         let tmp = bin.with_extension("new");
-        fs::copy("/bin/sleep", &tmp).unwrap();
+        copy_fake_daemon_binary(&tmp);
         fs::rename(&tmp, bin).unwrap();
     }
 
@@ -345,7 +380,7 @@ mod binary_check_tests {
         let (_bin, mut child) = spawn_fake_daemon(dir.path());
         let other = tempfile::tempdir().unwrap();
         let other_bin = other.path().join("msd");
-        fs::copy("/bin/sleep", &other_bin).unwrap();
+        copy_fake_daemon_binary(&other_bin);
         let got = compare_daemon_binary(child.id(), &other_bin);
         child.kill().unwrap();
         child.wait().unwrap();
@@ -356,7 +391,7 @@ mod binary_check_tests {
     fn unknown_pid_is_unknown() {
         let dir = tempfile::tempdir().unwrap();
         let bin = dir.path().join("msd");
-        fs::copy("/bin/sleep", &bin).unwrap();
+        copy_fake_daemon_binary(&bin);
         assert_eq!(
             compare_daemon_binary(u32::MAX - 1, &bin),
             BinaryCheck::Unknown
