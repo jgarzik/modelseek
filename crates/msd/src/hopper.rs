@@ -937,7 +937,7 @@ pub struct RerunRules {
 
 /// Runs of one config to re-run, and where the config goes back to.
 #[derive(Debug, Clone, PartialEq)]
-pub struct TimeoutRerun {
+pub struct RerunPlan {
     pub config_id: String,
     pub model_id: String,
     pub run_ids: Vec<String>,
@@ -965,7 +965,7 @@ pub fn timed_out_reruns(
     held_models: &std::collections::HashSet<String>,
     enabled: &[HardwareTarget],
     rules: &RerunRules,
-) -> Vec<TimeoutRerun> {
+) -> Vec<RerunPlan> {
     let level: HashMap<&str, TaskLevel> = tasks.iter().map(|t| (t.id.as_str(), t.level)).collect();
     let mut out = Vec::new();
     for c in all_cfgs {
@@ -1038,37 +1038,121 @@ pub fn timed_out_reruns(
         if !can_flip {
             continue;
         }
-        let lowest = stale
-            .iter()
-            .filter_map(|r| level.get(r.task_id.as_str()).copied())
-            .min_by_key(|l| match l {
-                TaskLevel::L1 => 1,
-                TaskLevel::L2 => 2,
-                TaskLevel::L3 => 3,
-            })
-            .unwrap_or(TaskLevel::L3);
-        let (reopen_status, reopen_stage) = match lowest {
-            TaskLevel::L1 => (ConfigStatus::Queued, 1),
-            TaskLevel::L2 => (ConfigStatus::PassedL1, 2),
-            TaskLevel::L3 => (ConfigStatus::PassedL2, 3),
-        };
-        // A config still in progress at that stage or further back stays as it is.
-        let in_progress = c.status.is_runnable()
-            || matches!(c.status, ConfigStatus::Running | ConfigStatus::Fetching);
-        let (reopen_status, reopen_stage) = if in_progress && active_stage(c) <= reopen_stage {
-            (c.status, c.stage)
-        } else {
-            (reopen_status, reopen_stage)
-        };
-        out.push(TimeoutRerun {
-            config_id: c.id.clone(),
-            model_id: c.model_id.clone(),
-            run_ids: stale.iter().map(|r| r.id.clone()).collect(),
-            reopen_status,
-            reopen_stage,
-        });
+        out.push(plan_reopen(c, &stale, &level));
     }
     out
+}
+
+/// Plan re-running `runs` of config `c`: the config re-opens at the lowest level among them
+/// (L1: Queued@1, L2: PassedL1@2, L3: PassedL2@3), so the normal stage machine re-runs them
+/// and re-applies its gates. A config still in progress at that stage or further back keeps
+/// its status.
+fn plan_reopen(
+    c: &ConfigRecord,
+    runs: &[&RunRecord],
+    level: &HashMap<&str, TaskLevel>,
+) -> RerunPlan {
+    let lowest = runs
+        .iter()
+        .filter_map(|r| level.get(r.task_id.as_str()).copied())
+        .min_by_key(|l| match l {
+            TaskLevel::L1 => 1,
+            TaskLevel::L2 => 2,
+            TaskLevel::L3 => 3,
+        })
+        .unwrap_or(TaskLevel::L3);
+    let (reopen_status, reopen_stage) = match lowest {
+        TaskLevel::L1 => (ConfigStatus::Queued, 1),
+        TaskLevel::L2 => (ConfigStatus::PassedL1, 2),
+        TaskLevel::L3 => (ConfigStatus::PassedL2, 3),
+    };
+    let in_progress = c.status.is_runnable()
+        || matches!(c.status, ConfigStatus::Running | ConfigStatus::Fetching);
+    let (reopen_status, reopen_stage) = if in_progress && active_stage(c) <= reopen_stage {
+        (c.status, c.stage)
+    } else {
+        (reopen_status, reopen_stage)
+    };
+    RerunPlan {
+        config_id: c.id.clone(),
+        model_id: c.model_id.clone(),
+        run_ids: runs.iter().map(|r| r.id.clone()).collect(),
+        reopen_status,
+        reopen_stage,
+    }
+}
+
+/// Finished runs that did not pass (fails, timeouts, loop aborts, errors, cancels), at
+/// `level` (all levels if None) and of `model_id` (all if None), planned for re-running: the
+/// user's "re-run failed tests" (`msc rerun`). Skipped like the timeout re-runs: held models,
+/// configs on devices outside `enabled` (empty = all), and errored, skipped or dropped configs.
+pub fn failed_run_reruns(
+    all_cfgs: &[ConfigRecord],
+    tasks: &[TaskRecord],
+    runs: &[RunRecord],
+    level_filter: Option<TaskLevel>,
+    model_id: Option<&str>,
+    held_models: &std::collections::HashSet<String>,
+    enabled: &[HardwareTarget],
+) -> Vec<RerunPlan> {
+    let level: HashMap<&str, TaskLevel> = tasks.iter().map(|t| (t.id.as_str(), t.level)).collect();
+    let mut out = Vec::new();
+    for c in all_cfgs {
+        if model_id.is_some_and(|m| m != c.model_id)
+            || held_models.contains(&c.model_id)
+            || !(enabled.is_empty() || enabled.contains(&c.device))
+            || matches!(
+                c.status,
+                ConfigStatus::Error | ConfigStatus::Skipped | ConfigStatus::Dropped
+            )
+        {
+            continue;
+        }
+        let failed: Vec<&RunRecord> = runs
+            .iter()
+            .filter(|r| {
+                r.config_id == c.id
+                    && r.status.is_finished()
+                    && r.passed != Some(true)
+                    && level
+                        .get(r.task_id.as_str())
+                        .is_some_and(|l| level_filter.is_none_or(|f| f == *l))
+            })
+            .collect();
+        if !failed.is_empty() {
+            out.push(plan_reopen(c, &failed, &level));
+        }
+    }
+    out
+}
+
+/// Archive each plan's runs as superseded (with `reason`) and re-open its config, one
+/// transaction per config. Returns how many runs were archived.
+pub async fn apply_reruns(db: &crate::db::Db, plan: &[RerunPlan], reason: &str) -> Result<usize> {
+    let mut total = 0;
+    for r in plan {
+        let n = db
+            .supersede_runs(
+                r.run_ids.clone(),
+                reason.to_string(),
+                Some(crate::db::Reopen {
+                    config_id: r.config_id.clone(),
+                    model_id: r.model_id.clone(),
+                    status: r.reopen_status,
+                    stage: r.reopen_stage,
+                }),
+            )
+            .await?;
+        info!(
+            config_id = %r.config_id,
+            runs = n,
+            stage = r.reopen_stage,
+            reason,
+            "re-running runs"
+        );
+        total += n;
+    }
+    Ok(total)
 }
 
 /// Re-run failed runs that timed out under an older time rule where the outcome could change
@@ -1116,32 +1200,15 @@ pub async fn rerun_old_clock_timeouts(
         &cfg.enabled_devices,
         &rules,
     );
-    let mut total = 0;
-    for r in &plan {
-        let n = db
-            .supersede_runs(
-                r.run_ids.clone(),
-                format!(
-                    "timed out under an older time rule; re-run under {}",
-                    crate::budget::POLICY
-                ),
-                Some(crate::db::Reopen {
-                    config_id: r.config_id.clone(),
-                    model_id: r.model_id.clone(),
-                    status: r.reopen_status,
-                    stage: r.reopen_stage,
-                }),
-            )
-            .await?;
-        info!(
-            config_id = %r.config_id,
-            runs = n,
-            stage = r.reopen_stage,
-            "re-running runs that timed out under an older time rule"
-        );
-        total += n;
-    }
-    Ok(total)
+    apply_reruns(
+        db,
+        &plan,
+        &format!(
+            "timed out under an older time rule; re-run under {}",
+            crate::budget::POLICY
+        ),
+    )
+    .await
 }
 
 /// Re-open Stage-2 finishers for Stage 3 after L3 tasks appear (run once at startup, after
@@ -3024,6 +3091,125 @@ mod tests {
                 &no_holds(),
                 &[HardwareTarget::GpuNvidia],
                 &rerun_rules()
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn rerun_failed_runs_of_a_level() {
+        // "re-run all failed L3 tests for all models": every finished, not-passed run of the
+        // level is planned (fails, timeouts, loop aborts, cancels), passes and other levels are
+        // not; finished configs re-open at that stage, one still running keeps its status.
+        let mut tasks = suite(true);
+        tasks.push(mk_task("C02", TaskLevel::L3));
+        let cfgs = vec![
+            mk_cfg(
+                "done",
+                "a1",
+                HardwareTarget::GpuNvidia,
+                3,
+                ConfigStatus::Completed,
+                100,
+            ),
+            mk_cfg(
+                "live",
+                "a2",
+                HardwareTarget::GpuNvidia,
+                3,
+                ConfigStatus::Running,
+                100,
+            ),
+            mk_cfg(
+                "clean",
+                "a3",
+                HardwareTarget::GpuNvidia,
+                3,
+                ConfigStatus::Completed,
+                100,
+            ),
+        ];
+        let mut runs = runs_for("done", 3); // one failed L2 run: not L3, not planned
+        runs.push(mk_run("done", "C01", false));
+        let mut cancelled = mk_run("done", "C02", false);
+        cancelled.status = RunStatus::Cancelled;
+        runs.push(cancelled);
+        runs.extend(runs_for("live", 4));
+        runs.push(mk_run("live", "C01", true));
+        let mut aborted = mk_run("live", "C02", false);
+        aborted.status = RunStatus::LoopAbort;
+        runs.push(aborted);
+        let mut in_flight = mk_run("live", "C03x", false);
+        in_flight.status = RunStatus::Running;
+        runs.push(in_flight);
+        runs.extend(runs_for("clean", 4));
+        runs.push(mk_run("clean", "C01", true));
+
+        let mut got = failed_run_reruns(
+            &cfgs,
+            &tasks,
+            &runs,
+            Some(TaskLevel::L3),
+            None,
+            &no_holds(),
+            &[],
+        );
+        got.sort_by(|a, b| a.config_id.cmp(&b.config_id));
+        let mut ids: Vec<Vec<String>> = got.iter().map(|r| r.run_ids.clone()).collect();
+        ids.iter_mut().for_each(|v| v.sort());
+        assert_eq!(
+            ids,
+            vec![
+                vec!["run-done-C01".to_string(), "run-done-C02".to_string()],
+                vec!["run-live-C02".to_string()],
+            ]
+        );
+        assert_eq!(
+            (got[0].reopen_status, got[0].reopen_stage),
+            (ConfigStatus::PassedL2, 3)
+        );
+        assert_eq!(
+            (got[1].reopen_status, got[1].reopen_stage),
+            (ConfigStatus::Running, 3)
+        );
+
+        // Model filter, held models, disabled devices.
+        let same_model = failed_run_reruns(
+            &cfgs,
+            &tasks,
+            &runs,
+            Some(TaskLevel::L3),
+            Some("m"),
+            &no_holds(),
+            &[],
+        );
+        assert_eq!(same_model.len(), 2, "mk_cfg models are all \"m\"");
+        assert!(
+            failed_run_reruns(
+                &cfgs,
+                &tasks,
+                &runs,
+                Some(TaskLevel::L3),
+                Some("other"),
+                &no_holds(),
+                &[]
+            )
+            .is_empty()
+        );
+        let held: std::collections::HashSet<String> = ["m".to_string()].into();
+        assert!(
+            failed_run_reruns(&cfgs, &tasks, &runs, Some(TaskLevel::L3), None, &held, &[])
+                .is_empty()
+        );
+        assert!(
+            failed_run_reruns(
+                &cfgs,
+                &tasks,
+                &runs,
+                Some(TaskLevel::L3),
+                None,
+                &no_holds(),
+                &[HardwareTarget::Cpu]
             )
             .is_empty()
         );

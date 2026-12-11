@@ -197,6 +197,19 @@ enum Cmd {
         #[command(subcommand)]
         action: SuiteCmd,
     },
+    /// Re-run finished runs that did not pass (fails, timeouts, loop aborts, errors,
+    /// cancels) at one task level: they are archived and their configs re-opened
+    Rerun {
+        /// Task level to re-run (L1, L2 or L3)
+        #[arg(long)]
+        level: TaskLevel,
+        /// Only this model (default: every model)
+        #[arg(long)]
+        model: Option<String>,
+        /// Show what would be re-run without changing anything
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Reclaim cached model weights and old raw run traces
     Gc {
         /// Reclaim unreferenced cached model weights
@@ -426,6 +439,37 @@ async fn switch_if_binary_replaced(client: &MscClient) -> Result<()> {
             Ok(())
         }
     }
+}
+
+/// One line per config to re-run, then a summary.
+fn render_rerun(resp: &ms_core::RerunResponse) -> String {
+    let mut out = String::new();
+    for c in &resp.configs {
+        out.push_str(&format!(
+            "{} ({}): {} run(s) -> {} at stage {}\n",
+            c.model_id,
+            c.config_id,
+            c.run_ids.len(),
+            c.reopen_status.as_str(),
+            c.reopen_stage
+        ));
+    }
+    let planned: usize = resp.configs.iter().map(|c| c.run_ids.len()).sum();
+    out.push_str(&if resp.configs.is_empty() {
+        "Nothing to re-run.\n".to_string()
+    } else if resp.dry_run {
+        format!(
+            "Dry run: {planned} run(s) on {} config(s) would be re-run.\n",
+            resp.configs.len()
+        )
+    } else {
+        format!(
+            "Queued {} run(s) on {} config(s) to run again.\n",
+            resp.runs_requeued,
+            resp.configs.len()
+        )
+    });
+    out
 }
 
 /// Print warnings about daemon lifecycle state that the user should act on.
@@ -1324,6 +1368,24 @@ async fn main() -> Result<()> {
                 }
             }
         },
+        Cmd::Rerun {
+            level,
+            model,
+            dry_run,
+        } => {
+            client.ensure_daemon().await?;
+            let resp: ms_core::RerunResponse = client
+                .post_json(
+                    "/v1/runs/rerun",
+                    &ms_core::RerunRequest {
+                        level: Some(level),
+                        model_id: model,
+                        dry_run,
+                    },
+                )
+                .await?;
+            print!("{}", render_rerun(&resp));
+        }
         Cmd::Gc {
             models,
             force_all_models,
@@ -1514,6 +1576,39 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Err(std::io::ErrorKind::BrokenPipe.into())
         }
+    }
+
+    #[test]
+    fn rerun_report_lists_configs_and_totals() {
+        let plan = ms_core::RerunConfigPlan {
+            config_id: "c1".into(),
+            model_id: "Qwen/Qwen3.6".into(),
+            run_ids: vec!["r1".into(), "r2".into()],
+            reopen_status: ms_core::types::ConfigStatus::PassedL2,
+            reopen_stage: 3,
+        };
+        let dry = ms_core::RerunResponse {
+            dry_run: true,
+            configs: vec![plan.clone()],
+            runs_requeued: 0,
+        };
+        assert_eq!(
+            render_rerun(&dry),
+            "Qwen/Qwen3.6 (c1): 2 run(s) -> passed_l2 at stage 3\n\
+             Dry run: 2 run(s) on 1 config(s) would be re-run.\n"
+        );
+        let done = ms_core::RerunResponse {
+            dry_run: false,
+            configs: vec![plan],
+            runs_requeued: 2,
+        };
+        assert!(render_rerun(&done).ends_with("Queued 2 run(s) on 1 config(s) to run again.\n"));
+        let none = ms_core::RerunResponse {
+            dry_run: false,
+            configs: vec![],
+            runs_requeued: 0,
+        };
+        assert_eq!(render_rerun(&none), "Nothing to re-run.\n");
     }
 
     #[test]
