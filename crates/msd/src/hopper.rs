@@ -819,15 +819,18 @@ fn stage2_qualifies(rank: usize, score: f64, leader: f64, top_k: usize, margin: 
     rank < top_k || (leader - score) <= margin
 }
 
-/// Configs that finished as `Completed` at Stage 2 because no L3 tasks existed then, and
-/// that qualify for Stage 3 now that L3 tasks are registered. Brute-force configs always
-/// qualify; staged configs must pass the normal Stage-2 gate.
+/// Configs to (re-)open for Stage 3 after the L3 task set changed:
+/// - `Completed` at Stage 2 because no L3 tasks existed then, and passing the normal
+///   Stage-2 gate now (brute-force configs always qualify);
+/// - `Completed` at Stage 3 but missing runs for L3 tasks registered since (the L3 suite
+///   grew), so they finish the new tasks instead of being ranked with gaps.
 pub fn stage3_retro_promotions(
     all_cfgs: &[ConfigRecord],
     tasks: &[TaskRecord],
     runs: &[RunRecord],
     top_k: usize,
     margin: f64,
+    stage3_repeats: u32,
 ) -> Vec<String> {
     if !tasks.iter().any(|t| t.level == TaskLevel::L3) {
         return Vec::new();
@@ -835,12 +838,16 @@ pub fn stage3_retro_promotions(
     let scores = stage2_scores(all_cfgs, tasks, runs);
     all_cfgs
         .iter()
-        .filter(|c| c.status == ConfigStatus::Completed && c.stage == 2)
-        .filter(|c| {
-            c.exec_mode == ExecMode::BruteForce || {
-                let (rank, score, leader) = stage2_standing(&c.id, &scores);
-                stage2_qualifies(rank, score, leader, top_k, margin)
+        .filter(|c| c.status == ConfigStatus::Completed)
+        .filter(|c| match c.stage {
+            2 => {
+                c.exec_mode == ExecMode::BruteForce || {
+                    let (rank, score, leader) = stage2_standing(&c.id, &scores);
+                    stage2_qualifies(rank, score, leader, top_k, margin)
+                }
             }
+            3 => next_task_for_config(c, tasks, runs, stage3_repeats).is_some(),
+            _ => false,
         })
         .map(|c| c.id.clone())
         .collect()
@@ -876,6 +883,7 @@ pub async fn retro_promote_into_stage3(
         &runs,
         cfg.stage2_top_k,
         cfg.stage2_leader_margin,
+        cfg.stage3_repeats,
     );
     for id in &ids {
         db.update_config_status(id.clone(), ConfigStatus::PassedL2, Some(3), None)
@@ -884,7 +892,7 @@ pub async fn retro_promote_into_stage3(
             db.update_model_status(c.model_id.clone(), ModelStatus::Active, None)
                 .await?;
         }
-        info!(config_id = %id, "promoted Stage-2 finisher into Stage 3 (L3 tasks now registered)");
+        info!(config_id = %id, "re-opened config for Stage 3 (L3 task set changed)");
     }
     Ok(ids.len())
 }
@@ -2367,9 +2375,9 @@ mod tests {
             100,
         )];
         let runs = runs_for("a", 4);
-        assert!(stage3_retro_promotions(&cfgs, &suite(false), &runs, 3, 0.15).is_empty());
+        assert!(stage3_retro_promotions(&cfgs, &suite(false), &runs, 3, 0.15, 3).is_empty());
         assert_eq!(
-            stage3_retro_promotions(&cfgs, &suite(true), &runs, 3, 0.15),
+            stage3_retro_promotions(&cfgs, &suite(true), &runs, 3, 0.15, 3),
             vec!["a".to_string()]
         );
     }
@@ -2390,7 +2398,7 @@ mod tests {
             ));
             runs.extend(runs_for(id, l2));
         }
-        let mut got = stage3_retro_promotions(&cfgs, &suite(true), &runs, 1, 0.15);
+        let mut got = stage3_retro_promotions(&cfgs, &suite(true), &runs, 1, 0.15, 3);
         got.sort();
         assert_eq!(got, vec!["close".to_string(), "lead".to_string()]);
     }
@@ -2444,8 +2452,42 @@ mod tests {
         runs.extend(runs_for("bf", 0));
         runs.extend(runs_for("pruned", 0));
         runs.extend(runs_for("s3done", 4));
-        let mut got = stage3_retro_promotions(&cfgs, &suite(true), &runs, 1, 0.0);
+        for rep in 0..3 {
+            let mut r = mk_run("s3done", "C01", true);
+            r.repeat_idx = rep;
+            r.id = format!("run-s3done-C01-{rep}");
+            runs.push(r);
+        }
+        let mut got = stage3_retro_promotions(&cfgs, &suite(true), &runs, 1, 0.0, 3);
         got.sort();
         assert_eq!(got, vec!["bf".to_string(), "lead".to_string()]);
+    }
+
+    #[test]
+    fn retro_promotion_reopens_stage3_finishers_when_l3_suite_grows() {
+        let cfgs = vec![mk_cfg(
+            "s3",
+            "art",
+            HardwareTarget::Cpu,
+            3,
+            ConfigStatus::Completed,
+            100,
+        )];
+        let mut runs = runs_for("s3", 4);
+        for rep in 0..3 {
+            let mut r = mk_run("s3", "C01", true);
+            r.repeat_idx = rep;
+            r.id = format!("run-s3-C01-{rep}");
+            runs.push(r);
+        }
+        let mut tasks = suite(true);
+        // All registered L3 work done: stays completed.
+        assert!(stage3_retro_promotions(&cfgs, &tasks, &runs, 1, 0.0, 3).is_empty());
+        // A new L3 task appears: re-open to finish it.
+        tasks.push(mk_task("C02", TaskLevel::L3));
+        assert_eq!(
+            stage3_retro_promotions(&cfgs, &tasks, &runs, 1, 0.0, 3),
+            vec!["s3".to_string()]
+        );
     }
 }
