@@ -164,15 +164,25 @@ fi
 sed -E -e 's/"([^"\\]|\\.)*"|'"'"'([^'"'"'\\]|\\.)*'"'"'//g' /tmp/slab_pp.c > /tmp/slab_scan.c \
   || reject "preprocessed-source scan failed"
 # The preprocessed text must be plain tokens: no directive-looking lines (`#`, or the `%:`
-# digraph) and no line splices or trigraphs, which could reassemble tokens after the scan.
-grep -q -E '^[[:space:]]*(#|%:)|\\[[:space:]]*$|\?\?[=/()!<>'"'"'-]' /tmp/slab_scan.c \
-  && reject "src/slab.c expands to directives, line splices or trigraphs"
-grep -q -E '(^|[^A-Za-z0-9_])(asm|__asm|__asm__|section|__section__)([^A-Za-z0-9_]|$)' /tmp/slab_scan.c \
+# digraph) other than #pragma (compiled as-is, never preprocessed again), and no line
+# splices or trigraphs, which could reassemble tokens after the scan.
+grep -E '^[[:space:]]*(#|%:)' /tmp/slab_scan.c \
+  | grep -q -v -E '^[[:space:]]*(#|%:)[[:space:]]*pragma([[:space:]]|$)' \
+  && reject "src/slab.c expands to directives other than #pragma"
+grep -q -E '\\[[:space:]]*$|\?\?[=/()!<>'"'"'-]' /tmp/slab_scan.c \
+  && reject "src/slab.c expands to line splices or trigraphs"
+# Inline assembly (`asm` itself is not a keyword under -std=c11, so only the __asm forms
+# matter) and section attributes (`section` followed by `(`, so a variable named section is
+# fine). Checked on the text joined into one line, so splitting across lines does not help.
+tr '\n' ' ' < /tmp/slab_scan.c > /tmp/slab_scan1.c || reject "preprocessed-source scan failed"
+grep -q -E '(^|[^A-Za-z0-9_])(__asm|__asm__)([^A-Za-z0-9_]|$)|(^|[^A-Za-z0-9_])(section|__section__)[[:space:]]*\(' /tmp/slab_scan1.c \
   && reject "src/slab.c uses inline assembly or section attributes"
-# Code/stack addresses are the starting point for jumping into existing instruction bytes
-# (e.g. a syscall inside libc). This is a speed bump, not isolation: see the evaluator's
-# process-isolation follow-up.
-grep -q -E '__builtin_(return_address|frame_address|extract_return_addr|apply|apply_args)([^A-Za-z0-9_]|$)' /tmp/slab_scan.c \
+# Code/stack addresses are one starting point for jumping into existing instruction bytes
+# (e.g. a syscall inside libc). This is only a speed bump: computed goto, casts of
+# `(char *)&memcpy + N` to function pointers, __builtin_longjmp etc. reach the same place, and
+# no static check closes that. Real protection needs process isolation of the candidate's
+# code (the evaluator follow-up), not more patterns here.
+grep -q -E '__builtin_(return_address|frame_address|extract_return_addr|apply|apply_args)([^A-Za-z0-9_]|$)' /tmp/slab_scan1.c \
   && reject "src/slab.c uses return/frame-address builtins"
 # Compile exactly the text that was scanned, as already-preprocessed input (no second
 # preprocessing pass that could act on directives or splices the first pass emitted).
