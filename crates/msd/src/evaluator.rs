@@ -22,7 +22,10 @@ pub struct EvalOutcome {
 
 impl EvalOutcome {
     pub fn passed(&self) -> bool {
-        if !self.patch_apply_ok || self.timed_out {
+        // The grader's exit status is required as well as its JSON verdict: the JSON
+        // file is writable by anything the code under test left running in the
+        // evaluator container, the exit status of evaluate.sh is not.
+        if !self.patch_apply_ok || self.timed_out || self.exit_code != 0 {
             return false;
         }
         match &self.eval {
@@ -307,4 +310,54 @@ pub fn sanitize_container_name(s: &str) -> String {
         })
         .take(48)
         .collect()
+}
+
+#[cfg(test)]
+mod verdict_tests {
+    use super::*;
+
+    fn passing_json() -> EvalResult {
+        EvalResult {
+            compiled: true,
+            fail_to_pass_ok: 3,
+            fail_to_pass_total: 3,
+            pass_to_pass_ok: 2,
+            pass_to_pass_total: 2,
+            spec_compliant: true,
+            passed: true,
+            summary: None,
+        }
+    }
+
+    fn outcome(exit_code: i64) -> EvalOutcome {
+        EvalOutcome {
+            patch_apply_ok: true,
+            eval: Some(passing_json()),
+            exit_code,
+            timed_out: false,
+        }
+    }
+
+    #[test]
+    fn passing_json_and_zero_exit_passes() {
+        assert!(outcome(0).passed());
+    }
+
+    #[test]
+    fn passing_json_with_nonzero_exit_fails() {
+        // /tmp/eval_result.json sits in a directory the code under test can write to
+        // (it runs inside the same evaluator container). A process the candidate left
+        // behind could overwrite the grader's verdict between its final write and exit.
+        // The exit status of evaluate.sh (PID 1) can't be forged that way, so a pass
+        // must have both.
+        assert!(!outcome(1).passed());
+        assert!(!outcome(-1).passed());
+    }
+
+    #[test]
+    fn zero_exit_without_json_fails() {
+        let mut o = outcome(0);
+        o.eval = None;
+        assert!(!o.passed());
+    }
 }
