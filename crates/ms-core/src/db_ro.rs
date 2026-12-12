@@ -411,7 +411,8 @@ pub fn list_runs(conn: &Connection, q: &RunsQuery) -> Result<Vec<RunRecord>> {
                 r.patch_apply_ok, r.compiled, r.fail_to_pass_ok, r.fail_to_pass_total,
                 r.pass_to_pass_ok, r.pass_to_pass_total, r.unrelated_files, r.passed,
                 r.inf_log_start_offset, r.inf_log_end_offset, r.logs_compressed,
-                r.artifact_bytes, r.artifact_dir, r.budget_policy, r.charged_secs
+                r.artifact_bytes, r.artifact_dir, r.budget_policy, r.charged_secs,
+                r.settings_stamp, r.settings_json
          FROM runs r
          LEFT JOIN configs c ON c.id = r.config_id
          LEFT JOIN tasks t ON t.id = r.task_id
@@ -464,7 +465,8 @@ pub fn get_run(conn: &Connection, run_id: &str) -> Result<Option<RunRecord>> {
                 patch_apply_ok, compiled, fail_to_pass_ok, fail_to_pass_total,
                 pass_to_pass_ok, pass_to_pass_total, unrelated_files, passed,
                 inf_log_start_offset, inf_log_end_offset, logs_compressed,
-                artifact_bytes, artifact_dir, budget_policy, charged_secs
+                artifact_bytes, artifact_dir, budget_policy, charged_secs,
+                settings_stamp, settings_json
          FROM runs WHERE id = ?1",
         params![run_id],
         map_run_row,
@@ -531,6 +533,8 @@ fn map_run_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RunRecord> {
         artifact_dir: row.get(42)?,
         budget_policy: row.get(43)?,
         charged_secs: row.get(44)?,
+        settings_stamp: row.get(45)?,
+        settings_json: row.get(46)?,
     })
 }
 

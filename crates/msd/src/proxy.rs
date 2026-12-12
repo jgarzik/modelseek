@@ -39,11 +39,58 @@ impl Default for LoopLimits {
     }
 }
 
-#[derive(Debug, Clone)]
-pub struct SamplingOverrides {
-    pub temperature: Option<f32>,
-    pub top_p: Option<f32>,
-    pub seed: Option<i64>,
+pub use ms_core::model_settings::RunSettings;
+
+/// Sampling fields a client may send that the run's settings own.
+const CLIENT_SAMPLING_FIELDS: &[&str] = &[
+    "temperature",
+    "top_p",
+    "top_k",
+    "min_p",
+    "typical_p",
+    "presence_penalty",
+    "frequency_penalty",
+    "repeat_penalty",
+    "repetition_penalty",
+    "seed",
+];
+
+/// Put the run's settings (the model card's sampling values, chat-template kwargs and the run's
+/// seed) on a chat-completions request; the client's own sampling fields are removed first.
+/// llama.cpp names the repetition penalty `repeat_penalty`.
+pub fn apply_run_settings(obj: &mut serde_json::Map<String, serde_json::Value>, s: &RunSettings) {
+    use serde_json::json;
+    // The client's own sampling choices never reach the model: a value the card leaves unset
+    // falls back to the backend's (and GGUF's) default, so a run uses exactly what it records.
+    for k in CLIENT_SAMPLING_FIELDS {
+        obj.remove(*k);
+    }
+    if let Some(m) = &s.model {
+        let fields = [
+            ("temperature", m.temperature.map(|v| json!(v))),
+            ("top_p", m.top_p.map(|v| json!(v))),
+            ("top_k", m.top_k.map(|v| json!(v))),
+            ("min_p", m.min_p.map(|v| json!(v))),
+            ("presence_penalty", m.presence_penalty.map(|v| json!(v))),
+            ("repeat_penalty", m.repetition_penalty.map(|v| json!(v))),
+        ];
+        for (k, v) in fields {
+            if let Some(v) = v {
+                obj.insert(k.to_string(), v);
+            }
+        }
+        if !m.chat_template_kwargs.is_empty() {
+            let kw = obj
+                .entry("chat_template_kwargs")
+                .or_insert_with(|| json!({}));
+            if let Some(kw) = kw.as_object_mut() {
+                for (k, v) in &m.chat_template_kwargs {
+                    kw.insert(k.clone(), v.clone());
+                }
+            }
+        }
+    }
+    obj.insert("seed".to_string(), json!(s.seed));
 }
 
 #[derive(Debug, Clone)]
@@ -101,7 +148,7 @@ struct ProxyState {
     run_id: String,
     upstream_base: String,
     client: reqwest::Client,
-    sampling: SamplingOverrides,
+    settings: RunSettings,
     loop_limits: LoopLimits,
     trace_file: Mutex<fs::File>,
     db: Option<Db>,
@@ -129,7 +176,7 @@ impl RunProxyHandle {
         sock_path: PathBuf,
         upstream_base: String,
         trace_path: PathBuf,
-        sampling: SamplingOverrides,
+        settings: RunSettings,
         loop_limits: LoopLimits,
         db: Option<Db>,
         on_turn: Option<TurnCallback>,
@@ -163,7 +210,7 @@ impl RunProxyHandle {
             run_id,
             upstream_base: upstream_base.trim_end_matches('/').to_string(),
             client,
-            sampling,
+            settings,
             loop_limits,
             trace_file: Mutex::new(trace_file),
             db,
@@ -574,15 +621,7 @@ async fn handle_chat_completion(
                         }
                     }
                 }
-                if let Some(temp) = st.sampling.temperature {
-                    obj.insert("temperature".to_string(), serde_json::json!(temp));
-                }
-                if let Some(tp) = st.sampling.top_p {
-                    obj.insert("top_p".to_string(), serde_json::json!(tp));
-                }
-                if let Some(seed) = st.sampling.seed {
-                    obj.insert("seed".to_string(), serde_json::json!(seed));
-                }
+                apply_run_settings(obj, &st.settings);
                 // Cap max_tokens when a request sets no limit at all, so a single runaway
                 // thinking loop cannot stall a run for hundreds of thousands of tokens.
                 // opencode sends its own (max_completion_tokens = opencode.json limit.output).
@@ -1109,6 +1148,71 @@ mod tests {
     use hyper_util::rt::TokioIo;
     use tokio::net::{TcpListener, UnixStream};
 
+    #[test]
+    fn requests_carry_the_models_recommended_settings() {
+        // Bug: every model ran at one harness-wide temperature 0.2 (and seed 42 on every
+        // repeat), overriding its maker's GGUF defaults and card recommendations.
+        let settings = ms_core::model_settings::RunSettings {
+            model: ms_core::model_settings::for_model(["Qwen/Qwen3.6-35B-A3B"]).cloned(),
+            seed: 7,
+        };
+        let mut req = serde_json::json!({
+            "temperature": 0.55,
+            "messages": [],
+            "chat_template_kwargs": {"keep": "me"},
+        });
+        apply_run_settings(req.as_object_mut().unwrap(), &settings);
+        // The GGUF already carries Qwen3.6's card settings: the client's temperature is
+        // dropped (llama.cpp applies the GGUF's), and only the card's overrides are added.
+        assert_eq!(
+            req,
+            serde_json::json!({
+                "messages": [],
+                "min_p": 0.0,
+                "seed": 7,
+                "chat_template_kwargs": {"keep": "me", "preserve_thinking": true},
+            })
+        );
+
+        // No entry: the client's own sampling choices are dropped too, so the backend's (and
+        // GGUF's) defaults apply and what the run used is what its stamp says. (Review
+        // finding: opencode picks e.g. temperature 0.55 for some model names.)
+        let mut req = serde_json::json!({
+            "messages": [],
+            "temperature": 0.55,
+            "top_p": 1.0,
+            "top_k": 40,
+            "min_p": 0.1,
+            "presence_penalty": 0.5,
+            "frequency_penalty": 0.5,
+            "repeat_penalty": 1.1,
+            "repetition_penalty": 1.1,
+        });
+        apply_run_settings(
+            req.as_object_mut().unwrap(),
+            &ms_core::model_settings::RunSettings {
+                model: None,
+                seed: 9,
+            },
+        );
+        assert_eq!(req, serde_json::json!({"messages": [], "seed": 9}));
+
+        // A card that sets only some values: the rest are not taken from the client either.
+        let devstral = ms_core::model_settings::RunSettings {
+            model: ms_core::model_settings::for_model([
+                "mistralai/Devstral-Small-2-24B-Instruct-2512",
+            ])
+            .cloned(),
+            seed: 3,
+        };
+        let mut req = serde_json::json!({"messages": [], "temperature": 0.55, "top_p": 1.0});
+        apply_run_settings(req.as_object_mut().unwrap(), &devstral);
+        assert_eq!(
+            req,
+            serde_json::json!({"messages": [], "temperature": 0.15_f32, "seed": 3})
+        );
+    }
+
     async fn mock_sse_handler(body: Bytes) -> Response {
         let req_val: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
         // Verify sampling override injected
@@ -1183,10 +1287,9 @@ mod tests {
             sock.clone(),
             format!("http://{upstream_addr}"),
             trace.clone(),
-            SamplingOverrides {
-                temperature: Some(0.2),
-                top_p: Some(0.95),
-                seed: Some(42),
+            RunSettings {
+                model: None,
+                seed: 42,
             },
             LoopLimits {
                 max_identical_repeats: 3,
@@ -1261,10 +1364,9 @@ mod tests {
             sock.clone(),
             format!("http://{addr}"),
             dir.path().join("trace2.jsonl"),
-            SamplingOverrides {
-                temperature: None,
-                top_p: None,
-                seed: None,
+            RunSettings {
+                model: None,
+                seed: 0,
             },
             LoopLimits {
                 max_identical_repeats: 4,
@@ -1348,10 +1450,9 @@ mod tests {
             sock.clone(),
             format!("http://{addr}"),
             dir.path().join("trace3.jsonl"),
-            SamplingOverrides {
-                temperature: None,
-                top_p: None,
-                seed: None,
+            RunSettings {
+                model: None,
+                seed: 0,
             },
             LoopLimits::default(),
             None,

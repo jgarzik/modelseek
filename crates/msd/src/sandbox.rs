@@ -520,7 +520,7 @@ mod tests {
     }
     use crate::evaluator::run_evaluator;
     use crate::logs::RunLogHub;
-    use crate::proxy::{LoopLimits, RunProxyHandle, SamplingOverrides};
+    use crate::proxy::{LoopLimits, RunProxyHandle, RunSettings};
     use axum::Router;
     use axum::http::{HeaderName, HeaderValue, StatusCode};
     use axum::response::{IntoResponse, Response};
@@ -767,10 +767,9 @@ mod tests {
             sock_dir.join("proxy.sock"),
             format!("http://{addr}"),
             run_dir.join("proxy_trace.jsonl"),
-            SamplingOverrides {
-                temperature: Some(0.2),
-                top_p: Some(0.95),
-                seed: Some(42),
+            RunSettings {
+                model: None,
+                seed: 42,
             },
             LoopLimits::default(),
             None,

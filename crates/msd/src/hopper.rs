@@ -6,7 +6,7 @@ use crate::hw::{
     Feasibility, evaluate_feasibility, evaluate_hybrid_feasibility, recommended_cpu_threads,
 };
 use crate::logs::{RunLogWriter, compress_run_dir};
-use crate::proxy::{LoopLimits, RunProxyHandle, SamplingOverrides};
+use crate::proxy::{LoopLimits, RunProxyHandle, RunSettings};
 use crate::sandbox::run_sandbox;
 use crate::state::DaemonState;
 use crate::suites::load_active_fixture;
@@ -1222,6 +1222,105 @@ pub async fn apply_reruns(db: &crate::db::Db, plan: &[RerunPlan], reason: &str) 
 /// Re-run failed runs that timed out under an older time rule where the outcome could change
 /// (see [`timed_out_reruns`]): archive them as superseded and re-open their configs. Run at
 /// startup after suite sync and retro-promotion. Idempotent: re-runs record the new policy.
+/// Finished runs not measured under their model's current recommended settings (stamp differs,
+/// or None: before model-card settings existed), planned for re-running. Unlike the timeout
+/// re-runs this ignores outcomes: a different temperature can change any result, so passes,
+/// fails and disqualified or completed configs are all re-measured. `artifact_repos` maps
+/// artifact id to its Hugging Face repo (part of the settings lookup). Skipped like other
+/// re-runs: held models, disabled devices, and errored, skipped or dropped configs.
+pub fn stale_settings_reruns(
+    all_cfgs: &[ConfigRecord],
+    artifact_repos: &HashMap<String, String>,
+    tasks: &[TaskRecord],
+    runs: &[RunRecord],
+    held_models: &HashSet<String>,
+    enabled: &[HardwareTarget],
+) -> Vec<RerunPlan> {
+    let level: HashMap<&str, TaskLevel> = tasks.iter().map(|t| (t.id.as_str(), t.level)).collect();
+    let mut out = Vec::new();
+    for c in all_cfgs {
+        if held_models.contains(&c.model_id)
+            || !(enabled.is_empty() || enabled.contains(&c.device))
+            || matches!(
+                c.status,
+                ConfigStatus::Error | ConfigStatus::Skipped | ConfigStatus::Dropped
+            )
+        {
+            continue;
+        }
+        let repo = artifact_repos
+            .get(&c.artifact_id)
+            .map(String::as_str)
+            .unwrap_or("");
+        let current =
+            ms_core::model_settings::stamp_of(config_model_settings(&c.model_id, repo).as_ref());
+        let stale: Vec<&RunRecord> = runs
+            .iter()
+            .filter(|r| {
+                r.config_id == c.id
+                    && r.status.is_finished()
+                    && r.settings_stamp.as_deref() != Some(current.as_str())
+            })
+            .collect();
+        if !stale.is_empty() {
+            out.push(plan_reopen(c, &stale, &level));
+        }
+    }
+    out
+}
+
+/// Re-run every finished run that was not measured under its model's current recommended
+/// settings (see [`stale_settings_reruns`]). Run at startup, before the timeout re-runs.
+/// Idempotent: re-runs record the current stamp.
+pub async fn rerun_stale_settings(
+    db: &crate::db::Db,
+    cfg: &ms_core::config::MsConfig,
+) -> Result<usize> {
+    let (models, all_cfgs, arts, tasks, runs) = db
+        .read(|conn| {
+            Ok((
+                db_ro::list_models(conn)?,
+                db_ro::list_configs(conn)?,
+                db_ro::list_artifacts(conn)?,
+                db_ro::list_tasks(conn)?,
+                db_ro::list_runs(
+                    conn,
+                    &RunsQuery {
+                        model_id: None,
+                        config_id: None,
+                        status: None,
+                        level: None,
+                        limit: None,
+                    },
+                )?,
+            ))
+        })
+        .await?;
+    let held_models: HashSet<String> = models
+        .iter()
+        .filter(|m| !matches!(m.status, ModelStatus::Completed | ModelStatus::Active))
+        .map(|m| m.id.clone())
+        .collect();
+    let repos: HashMap<String, String> = arts.into_iter().map(|a| (a.id, a.hf_repo)).collect();
+    let plan = stale_settings_reruns(
+        &all_cfgs,
+        &repos,
+        &tasks,
+        &runs,
+        &held_models,
+        &cfg.enabled_devices,
+    );
+    apply_reruns(
+        db,
+        &plan,
+        &format!(
+            "measured under other inference settings; re-run under the model card's ({})",
+            ms_core::model_settings::SETTINGS_POLICY
+        ),
+    )
+    .await
+}
+
 pub async fn rerun_old_clock_timeouts(
     db: &crate::db::Db,
     cfg: &ms_core::config::MsConfig,
@@ -2214,6 +2313,14 @@ async fn load_work_records(
         .await
 }
 
+/// The model-card settings for a config's model (by model id or the artifact's repo).
+pub fn config_model_settings(
+    model_id: &str,
+    artifact_repo: &str,
+) -> Option<ms_core::model_settings::ModelSettings> {
+    ms_core::model_settings::for_model([model_id, artifact_repo]).cloned()
+}
+
 async fn execute_single_run(
     st: &Arc<DaemonState>,
     docker: &DockerCtl,
@@ -2236,6 +2343,24 @@ async fn execute_single_run(
         st.cfg.max_log_bytes,
         st.log_hub.clone(),
     )?;
+
+    let aid = cfg_rec.artifact_id.clone();
+    let artifact_repo = st
+        .db
+        .read(move |conn| Ok(db_ro::get_artifact(conn, &aid)?.map(|a| a.hf_repo)))
+        .await?
+        .unwrap_or_default();
+    let settings = RunSettings {
+        model: config_model_settings(&cfg_rec.model_id, &artifact_repo),
+        seed: ms_core::model_settings::run_seed(&cfg_rec.id, &task_rec.id, repeat_idx),
+    };
+    if settings.model.is_none() {
+        warn!(
+            model_id = %cfg_rec.model_id,
+            "no model-settings.toml entry for this model (review its card and add one); \
+             running with its GGUF defaults"
+        );
+    }
 
     let inf_log_start = inf.current_log_offset();
     inf.attach_run_log(Some(log_writer.clone()));
@@ -2297,6 +2422,8 @@ async fn execute_single_run(
         artifact_dir: Some(run_dir.to_string_lossy().to_string()),
         budget_policy: None,
         charged_secs: None,
+        settings_stamp: Some(settings.stamp()),
+        settings_json: serde_json::to_string(&settings).ok(),
     };
     st.db.upsert_run(run_rec.clone()).await?;
     st.emit_event(DaemonEvent::RunStarted {
@@ -2375,11 +2502,7 @@ async fn execute_single_run(
         proxy_sock,
         inf.endpoint.clone(),
         run_dir.join("proxy_trace.jsonl"),
-        SamplingOverrides {
-            temperature: Some(cfg_rec.runtime_params.temperature),
-            top_p: Some(cfg_rec.runtime_params.top_p),
-            seed: Some(cfg_rec.runtime_params.seed),
-        },
+        settings.clone(),
         LoopLimits {
             max_identical_repeats: st.cfg.max_loop_repeats,
             max_same_tool_repeats: st.cfg.max_same_tool_repeats,
@@ -3205,6 +3328,118 @@ mod tests {
                 &no_holds(),
                 &[HardwareTarget::GpuNvidia],
                 &rerun_rules()
+            )
+            .is_empty()
+        );
+    }
+
+    #[test]
+    fn runs_measured_under_other_settings_are_rerun() {
+        // Bug: models were tested at a harness-wide temperature 0.2 instead of their
+        // manufacturer-recommended settings. Every run not measured under its model's current
+        // settings (old runs have no stamp) is re-run, at every stage and whatever the
+        // config's outcome, so each model gets a fair measurement.
+        let current = |model: &str, repo: &str| {
+            ms_core::model_settings::stamp_of(config_model_settings(model, repo).as_ref())
+        };
+        let stamped = |cfg: &str, task: &str, stamp: Option<String>| {
+            let mut r = mk_run(cfg, task, true);
+            r.settings_stamp = stamp;
+            r
+        };
+        let mut cfgs = vec![
+            mk_cfg(
+                "done",
+                "art",
+                HardwareTarget::GpuNvidia,
+                3,
+                ConfigStatus::Completed,
+                100,
+            ),
+            mk_cfg(
+                "dq",
+                "art",
+                HardwareTarget::GpuNvidia,
+                1,
+                ConfigStatus::Disqualified,
+                100,
+            ),
+            mk_cfg(
+                "fresh",
+                "art",
+                HardwareTarget::GpuNvidia,
+                3,
+                ConfigStatus::Completed,
+                100,
+            ),
+            mk_cfg(
+                "err",
+                "art",
+                HardwareTarget::GpuNvidia,
+                1,
+                ConfigStatus::Error,
+                100,
+            ),
+        ];
+        for c in &mut cfgs {
+            c.model_id = "Qwen/Qwen3.6-35B-A3B".into();
+        }
+        let now = current("Qwen/Qwen3.6-35B-A3B", "ggml-org/Qwen3.6-35B-A3B-GGUF");
+        let runs = vec![
+            // Unstamped (before model-card settings) at L1 and L3; one already current.
+            stamped("done", "A01", None),
+            stamped("done", "C01", None),
+            stamped("done", "B00", Some(now.clone())),
+            // A different, older stamp.
+            stamped("dq", "A01", Some("card-v0:abc".into())),
+            stamped("fresh", "A01", Some(now.clone())),
+            stamped("err", "A01", None),
+        ];
+        let repos: HashMap<String, String> = [(
+            "art".to_string(),
+            "ggml-org/Qwen3.6-35B-A3B-GGUF".to_string(),
+        )]
+        .into();
+        let mut plan = stale_settings_reruns(&cfgs, &repos, &suite(true), &runs, &no_holds(), &[]);
+        plan.sort_by(|a, b| a.config_id.cmp(&b.config_id));
+        for p in &mut plan {
+            p.run_ids.sort();
+        }
+        assert_eq!(
+            plan.iter()
+                .map(|p| (
+                    p.config_id.as_str(),
+                    p.run_ids.clone(),
+                    p.reopen_status,
+                    p.reopen_stage
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                (
+                    "done",
+                    vec!["run-done-A01".to_string(), "run-done-C01".to_string()],
+                    ConfigStatus::Queued,
+                    1
+                ),
+                (
+                    "dq",
+                    vec!["run-dq-A01".to_string()],
+                    ConfigStatus::Queued,
+                    1
+                ),
+            ]
+        );
+        // Held models and disabled devices wait, as with other re-runs.
+        let held: std::collections::HashSet<String> = ["Qwen/Qwen3.6-35B-A3B".to_string()].into();
+        assert!(stale_settings_reruns(&cfgs, &repos, &suite(true), &runs, &held, &[]).is_empty());
+        assert!(
+            stale_settings_reruns(
+                &cfgs,
+                &repos,
+                &suite(true),
+                &runs,
+                &no_holds(),
+                &[HardwareTarget::Cpu]
             )
             .is_empty()
         );

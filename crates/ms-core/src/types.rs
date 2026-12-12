@@ -312,8 +312,12 @@ pub struct RuntimeParams {
     pub ngl: u32,
     #[serde(default)]
     pub hybrid_offload: bool,
+    /// Legacy: part of the config id only. Sampling comes from the model card
+    /// (`model_settings`), with a per-run seed; see `RunRecord::settings_json`.
     pub temperature: f32,
+    /// Legacy, see `temperature`.
     pub top_p: f32,
+    /// Legacy, see `temperature`.
     pub seed: i64,
 }
 
@@ -562,6 +566,13 @@ pub struct RunRecord {
     /// Time charged against the task's limit under `budget_policy`.
     #[serde(default)]
     pub charged_secs: Option<f64>,
+    /// Identifies the inference settings the run was measured under
+    /// (`model_settings::RunSettings::stamp`); None = before model-card settings (schema 3).
+    #[serde(default)]
+    pub settings_stamp: Option<String>,
+    /// The settings themselves (`RunSettings` as JSON, including the run's seed).
+    #[serde(default)]
+    pub settings_json: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

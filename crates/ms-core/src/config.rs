@@ -55,8 +55,12 @@ pub struct MsConfig {
     pub ctx_auto_fit: bool,
     pub default_kv_cache_type: String,
     pub default_flash_attn: bool,
+    /// Legacy: recorded in new configs' runtime params (and so their config ids) only. Runs are
+    /// sampled with each model's card settings (`model_settings`) and a per-run seed.
     pub default_temperature: f32,
+    /// Legacy, see `default_temperature`.
     pub default_top_p: f32,
+    /// Legacy, see `default_temperature`.
     pub default_seed: i64,
 
     // Staged progressive elimination knobs
