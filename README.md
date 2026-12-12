@@ -162,8 +162,8 @@ first.
 The task set is synchronized only when the daemon starts, which copies each active fixture into
 an immutable snapshot under the data root (`fixture-snapshots/`); runs read prompt, repo and
 grader from that snapshot, so editing fixtures never disturbs a running campaign; `msc suite list` shows on-disk changes as *pending* until the next restart. When new
-L3 tasks are activated, finished configs that qualify (Stage-2 top-K or within the leader
-margin) are re-opened automatically to run them.
+L3 tasks are activated, finished configs that qualify (within the Stage-2 leader margin) are
+re-opened automatically to run them.
 
 ### Key `msc add` Flags
 
