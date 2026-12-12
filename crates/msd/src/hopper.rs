@@ -427,16 +427,37 @@ async fn resolve_and_expand_model(
     st.schedule_notify.notify_waiters();
 }
 
-/// Select the single highest-resolution artifact that fits `target` (for `--quant best`),
-/// prioritizing full-device GPU acceleration at maximum context window (up to `cfg.default_ctx`,
-/// default 256K) before falling back to hybrid GPU+CPU offload.
+/// The 8-bit quants span ranks 80 (UD-Q8_K_L) to 88 (FP8). Above that (16/32-bit) a file is no
+/// more accurate than 8-bit for inference, at twice the size: such files rank just below
+/// 8-bit, and above everything smaller.
+const MIN_8BIT_RANK: u32 = 80;
+const MAX_8BIT_RANK: u32 = 88;
+
+/// Precision order for `--quant best`: 8-bit first, then 16-bit (then 32-bit), then 6-bit and
+/// below, larger files first within a quant.
+fn precision_key(a: &ArtifactRecord) -> (std::cmp::Reverse<u32>, u32, std::cmp::Reverse<u64>) {
+    let rank = ms_core::scoring::quant_rank(&a.quantization);
+    let key = if rank > MAX_8BIT_RANK {
+        MIN_8BIT_RANK - 1
+    } else {
+        rank
+    };
+    (
+        std::cmp::Reverse(key),
+        rank,
+        std::cmp::Reverse(a.size_bytes),
+    )
+}
+
+/// Select the artifact to test on `target` (for `--quant best`): the most precise quant (see
+/// [`precision_key`]) that fits, whether on the device alone or, on `gpu:nvidia`, split across
+/// VRAM and system RAM (`--fit on`). Accuracy decides, not speed: a slower Q8_0 split across
+/// GPU and CPU beats a Q4 that fits the GPU alone, since the run clock gives slow models the
+/// same budget of work.
 ///
-/// Tiered selection:
-/// 1. Full-device fit (highest precision >= Q5 then >= Q4 at full native max context up to 256K,
-///    then stepping down the context ladder: 192K -> 128K -> 96K -> 64K).
-/// 2. Hybrid GPU+CPU auto-fit (`--fit on`) on `gpu:nvidia` ONLY when no >= Q4 quant fits full
-///    VRAM at >= 64K (e.g. 70B-122B+ MoE models): full native max -> 128K -> 64K -> `min_ctx`.
-/// 3. Fallback down to `cfg.min_ctx` (full-device first, then hybrid on `gpu:nvidia`).
+/// Context first: the full native context (up to `cfg.default_ctx`, 256K), else the largest
+/// rung of 192K -> 128K -> 96K -> 64K at which a >= Q4 quant fits; within a context, the most
+/// precise quant. Last resort: any recognized quant at `cfg.min_ctx`.
 pub fn select_best_artifact_for_device<'a>(
     artifacts: &'a [ArtifactRecord],
     hw_profile: &ms_core::types::HardwareProfile,
@@ -445,16 +466,10 @@ pub fn select_best_artifact_for_device<'a>(
     cfg: &ms_core::config::MsConfig,
     kv_cache_type: &str,
 ) -> Option<(&'a ArtifactRecord, u32, bool)> {
-    const MIN_Q5_RANK: u32 = 54;
     const MIN_Q4_RANK: u32 = 40;
 
     let mut ranked: Vec<&ArtifactRecord> = artifacts.iter().collect();
-    ranked.sort_by_key(|a| {
-        (
-            std::cmp::Reverse(ms_core::scoring::quant_rank(&a.quantization)),
-            std::cmp::Reverse(a.size_bytes),
-        )
-    });
+    ranked.sort_by_key(|a| precision_key(a));
 
     let target_cap_for = |art: &ArtifactRecord| -> u32 {
         let model_max = art.gguf_meta.as_ref().and_then(|m| m.context_length);
@@ -462,21 +477,22 @@ pub fn select_best_artifact_for_device<'a>(
         model_max.map_or(base, |m| base.min(m))
     };
 
-    let try_full = |min_rank: u32,
-                    min_ctx_fn: &dyn Fn(&ArtifactRecord) -> u32|
+    // The most precise quant of at least `min_rank` that fits at `min_ctx_fn` or more: on the
+    // device alone if it fits there, else split across GPU and RAM (gpu:nvidia only).
+    let try_fit = |min_rank: u32,
+                   min_ctx_fn: &dyn Fn(&ArtifactRecord) -> u32|
      -> Option<(&'a ArtifactRecord, u32, bool)> {
         for art in &ranked {
-            if target == HardwareTarget::GpuNvidia
-                && ms_core::scoring::quant_rank(&art.quantization) < min_rank
-            {
+            if ms_core::scoring::quant_rank(&art.quantization) < min_rank {
                 continue;
             }
             let min_req = min_ctx_fn(art);
+            let meta = art.gguf_meta.as_ref();
             if let Feasibility::Feasible { context_size, .. } = evaluate_feasibility(
                 hw_profile,
                 target,
                 art.size_bytes,
-                art.gguf_meta.as_ref(),
+                meta,
                 explicit_ctx,
                 cfg,
                 kv_cache_type,
@@ -484,30 +500,17 @@ pub fn select_best_artifact_for_device<'a>(
             {
                 return Some((art, context_size, false));
             }
-        }
-        None
-    };
-
-    let try_hybrid = |min_rank: u32,
-                      min_ctx_fn: &dyn Fn(&ArtifactRecord) -> u32|
-     -> Option<(&'a ArtifactRecord, u32, bool)> {
-        if target != HardwareTarget::GpuNvidia {
-            return None;
-        }
-        for art in &ranked {
-            if ms_core::scoring::quant_rank(&art.quantization) < min_rank {
-                continue;
-            }
-            let min_req = min_ctx_fn(art);
-            if let Feasibility::Feasible { context_size, .. } = evaluate_hybrid_feasibility(
-                hw_profile,
-                target,
-                art.size_bytes,
-                art.gguf_meta.as_ref(),
-                explicit_ctx,
-                cfg,
-                kv_cache_type,
-            ) && context_size >= min_req
+            if target == HardwareTarget::GpuNvidia
+                && let Feasibility::Feasible { context_size, .. } = evaluate_hybrid_feasibility(
+                    hw_profile,
+                    target,
+                    art.size_bytes,
+                    meta,
+                    explicit_ctx,
+                    cfg,
+                    kv_cache_type,
+                )
+                && context_size >= min_req
             {
                 return Some((art, context_size, true));
             }
@@ -515,37 +518,15 @@ pub fn select_best_artifact_for_device<'a>(
         None
     };
 
-    // Tier 1: Exhaust full-device fits from native max context down to 64K before hybrid offload
-    if let Some(hit) = try_full(MIN_Q5_RANK, &|a| target_cap_for(a)) {
-        return Some(hit);
-    }
-    if let Some(hit) = try_full(MIN_Q4_RANK, &|a| target_cap_for(a)) {
+    if let Some(hit) = try_fit(MIN_Q4_RANK, &|a| target_cap_for(a)) {
         return Some(hit);
     }
     for floor in [196_608, 131_072, 98_304, 65_536] {
-        if let Some(hit) = try_full(MIN_Q5_RANK, &|a| target_cap_for(a).min(floor)) {
-            return Some(hit);
-        }
-        if let Some(hit) = try_full(MIN_Q4_RANK, &|a| target_cap_for(a).min(floor)) {
+        if let Some(hit) = try_fit(MIN_Q4_RANK, &|a| target_cap_for(a).min(floor)) {
             return Some(hit);
         }
     }
-
-    // Tier 2: Hybrid GPU+CPU auto-fit (`--fit on`) for large models (> VRAM at >= Q4)
-    if let Some(hit) = try_hybrid(MIN_Q4_RANK, &|a| target_cap_for(a)) {
-        return Some(hit);
-    }
-    for floor in [131_072, 65_536] {
-        if let Some(hit) = try_hybrid(MIN_Q4_RANK, &|a| target_cap_for(a).min(floor)) {
-            return Some(hit);
-        }
-    }
-
-    // Tier 3: Fallback down to cfg.min_ctx (any recognized quant, full-device first)
-    if let Some(hit) = try_full(0, &|_| cfg.min_ctx) {
-        return Some(hit);
-    }
-    try_hybrid(0, &|_| cfg.min_ctx)
+    try_fit(0, &|_| cfg.min_ctx)
 }
 
 /// Resume a paused model. Its configs that finished Stage 2 while it was paused (or before)
@@ -4126,6 +4107,66 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((w, s), (0, 1));
+    }
+
+    fn quant_art(quant: &str, gib: f64) -> ArtifactRecord {
+        ArtifactRecord {
+            id: quant.into(),
+            quantization: quant.into(),
+            size_bytes: (gib * (1u64 << 30) as f64) as u64,
+            // Qwen3.5/4-style hybrid attention: 40 layers, 10 with a KV cache, 256K context.
+            gguf_meta: Some(ms_core::types::GgufMeta {
+                architecture: Some("qwen3_5_moe".into()),
+                n_layers: Some(40),
+                kv_layers: Some(10),
+                n_kv_heads: Some(2),
+                head_dim: Some(256),
+                context_length: Some(262_144),
+                ..Default::default()
+            }),
+            ..upgraded("x")
+        }
+    }
+
+    fn pick(arts: &[ArtifactRecord]) -> (String, u32, bool) {
+        let cfg = ms_core::config::MsConfig::default();
+        let (a, ctx, hybrid) = select_best_artifact_for_device(
+            arts,
+            &crate::hw::tests::reference_profile(),
+            HardwareTarget::GpuNvidia,
+            None,
+            &cfg,
+            "q8_0",
+        )
+        .unwrap();
+        (a.quantization.clone(), ctx, hybrid)
+    }
+
+    #[test]
+    fn the_most_precise_quant_that_fits_vram_plus_ram_is_tested() {
+        // User: stop pre-optimizing for speed before the best model is found. A Q8_0 that
+        // only fits split across GPU and CPU beats a Q6_K or Q4_K_M that fits the GPU alone.
+        let menu = [
+            quant_art("BF16", 65.0),
+            quant_art("Q8_0", 34.5),
+            quant_art("Q6_K", 26.6),
+            quant_art("Q4_K_M", 19.7),
+            quant_art("UD-IQ3_XXS", 13.0),
+        ];
+        assert_eq!(pick(&menu), ("Q8_0".into(), 262_144, true));
+        // 8-bit is preferred to 16-bit (as good, half the size) ...
+        let small = [quant_art("BF16", 8.0), quant_art("Q8_0", 4.3)];
+        assert_eq!(pick(&small), ("Q8_0".into(), 262_144, false));
+        // ... but 16-bit to anything below 8-bit.
+        let no_q8 = [quant_art("BF16", 60.0), quant_art("Q4_K_M", 19.7)];
+        assert_eq!(pick(&no_q8), ("BF16".into(), 262_144, true));
+        // Too big at 8-bit even across GPU and RAM: the most precise that does fit.
+        let huge = [
+            quant_art("Q8_0", 120.0),
+            quant_art("Q5_K_M", 68.0),
+            quant_art("Q4_K_M", 62.0),
+        ];
+        assert_eq!(pick(&huge).0, "Q5_K_M");
     }
 
     fn upgraded(old: &str) -> ArtifactRecord {

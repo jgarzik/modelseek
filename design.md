@@ -272,7 +272,7 @@ Before enqueueing a `(model_artifact, hardware, backend, context_size, kv_quant)
 - `mem_kv = 2 * n_layers * n_kv_heads * head_dim * context_size * bytes_per_kv_elem` (parsed directly from GGUF header metadata or HF `config.json`!)
 - `mem_total = mem_weights + mem_kv + 1.5 GiB` (compute scratch/activations)
 - **Rules**:
-  - `gpu:nvidia` full-offload (`ngl=999`): feasible iff `mem_total <= 0.92 * vram_bytes`. If exceeded, optionally generate a **hybrid CPU+GPU offload** config (`ngl=auto` fitting within VRAM + RAM) only if hybrid mode is enabled, or mark full-GPU config `skipped:vram_oom`.
+  - `gpu:nvidia` full-offload (`ngl=999`): feasible iff `mem_total <= 0.92 * vram_bytes`. If exceeded, a **hybrid CPU+GPU offload** config (`--fit on`, fitting within VRAM + RAM) is generated instead. `--quant best` picks the most precise quant that fits either way (8-bit, then 16-bit, then smaller): speed never decides which quant is tested.
   - `cpu` / `gpu:intel` (unified RAM): feasible iff `mem_total <= 0.80 * host_ram_bytes`; else `skipped:ram_oom`.
   - Backend-device-format mismatch (e.g., GGUF on `openvino`, or `npu:intel` before `OpenVinoAdapter` is enabled): `skipped:unsupported_backend_device`.
 
