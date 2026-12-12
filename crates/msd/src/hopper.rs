@@ -729,6 +729,15 @@ async fn active_work_is_model(st: &Arc<DaemonState>, model_id: &str) -> bool {
         .is_some_and(|a| a.model_id == model_id)
 }
 
+/// Mark a config `error` for a load-check fault, only if it is still Running: a pause or drop
+/// made while the check ran stands. Returns whether it was marked.
+async fn mark_load_fault(st: &Arc<DaemonState>, config_id: &str, fault: String) -> bool {
+    st.db
+        .fail_config_if_running(config_id.to_string(), fault)
+        .await
+        .unwrap_or(false)
+}
+
 /// Check a freshly loaded server before scoring with it (see [`crate::load_check`]). Returns
 /// why the config must not be scored on it: a context smaller than the config's, or tool calls
 /// the server leaves unparsed (a harness fault that would score as the model failing). A probe
@@ -775,6 +784,14 @@ async fn check_loaded_inference(
             warn!(config_id = %cfg_rec.id, reasoning, "load check: the model did not call the tool (its choice); continuing");
             None
         }
+        ToolSmoke::Inconclusive => {
+            warn!(config_id = %cfg_rec.id, "load check: reply cut off at the token cap; continuing");
+            None
+        }
+        ToolSmoke::Rejected { status, excerpt } => Some(format!(
+            "llama-server rejected a request with tools (HTTP {status}; chat template or tool \
+             parser error): {excerpt}"
+        )),
         ToolSmoke::Leaked { place, excerpt } => Some(format!(
             "tool call left unparsed in the reply's {place} (chat template or llama.cpp tool \
              parser does not handle this model's format): {excerpt}"
@@ -2603,20 +2620,23 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
                         load_secs = format!("{:.1}", inf.load_telemetry.model_load_secs),
                         "inference container ready"
                     );
-                    if let Some(fault) = check_loaded_inference(&st, &inf, &cfg_rec).await {
+                    // Raced with shutdown: the probe may take minutes, and the server must be
+                    // stopped before the worker exits.
+                    let fault = tokio::select! {
+                        f = check_loaded_inference(&st, &inf, &cfg_rec) => f,
+                        _ = st.shutdown_signaled() => {
+                            inf.stop(&docker, true).await;
+                            *st.active_artifact_id.write().await = None;
+                            break;
+                        }
+                    };
+                    if let Some(fault) = fault {
                         error!(config_id = %cfg_rec.id, fault = %fault, "loaded model failed its checks; not scored");
                         inf.stop(&docker, true).await;
                         *st.active_artifact_id.write().await = None;
-                        let _ = st
-                            .db
-                            .update_config_status(
-                                cfg_rec.id.clone(),
-                                ConfigStatus::Error,
-                                None,
-                                Some(fault),
-                            )
-                            .await;
-                        update_parent_model_completion(&st, &cfg_rec.model_id).await;
+                        if mark_load_fault(&st, &cfg_rec.id, fault).await {
+                            update_parent_model_completion(&st, &cfg_rec.model_id).await;
+                        }
                         continue;
                     }
                     last_artifact_id = Some(cfg_rec.artifact_id.clone());
@@ -4449,6 +4469,30 @@ mod tests {
                 .await
                 .unwrap()
         );
+    }
+
+    #[tokio::test]
+    async fn a_load_fault_does_not_override_a_pause_made_during_the_check() {
+        // Review finding: the load check can take minutes; a pause or drop made meanwhile
+        // must stand, not be overwritten with `error`.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        seed_model_and_artifact(&st.db, ModelStatus::Active).await;
+        for (id, status) in [
+            ("run", ConfigStatus::Running),
+            ("held", ConfigStatus::Paused),
+        ] {
+            st.db
+                .upsert_config(mk_cfg(id, "art", HardwareTarget::GpuNvidia, 1, status, 100))
+                .await
+                .unwrap();
+        }
+        assert!(mark_load_fault(&st, "run", "ctx".into()).await);
+        assert!(!mark_load_fault(&st, "held", "ctx".into()).await);
+        let cfgs = st.db.read(db_ro::list_configs).await.unwrap();
+        let status = |id: &str| cfgs.iter().find(|c| c.id == id).unwrap().status;
+        assert_eq!(status("run"), ConfigStatus::Error);
+        assert_eq!(status("held"), ConfigStatus::Paused);
     }
 
     #[test]

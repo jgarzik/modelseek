@@ -54,10 +54,26 @@ pub enum ToolSmoke {
     },
     /// No call and no markup: the model chose not to call (its behavior, not a harness fault).
     NoCall { reasoning: bool },
+    /// Cut off at the token cap: a half-written call proves nothing either way.
+    Inconclusive,
+    /// The server rejected the tools request (e.g. the chat template throws when tools are
+    /// present, or its tool parser fails): every scored run would hit the same error.
+    Rejected { status: u16, excerpt: String },
+}
+
+/// A 4xx/5xx answer to the tools request.
+pub fn classify_http_error(status: u16, body: &str) -> ToolSmoke {
+    ToolSmoke::Rejected {
+        status,
+        excerpt: body.chars().take(240).collect(),
+    }
 }
 
 pub fn classify_tool_reply(reply: &Value) -> ToolSmoke {
     let msg = reply.pointer("/choices/0/message").unwrap_or(&Value::Null);
+    let finish = reply
+        .pointer("/choices/0/finish_reason")
+        .and_then(Value::as_str);
     let text = |k: &str| msg.get(k).and_then(Value::as_str).unwrap_or("").to_string();
     let content = text("content");
     let reasoning = text("reasoning_content");
@@ -70,7 +86,17 @@ pub fn classify_tool_reply(reply: &Value) -> ToolSmoke {
             reasoning: !reasoning.is_empty(),
         };
     }
-    for (place, body) in [("content", &content), ("reasoning", &reasoning)] {
+    if finish == Some("length") {
+        return ToolSmoke::Inconclusive;
+    }
+    // Markup in the reasoning counts only when the call is stranded there (no content): a model
+    // may mention the format while thinking and then answer in text.
+    let places: &[(&'static str, &String)] = if content.trim().is_empty() {
+        &[("content", &content), ("reasoning", &reasoning)]
+    } else {
+        &[("content", &content)]
+    };
+    for &(place, body) in places {
         if let Some(i) = TOOL_CALL_MARKERS.iter().filter_map(|m| body.find(m)).min() {
             let excerpt: String = body[i..].chars().take(160).collect();
             return ToolSmoke::Leaked { place, excerpt };
@@ -113,7 +139,7 @@ pub fn tool_smoke_request(settings: &RunSettings) -> Value {
 /// Ask a loaded server for its context and one tool call.
 pub async fn probe(endpoint: &str, settings: &RunSettings) -> Result<(Option<u32>, ToolSmoke)> {
     let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(600))
+        .timeout(Duration::from_secs(300))
         .build()?;
     let props: Value = client
         .get(format!("{endpoint}/props"))
@@ -122,15 +148,18 @@ pub async fn probe(endpoint: &str, settings: &RunSettings) -> Result<(Option<u32
         .error_for_status()?
         .json()
         .await?;
-    let reply: Value = client
+    let resp = client
         .post(format!("{endpoint}/v1/chat/completions"))
         .json(&tool_smoke_request(settings))
         .send()
-        .await?
-        .error_for_status()?
-        .json()
         .await?;
-    Ok((served_context(&props), classify_tool_reply(&reply)))
+    let status = resp.status();
+    let smoke = if status.is_client_error() || status.is_server_error() {
+        classify_http_error(status.as_u16(), &resp.text().await.unwrap_or_default())
+    } else {
+        classify_tool_reply(&resp.error_for_status()?.json().await?)
+    };
+    Ok((served_context(&props), smoke))
 }
 
 #[cfg(test)]
@@ -201,6 +230,41 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn a_reply_cut_off_at_the_token_cap_is_inconclusive() {
+        // Review finding: a thinking model that starts its call just before max_tokens leaves
+        // a half call the parser cannot parse; that says nothing about the parser.
+        let reply = json!({"choices": [{"finish_reason": "length", "message": {
+            "content": "<tool_call>\n<function=read>\n<parameter=path>src/ma"
+        }}]});
+        assert_eq!(classify_tool_reply(&reply), ToolSmoke::Inconclusive);
+    }
+
+    #[test]
+    fn markup_quoted_in_reasoning_alongside_an_answer_is_not_a_leak() {
+        // Review finding: a model may mention `<tool_call>` while thinking and then answer in
+        // text; only a call stranded in the reasoning (no content, no parsed call) is a fault.
+        let reply = json!({"choices": [{"finish_reason": "stop", "message": {
+            "content": "I'll describe the file instead.",
+            "reasoning_content": "Should I emit <tool_call>? No."
+        }}]});
+        assert!(matches!(
+            classify_tool_reply(&reply),
+            ToolSmoke::NoCall { .. }
+        ));
+    }
+
+    #[test]
+    fn a_server_error_on_the_tools_request_is_a_fault() {
+        // Review finding: a template that throws when `tools` is present makes llama-server
+        // answer 500; that is the fault the check exists for, not "could not run".
+        let v = classify_http_error(500, "Failed to parse tool call: unexpected token");
+        assert!(
+            matches!(v, ToolSmoke::Rejected { status: 500, .. }),
+            "{v:?}"
+        );
     }
 
     #[test]
