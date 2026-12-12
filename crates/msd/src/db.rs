@@ -558,6 +558,20 @@ impl Db {
         .await
     }
 
+    /// Mark a config `error` with `reason`, only if it is still Running (one statement: a pause
+    /// or drop made meanwhile stands). Returns whether it was marked.
+    pub async fn fail_config_if_running(&self, config_id: String, reason: String) -> Result<bool> {
+        self.write(move |conn| {
+            let n = conn.execute(
+                "UPDATE configs SET status = 'error', skip_or_fail_reason = ?1, updated_at = ?2
+                 WHERE id = ?3 AND status = 'running'",
+                params![reason, Utc::now().to_rfc3339(), config_id],
+            )?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
     pub async fn update_config_status(
         &self,
         config_id: String,

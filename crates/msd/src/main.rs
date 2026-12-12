@@ -7,6 +7,7 @@ mod evaluator;
 mod hopper;
 mod hw;
 mod ipc;
+mod load_check;
 mod logs;
 mod proxy;
 mod sandbox;
