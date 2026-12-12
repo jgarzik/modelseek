@@ -245,10 +245,14 @@ impl RunClock {
         // Open calls are served one at a time: the one being served started no earlier than its
         // send and no earlier than the end of the last finished call (time before that was the
         // finished call's service, already charged).
+        // Before any call has finished, the factor is unknown: the first call is charged when
+        // it ends (a slow config's first prefill would otherwise count at real time), and the
+        // real-time cap bounds a hang meanwhile.
         let in_flight = g
             .in_flight
             .values()
             .min()
+            .filter(|_| g.last_end.is_some())
             .map(|oldest| {
                 let from = g.last_end.map_or(*oldest, |e| e.max(*oldest));
                 now.saturating_duration_since(from).as_secs_f64()
@@ -365,6 +369,21 @@ mod tests {
                 .unwrap()
                 .contains("budget")
         );
+    }
+
+    #[test]
+    fn a_slow_first_call_does_not_use_up_the_budget_before_it_is_charged() {
+        // Review finding: with no call finished yet, the first call in flight was charged at
+        // real time (factor 1), so a slow config's long first prefill could end a 300 s run
+        // before its normalized charge (maybe 30 s) was known. It is charged when it ends;
+        // the real-time cap still bounds a hang.
+        let clock = RunClock::new(2000.0, 250.0);
+        clock.begin_at(0, at(&clock, 10));
+        let charged = clock.charged_secs_at(at(&clock, 400));
+        assert!((charged - 10.0).abs() < 1e-3, "{charged}");
+        clock.end_at(0, at(&clock, 400), 30_000.0, None);
+        let charged = clock.charged_secs_at(at(&clock, 400));
+        assert!((charged - 40.0).abs() < 1e-3, "{charged}");
     }
 
     #[test]

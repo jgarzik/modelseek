@@ -64,6 +64,48 @@ fn upsert_artifact_conn(conn: &Connection, art: &ArtifactRecord) -> Result<()> {
     Ok(())
 }
 
+fn upsert_config_conn(conn: &Connection, cfg: &ConfigRecord) -> Result<()> {
+    let rp_json = serde_json::to_string(&cfg.runtime_params)?;
+    conn.execute(
+        "INSERT INTO configs (
+            id, hardware_profile_id, model_id, artifact_id, device, backend,
+            backend_image_digest, context_size, runtime_params_json, chat_template_hash,
+            exec_mode, stage, status, skip_or_fail_reason, priority, created_at, updated_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
+         ON CONFLICT(id) DO UPDATE SET
+            status = CASE
+                WHEN configs.status IN ('dropped', 'error') THEN excluded.status
+                ELSE configs.status
+            END,
+            skip_or_fail_reason = CASE
+                WHEN configs.status IN ('dropped', 'error') THEN excluded.skip_or_fail_reason
+                ELSE configs.skip_or_fail_reason
+            END,
+            priority = MAX(configs.priority, excluded.priority),
+            updated_at = excluded.updated_at",
+        params![
+            &cfg.id,
+            &cfg.hardware_profile_id,
+            &cfg.model_id,
+            &cfg.artifact_id,
+            cfg.device.as_str(),
+            &cfg.backend,
+            &cfg.backend_image_digest,
+            cfg.context_size as i64,
+            rp_json,
+            &cfg.chat_template_hash,
+            cfg.exec_mode.as_str(),
+            cfg.stage as i64,
+            cfg.status.as_str(),
+            &cfg.skip_or_fail_reason,
+            cfg.priority,
+            &cfg.created_at,
+            &cfg.updated_at,
+        ],
+    )?;
+    Ok(())
+}
+
 fn archive_run(conn: &Connection, id: &str, reason: &str, now: &str) -> Result<bool> {
     let Some(run) = db_ro::get_run(conn, id)? else {
         return Ok(false);
@@ -453,44 +495,63 @@ impl Db {
     }
 
     pub async fn upsert_config(&self, cfg: ConfigRecord) -> Result<()> {
+        self.write(move |conn| upsert_config_conn(conn, &cfg)).await
+    }
+
+    /// Add a config on a model's most precise quant (and its artifact) in one transaction,
+    /// only if the model is still Active or Completed (not paused or dropped since the caller
+    /// read it) and no config with that id exists. A Completed model becomes Active. Returns
+    /// whether it was added.
+    pub async fn add_precise_config(&self, art: ArtifactRecord, cfg: ConfigRecord) -> Result<bool> {
         self.write(move |conn| {
-            let rp_json = serde_json::to_string(&cfg.runtime_params)?;
+            let tx = conn.transaction()?;
+            let status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM models WHERE id = ?1",
+                    params![cfg.model_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let exists = tx
+                .query_row(
+                    "SELECT 1 FROM configs WHERE id = ?1",
+                    params![cfg.id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if exists || !matches!(status.as_deref(), Some("active" | "completed")) {
+                return Ok(false);
+            }
+            upsert_artifact_conn(&tx, &art)?;
+            upsert_config_conn(&tx, &cfg)?;
+            tx.execute(
+                "UPDATE models SET status = 'active' WHERE id = ?1 AND status = 'completed'",
+                params![cfg.model_id],
+            )?;
+            tx.commit()?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Models still awaiting the one-time precise-quant check (see schema migration 5).
+    pub async fn models_awaiting_precise_check(&self) -> Result<std::collections::HashSet<String>> {
+        self.read(|conn| {
+            let mut st = conn.prepare("SELECT id FROM models WHERE precise_checked = 0")?;
+            let ids = st
+                .query_map([], |r| r.get(0))?
+                .collect::<rusqlite::Result<std::collections::HashSet<String>>>()?;
+            Ok(ids)
+        })
+        .await
+    }
+
+    pub async fn set_model_precise_checked(&self, model_id: String) -> Result<()> {
+        self.write(move |conn| {
             conn.execute(
-                "INSERT INTO configs (
-                    id, hardware_profile_id, model_id, artifact_id, device, backend,
-                    backend_image_digest, context_size, runtime_params_json, chat_template_hash,
-                    exec_mode, stage, status, skip_or_fail_reason, priority, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
-                 ON CONFLICT(id) DO UPDATE SET
-                    status = CASE
-                        WHEN configs.status IN ('dropped', 'error') THEN excluded.status
-                        ELSE configs.status
-                    END,
-                    skip_or_fail_reason = CASE
-                        WHEN configs.status IN ('dropped', 'error') THEN excluded.skip_or_fail_reason
-                        ELSE configs.skip_or_fail_reason
-                    END,
-                    priority = MAX(configs.priority, excluded.priority),
-                    updated_at = excluded.updated_at",
-                params![
-                    cfg.id,
-                    cfg.hardware_profile_id,
-                    cfg.model_id,
-                    cfg.artifact_id,
-                    cfg.device.as_str(),
-                    cfg.backend,
-                    cfg.backend_image_digest,
-                    cfg.context_size as i64,
-                    rp_json,
-                    cfg.chat_template_hash,
-                    cfg.exec_mode.as_str(),
-                    cfg.stage as i64,
-                    cfg.status.as_str(),
-                    cfg.skip_or_fail_reason,
-                    cfg.priority,
-                    cfg.created_at,
-                    cfg.updated_at,
-                ],
+                "UPDATE models SET precise_checked = 1 WHERE id = ?1",
+                params![model_id],
             )?;
             Ok(())
         })

@@ -521,21 +521,23 @@ pub fn needs_precise_config(existing: &[&ConfigRecord], best: &ArtifactRecord) -
 
 /// Give every model tested on a less precise quant than the most precise one that fits a
 /// config on that quant (see [`needs_precise_config`]), queued at stage 1 alongside its
-/// existing configs, whose results stand. Run in the background after startup (one Hugging
-/// Face listing per model); idempotent. Held models (paused, dropped, ...) and disabled
-/// devices are skipped.
+/// existing configs, whose results stand. A one-time pass (the user's decision for the models
+/// already added): only models awaiting it (schema migration 5) are looked at, and each is
+/// marked done once its quants were listed. Models added later chose their quants and are
+/// left alone. Run in the background after startup (one Hugging Face listing per model).
+/// Held models (paused, dropped, ...) wait for a later start; disabled devices are skipped.
 pub async fn add_precise_configs(st: &Arc<DaemonState>) -> Result<usize> {
     let (models, all_cfgs) = st
         .db
         .read(|conn| Ok((db_ro::list_models(conn)?, db_ro::list_configs(conn)?)))
         .await?;
+    let awaiting = st.db.models_awaiting_precise_check().await?;
     let hw_profile = st.hw_profile.read().await.clone();
     let enabled = &st.cfg.enabled_devices;
     let mut added = 0;
-    for m in models
-        .iter()
-        .filter(|m| matches!(m.status, ModelStatus::Active | ModelStatus::Completed))
-    {
+    for m in models.iter().filter(|m| {
+        awaiting.contains(&m.id) && matches!(m.status, ModelStatus::Active | ModelStatus::Completed)
+    }) {
         let mine: Vec<&ConfigRecord> = all_cfgs.iter().filter(|c| c.model_id == m.id).collect();
         let mut devices: Vec<HardwareTarget> = mine
             .iter()
@@ -546,6 +548,7 @@ pub async fn add_precise_configs(st: &Arc<DaemonState>) -> Result<usize> {
         devices.sort_by_key(|d| d.as_str());
         devices.dedup();
         if devices.is_empty() {
+            st.db.set_model_precise_checked(m.id.clone()).await?;
             continue;
         }
         let artifacts = match artifacts::resolve_model_artifacts(
@@ -586,34 +589,26 @@ pub async fn add_precise_configs(st: &Arc<DaemonState>) -> Result<usize> {
                 continue;
             }
             // Config ids name the file, not the model: two models resolving to one file (e.g.
-            // Inkling via its maker's repo and via ggml-org) share it. Test it once, and never
-            // move an existing config to another model.
-            let id = rec.id.clone();
-            if st
-                .db
-                .read(move |conn| db_ro::get_config(conn, &id))
-                .await?
-                .is_some()
-            {
-                continue;
-            }
-            st.db.upsert_artifact(art.clone()).await?;
-            info!(
-                model_id = %m.id,
-                device = %device,
-                quant = %art.quantization,
-                ctx = rec.context_size,
-                hybrid = rec.runtime_params.hybrid_offload,
-                "added a config on the most precise quant that fits"
+            // Inkling via its maker's repo and via ggml-org) share one, tested once. The add
+            // re-checks the model (not paused or dropped since the snapshot) and the id.
+            let (quant, ctx, hybrid) = (
+                art.quantization.clone(),
+                rec.context_size,
+                rec.runtime_params.hybrid_offload,
             );
-            st.db.upsert_config(rec).await?;
-            added += 1;
-            if m.status == ModelStatus::Completed {
-                st.db
-                    .update_model_status(m.id.clone(), ModelStatus::Active, None)
-                    .await?;
+            if st.db.add_precise_config(art.clone(), rec).await? {
+                info!(
+                    model_id = %m.id,
+                    device = %device,
+                    quant = %quant,
+                    ctx,
+                    hybrid,
+                    "added a config on the most precise quant that fits"
+                );
+                added += 1;
             }
         }
+        st.db.set_model_precise_checked(m.id.clone()).await?;
     }
     if added > 0 {
         st.schedule_notify.notify_waiters();
@@ -4312,6 +4307,79 @@ mod tests {
         )
         .unwrap();
         (a.quantization.clone(), ctx, hybrid)
+    }
+
+    #[tokio::test]
+    async fn a_precise_config_is_not_added_to_a_model_paused_or_dropped_meanwhile() {
+        // Review finding: the pass decides from a snapshot taken minutes earlier (one HF
+        // listing per model); the add re-checks the model in the same transaction.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let model = |id: &str, status| ModelRecord {
+            id: id.into(),
+            display_name: id.into(),
+            source_spec: id.into(),
+            priority: 100,
+            status,
+            error_message: None,
+            added_at: "now".into(),
+        };
+        let cfg_for = |m: &str| ConfigRecord {
+            id: format!("{m}-q8"),
+            model_id: m.into(),
+            artifact_id: format!("{m}-art"),
+            ..mk_cfg(
+                "x",
+                "x",
+                HardwareTarget::GpuNvidia,
+                1,
+                ConfigStatus::Queued,
+                100,
+            )
+        };
+        let art_for = |m: &str| ArtifactRecord {
+            id: format!("{m}-art"),
+            model_id: m.into(),
+            ..quant_art("Q8_0", 30.0)
+        };
+        // The "hw" profile the configs point at ("m" is an unrelated model).
+        seed_model_and_artifact(&st.db, ModelStatus::Active).await;
+        for (m, status) in [
+            ("done", ModelStatus::Completed),
+            ("paused", ModelStatus::Paused),
+            ("dropped", ModelStatus::Dropped),
+        ] {
+            st.db.upsert_model(model(m, status)).await.unwrap();
+        }
+        for m in ["done", "paused", "dropped"] {
+            let added = st
+                .db
+                .add_precise_config(art_for(m), cfg_for(m))
+                .await
+                .unwrap();
+            assert_eq!(added, m == "done", "{m}");
+        }
+        let (models, cfgs) = st
+            .db
+            .read(|c| Ok((db_ro::list_models(c)?, db_ro::list_configs(c)?)))
+            .await
+            .unwrap();
+        let status = |id: &str| models.iter().find(|m| m.id == id).unwrap().status;
+        assert_eq!(status("done"), ModelStatus::Active);
+        assert_eq!(status("paused"), ModelStatus::Paused);
+        assert!(cfgs.iter().any(|c| c.id == "done-q8"));
+        assert!(
+            !cfgs
+                .iter()
+                .any(|c| c.id == "paused-q8" || c.id == "dropped-q8")
+        );
+        // Adding it again (another model resolving to the same file) changes nothing.
+        assert!(
+            !st.db
+                .add_precise_config(art_for("done"), cfg_for("done"))
+                .await
+                .unwrap()
+        );
     }
 
     #[test]
