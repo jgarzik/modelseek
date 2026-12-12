@@ -357,6 +357,7 @@ Uses pinned container images per device flavor (digest-pinned in `config.toml`),
   - Docker: `--device /dev/dri/<intel_render_node>`, `--group-add <render_gid>`, env `GGML_VULKAN_DEVICE=0`.
   - Args: same + `--n-gpu-layers 999` (defaults to `f16` KV cache and `--flash-attn off` on Vulkan for broad Mesa ANV stability).
 - **Health & Load Time**: Polls `GET /health` (`503` while loading -> `200` when ready); wall-clock elapsed duration recorded as `model_load_secs`.
+- **Load check** (`crates/msd/src/load_check.rs`), once per load, before any scored run: the context the server actually serves (`/props` `n_ctx`) must be the config's, and one tool call under the config's own settings must come back parsed. Tool-call markup left as text in the content or reasoning means the chat template or llama.cpp's parser does not handle the model's format: the config is marked `error` with the excerpt instead of being scored as the model failing. A model that simply does not call, or a probe that cannot run, is logged only.
 - **Tool Calling**: `--jinja` enables GGUF-embedded chat templates and OpenAI tool-call parsing; `msd` reads the template metadata from the GGUF header and stores its SHA-256 in `configs.chat_template_hash` so broken tool parsers are immediately diagnosable.
 
 #### Phase 2 Adapters (Specced on Identical Trait)

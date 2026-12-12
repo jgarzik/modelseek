@@ -729,6 +729,59 @@ async fn active_work_is_model(st: &Arc<DaemonState>, model_id: &str) -> bool {
         .is_some_and(|a| a.model_id == model_id)
 }
 
+/// Check a freshly loaded server before scoring with it (see [`crate::load_check`]). Returns
+/// why the config must not be scored on it: a context smaller than the config's, or tool calls
+/// the server leaves unparsed (a harness fault that would score as the model failing). A probe
+/// that cannot run, or a model that just does not call the tool, is logged and not held
+/// against the config.
+async fn check_loaded_inference(
+    st: &Arc<DaemonState>,
+    inf: &RunningInference,
+    cfg_rec: &ConfigRecord,
+) -> Option<String> {
+    let aid = cfg_rec.artifact_id.clone();
+    let art = st
+        .db
+        .read(move |conn| db_ro::get_artifact(conn, &aid))
+        .await
+        .ok()
+        .flatten()?;
+    let settings =
+        match crate::settings_sources::current_settings(&st.cfg, &st.db, cfg_rec, &art, 0).await {
+            Some(cur) => cur.settings,
+            None => RunSettings {
+                model: config_model_settings(&cfg_rec.model_id, &art.hf_repo),
+                seed: 0,
+                sampling: None,
+            },
+        };
+    let (served, smoke) = match crate::load_check::probe(&inf.endpoint, &settings).await {
+        Ok(r) => r,
+        Err(e) => {
+            warn!(config_id = %cfg_rec.id, error = %e, "load check could not run; continuing");
+            return None;
+        }
+    };
+    if let Some(why) = crate::load_check::context_shortfall(cfg_rec.context_size, served) {
+        return Some(why);
+    }
+    use crate::load_check::ToolSmoke;
+    match smoke {
+        ToolSmoke::Parsed { reasoning } => {
+            info!(config_id = %cfg_rec.id, reasoning, served_ctx = ?served, "load check passed: tool call parsed");
+            None
+        }
+        ToolSmoke::NoCall { reasoning } => {
+            warn!(config_id = %cfg_rec.id, reasoning, "load check: the model did not call the tool (its choice); continuing");
+            None
+        }
+        ToolSmoke::Leaked { place, excerpt } => Some(format!(
+            "tool call left unparsed in the reply's {place} (chat template or llama.cpp tool \
+             parser does not handle this model's format): {excerpt}"
+        )),
+    }
+}
+
 /// Whether a config is still Running (not paused or dropped since the worker took it).
 async fn config_still_running(st: &Arc<DaemonState>, config_id: &str) -> bool {
     let id = config_id.to_string();
@@ -2550,6 +2603,22 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
                         load_secs = format!("{:.1}", inf.load_telemetry.model_load_secs),
                         "inference container ready"
                     );
+                    if let Some(fault) = check_loaded_inference(&st, &inf, &cfg_rec).await {
+                        error!(config_id = %cfg_rec.id, fault = %fault, "loaded model failed its checks; not scored");
+                        inf.stop(&docker, true).await;
+                        *st.active_artifact_id.write().await = None;
+                        let _ = st
+                            .db
+                            .update_config_status(
+                                cfg_rec.id.clone(),
+                                ConfigStatus::Error,
+                                None,
+                                Some(fault),
+                            )
+                            .await;
+                        update_parent_model_completion(&st, &cfg_rec.model_id).await;
+                        continue;
+                    }
                     last_artifact_id = Some(cfg_rec.artifact_id.clone());
                     warm_stage = Some(next_wu.stage);
                     warm_inf = Some(inf);
