@@ -86,10 +86,11 @@ match = [
   "google/gemma-4-31B-it", "unsloth/gemma-4-31B-it-GGUF",
 ]
 source = "https://huggingface.co/google/gemma-4-26B-A4B-it"
-note = "card's standardized settings (some GGUFs, e.g. BF16, carry none); thinking left at the template default (off): the card does not tie it to coding"
+note = "card's standardized settings (some GGUFs, e.g. BF16, carry none). Thinking on: the card's benchmark table labels only the Gemma 3 column 'no think', so its Gemma 4 coding/agentic scores (LiveCodeBench, Codeforces, Tau2) were measured thinking; Unsloth's llama-server example enables it too. Thinking on tool-call turns is kept, as the card asks"
 temperature = 1.0
 top_p = 0.95
 top_k = 64
+chat_template_kwargs = { enable_thinking = true }
 
 [[model]]
 match = [
