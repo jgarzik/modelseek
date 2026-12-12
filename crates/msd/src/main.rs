@@ -13,6 +13,7 @@ mod sandbox;
 mod state;
 mod suites;
 mod telemetry;
+mod upstream;
 
 use anyhow::{Context, Result};
 use chrono::Utc;

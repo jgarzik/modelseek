@@ -2029,6 +2029,7 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
     let mut warm_stage: Option<u32> = None;
     let mut last_artifact_id: Option<String> = None;
     let mut consecutive_run_errors: u32 = 0;
+    let mut upstream_retry_after: HashMap<String, Instant> = HashMap::new();
 
     loop {
         if st.shutting_down.load(Ordering::Relaxed) {
@@ -2039,6 +2040,64 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
         apply_pending_reruns(&st).await;
         if let Err(e) = decide_finals(&st).await {
             warn!(error = %e, "failed to decide L3 finals");
+        }
+        // Re-test models whose files changed on Hugging Face (each checked at most daily).
+        // Here, between runs, no run is using the files being replaced.
+        match crate::upstream::refresh_upstream(&st, &mut upstream_retry_after).await {
+            Ok(upgrades) => {
+                for u in &upgrades {
+                    if warm_inf
+                        .as_ref()
+                        .is_some_and(|inf| u.config_ids.contains(&inf.config_id))
+                        && let Some(inf) = warm_inf.take()
+                    {
+                        st.set_phase(ActivePhase::TearingDown {
+                            config_id: inf.config_id.clone(),
+                            device: inf.device,
+                        });
+                        inf.stop(&docker, true).await;
+                        warm_stage = None;
+                    }
+                    if last_artifact_id.as_deref() == Some(u.old_artifact_id.as_str()) {
+                        last_artifact_id = None;
+                    }
+                    {
+                        let mut active = st.active_artifact_id.write().await;
+                        if active.as_deref() == Some(u.old_artifact_id.as_str()) {
+                            *active = None;
+                        }
+                    }
+                    if st
+                        .current_snapshot()
+                        .prefetch
+                        .is_some_and(|p| p.artifact_id == u.old_artifact_id)
+                    {
+                        st.prefetch_cancel.notify_waiters();
+                    }
+                    if !st
+                        .in_flight_downloads
+                        .lock()
+                        .await
+                        .contains_key(&u.old_artifact_id)
+                    {
+                        match artifacts::delete_cached_artifact(&st.cfg, &st.db, &u.old_artifact_id)
+                            .await
+                        {
+                            Ok(freed) if freed > 0 => info!(
+                                artifact_id = %u.old_artifact_id,
+                                freed_mb = freed / (1024 * 1024),
+                                "deleted superseded model weights"
+                            ),
+                            Ok(_) => {}
+                            Err(e) => warn!(error = %e, "failed to delete superseded weights"),
+                        }
+                    }
+                }
+                if !upgrades.is_empty() {
+                    st.schedule_notify.notify_waiters();
+                }
+            }
+            Err(e) => warn!(error = %e, "upstream weights check failed"),
         }
 
         if st.paused.load(Ordering::Relaxed) {
@@ -3983,6 +4042,174 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((w, s), (0, 1));
+    }
+
+    fn upgraded(old: &str) -> ArtifactRecord {
+        ArtifactRecord {
+            id: format!("{old}-v2"),
+            model_id: "m".into(),
+            hf_repo: "org/m".into(),
+            hf_commit_sha: "def".into(),
+            filename: "m.gguf".into(),
+            shard_files: vec![],
+            format: ms_core::types::ArtifactFormat::Gguf,
+            quantization: "Q4_K_M".into(),
+            size_bytes: 2,
+            gguf_meta: None,
+            local_path: None,
+            sha256: Some("c".repeat(64)),
+            fetched_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn new_upstream_weights_retest_the_model_from_l1() {
+        // Finished and disqualified configs are re-tested too (results describe old files);
+        // dropped, errored and skipped ones are left alone.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let done = mk_cfg(
+            "done",
+            "art",
+            HardwareTarget::GpuNvidia,
+            3,
+            ConfigStatus::Completed,
+            100,
+        );
+        let dq = mk_cfg(
+            "dq",
+            "art",
+            HardwareTarget::GpuNvidia,
+            1,
+            ConfigStatus::Disqualified,
+            100,
+        );
+        let gone = mk_cfg(
+            "gone",
+            "art",
+            HardwareTarget::GpuNvidia,
+            1,
+            ConfigStatus::Dropped,
+            100,
+        );
+        let other = mk_cfg(
+            "other",
+            "art9",
+            HardwareTarget::GpuNvidia,
+            3,
+            ConfigStatus::Completed,
+            100,
+        );
+        let mut runs = runs_for("done", 4);
+        runs.extend(runs_for("other", 4));
+        seed(
+            &st.db,
+            ModelStatus::Completed,
+            vec![done, dq, gone, other],
+            runs,
+        )
+        .await;
+        let mut got = st
+            .db
+            .upgrade_artifact(
+                "art".into(),
+                upgraded("art"),
+                "weights changed upstream".into(),
+            )
+            .await
+            .unwrap();
+        got.sort();
+        assert_eq!(got, vec!["done".to_string(), "dq".to_string()]);
+        for id in ["done", "dq"] {
+            let c = config(&st, id).await;
+            assert_eq!(
+                (c.status, c.stage, c.artifact_id.as_str()),
+                (ConfigStatus::Queued, 1, "art-v2"),
+                "{id}"
+            );
+            assert!(
+                c.skip_or_fail_reason
+                    .unwrap()
+                    .contains("weights changed upstream")
+            );
+        }
+        let gone = config(&st, "gone").await;
+        assert_eq!(
+            (gone.status, gone.artifact_id.as_str()),
+            (ConfigStatus::Dropped, "art")
+        );
+        let (runs, model, new_art, checked) = st
+            .db
+            .read(|conn| {
+                Ok((
+                    db_ro::list_runs(
+                        conn,
+                        &RunsQuery {
+                            model_id: None,
+                            config_id: None,
+                            status: None,
+                            level: None,
+                            limit: None,
+                        },
+                    )?,
+                    db_ro::list_models(conn)?
+                        .into_iter()
+                        .find(|m| m.id == "m")
+                        .unwrap(),
+                    db_ro::get_artifact(conn, "art-v2")?,
+                    db_ro::artifacts_upstream_checked(conn)?,
+                ))
+            })
+            .await
+            .unwrap();
+        // done's runs archived; the other artifact's config untouched.
+        assert!(runs.iter().all(|r| r.config_id == "other"));
+        assert!(!runs.is_empty());
+        assert_eq!(model.status, ModelStatus::Active);
+        assert_eq!(new_art.unwrap().hf_commit_sha, "def");
+        assert!(checked.get("art-v2").cloned().flatten().is_some());
+    }
+
+    #[tokio::test]
+    async fn new_upstream_weights_keep_a_paused_model_paused() {
+        // The user resumes it when they choose; then it runs the new files from L1.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let c = mk_cfg(
+            "p",
+            "art",
+            HardwareTarget::GpuNvidia,
+            2,
+            ConfigStatus::Paused,
+            100,
+        );
+        seed(&st.db, ModelStatus::Paused, vec![c], runs_for("p", 4)).await;
+        let got = st
+            .db
+            .upgrade_artifact(
+                "art".into(),
+                upgraded("art"),
+                "weights changed upstream".into(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got, vec!["p".to_string()]);
+        let c = config(&st, "p").await;
+        assert_eq!(
+            (c.status, c.stage, c.artifact_id.as_str()),
+            (ConfigStatus::Paused, 1, "art-v2")
+        );
+        let m = st
+            .db
+            .read(|conn| {
+                Ok(db_ro::list_models(conn)?
+                    .into_iter()
+                    .find(|m| m.id == "m")
+                    .unwrap())
+            })
+            .await
+            .unwrap();
+        assert_eq!(m.status, ModelStatus::Paused);
     }
 
     #[tokio::test]

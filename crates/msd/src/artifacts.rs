@@ -119,14 +119,17 @@ struct CandidateGguf {
     primary_oid: Option<String>,
 }
 
-fn build_hf_client(cfg: &MsConfig) -> Result<(reqwest::Client, Option<String>)> {
+pub(crate) fn build_hf_client(cfg: &MsConfig) -> Result<(reqwest::Client, Option<String>)> {
     let client = reqwest::Client::builder()
         .user_agent("modelseek/0.1")
         .build()?;
     Ok((client, cfg.resolve_hf_token()))
 }
 
-fn apply_auth(rb: reqwest::RequestBuilder, token: &Option<String>) -> reqwest::RequestBuilder {
+pub(crate) fn apply_auth(
+    rb: reqwest::RequestBuilder,
+    token: &Option<String>,
+) -> reqwest::RequestBuilder {
     if let Some(t) = token {
         rb.bearer_auth(t)
     } else {
@@ -1065,7 +1068,7 @@ const MANIFEST_FILE: &str = ".sha256-manifest.json";
 /// Written only after every file of the artifact matched its manifest hash.
 const VERIFIED_MARKER: &str = ".verified";
 
-fn artifact_files(art: &ArtifactRecord) -> Vec<String> {
+pub(crate) fn artifact_files(art: &ArtifactRecord) -> Vec<String> {
     if art.shard_files.is_empty() {
         vec![art.filename.clone()]
     } else {
@@ -1113,6 +1116,51 @@ fn expected_sha256_manifest(
         }
     }
     Ok(out)
+}
+
+/// The SHA-256 of each file of `art` as pinned when it was resolved: its saved manifest if the
+/// weights are on disk, else Hugging Face's file list at the pinned commit (not saved, so no
+/// cache directory appears for weights that are not there). For the upstream check.
+pub(crate) async fn pinned_manifest(
+    cfg: &MsConfig,
+    art: &ArtifactRecord,
+) -> Result<HashMap<String, String>> {
+    let files = artifact_files(art);
+    if let Ok(raw) = fs::read(cfg.models_cache_dir().join(&art.id).join(MANIFEST_FILE))
+        && let Ok(saved) = serde_json::from_slice::<HashMap<String, String>>(&raw)
+        && files.iter().all(|f| saved.contains_key(f))
+    {
+        return Ok(saved);
+    }
+    let (client, token) = build_hf_client(cfg)?;
+    let url = format!(
+        "https://huggingface.co/api/models/{}/tree/{}?recursive=1",
+        art.hf_repo, art.hf_commit_sha
+    );
+    let resp = apply_auth(client.get(&url).timeout(Duration::from_secs(60)), &token)
+        .send()
+        .await?;
+    if !resp.status().is_success() {
+        bail!(
+            "HF file list for {} returned {}",
+            art.hf_repo,
+            resp.status()
+        );
+    }
+    expected_sha256_manifest(resp.json().await?, &files)
+}
+
+/// GGUF metadata from the header of `filename` at `commit` (one small range request).
+pub(crate) async fn remote_gguf_meta(
+    cfg: &MsConfig,
+    repo: &str,
+    commit: &str,
+    filename: &str,
+) -> Option<GgufMeta> {
+    let (client, token) = build_hf_client(cfg).ok()?;
+    fetch_remote_gguf_header(&client, &token, repo, commit, filename)
+        .await
+        .ok()
 }
 
 /// The artifact's saved manifest, or a fresh one from Hugging Face (saved for next time).

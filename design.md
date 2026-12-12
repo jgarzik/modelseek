@@ -381,6 +381,7 @@ When the user supplies a model identifier (`msc add <input>`), the resolver supp
      2. Search HF Hub API (`author` filter against configurable trusted quantizer list: `["ggml-org", "unsloth", "bartowski", "lmstudio-community", "Qwen", "mistralai"]`) matching the base model name + `-GGUF`.
      3. Select requested quant set (default MVP sweep: `["Q4_K_M", "Q8_0"]` for fast signal, or full `["Q3_K_M", "Q4_K_M", "Q5_K_M", "Q6_K", "Q8_0"]` when `--quant-sweep` is set).
      4. Pin exact repo commit SHA + file OID/SHA-256 + split-GGUF shard list (e.g., `*-00001-of-00002.gguf`)!
+     5. **Keep the pin current**: results describe the exact files tested, and publishers replace files (a fixed quant, an updated fine-tune). Between runs, the serial worker compares each artifact in use (not dropped, errored or skipped) with its repo's `main` once its last check is older than 24 h (never-checked artifacts at once, so before a model's first run): one `GET /api/models/{repo}/revision/main?blobs=true` per repo, which lists every file's LFS SHA-256. If a file changed, a new artifact is pinned to the new commit, every config on the old one switches to it and starts again at L1 (Paused configs stay paused) with its runs archived to `superseded_runs`, and the old weights are unloaded and deleted. A file gone upstream is logged and the tested copy kept; a failed check is retried after an hour.
 3. **Direct HuggingFace URL** (e.g., pasted from browser/AI search).
 4. **Local GGUF file path**: `file:///path/to/model.gguf` (hashed and indexed without copying).
 

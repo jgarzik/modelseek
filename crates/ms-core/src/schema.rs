@@ -37,6 +37,11 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         "ALTER TABLE runs ADD COLUMN settings_stamp TEXT;
          ALTER TABLE runs ADD COLUMN settings_json TEXT;",
     ),
+    (
+        4,
+        // When an artifact's files were last compared with its Hugging Face repo's `main`.
+        "ALTER TABLE model_artifacts ADD COLUMN upstream_checked_at TEXT;",
+    ),
 ];
 
 /// The schema version this build reads and writes.
