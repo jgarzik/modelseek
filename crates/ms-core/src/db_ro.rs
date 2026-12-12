@@ -438,7 +438,9 @@ pub fn list_runs(conn: &Connection, q: &RunsQuery) -> Result<Vec<RunRecord>> {
     }
     if let Some(ref st) = q.status {
         if st == "failed" {
-            sql.push_str(" AND (r.passed = 0 OR r.status IN ('timeout','loop_abort','error'))");
+            sql.push_str(
+                " AND (r.passed = 0 OR r.status IN ('timeout','loop_abort','turn_limit','error'))",
+            );
         } else {
             sql.push_str(" AND r.status = ?");
             binds.push(st.clone().into());
@@ -625,7 +627,7 @@ pub fn queue_counts(conn: &Connection, enabled: &[HardwareTarget]) -> Result<Que
         pruned_configs: count_sql("SELECT COUNT(*) FROM configs WHERE status = 'pruned'")?,
         skipped_configs: count_sql("SELECT COUNT(*) FROM configs WHERE status = 'skipped'")?,
         total_runs_completed: count_sql(
-            "SELECT COUNT(*) FROM runs WHERE status IN ('completed','timeout','loop_abort','error')",
+            "SELECT COUNT(*) FROM runs WHERE status IN ('completed','timeout','loop_abort','turn_limit','error')",
         )?,
         disabled_device_configs: count_sql(&format!(
             "SELECT COUNT(*) FROM configs WHERE status IN \
@@ -663,4 +665,51 @@ pub fn artifact_active_refcount(
         |r| r.get(0),
     )?;
     Ok(c.max(0) as usize)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn turn_limited_runs_count_as_finished_and_failed() {
+        // Review finding: these two status lists were written before `turn_limit` existed.
+        // A turn-limited run is a finished, failed run like a loop abort or timeout.
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::schema::migrate(&mut conn, None).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        for (i, (status, passed)) in [
+            ("completed", Some(true)),
+            ("loop_abort", None),
+            ("turn_limit", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO runs (id, config_id, task_id, repeat_idx, opencode_version,
+                                   opencode_sha256, status, passed)
+                 VALUES (?1, 'cfg', 't', ?2, 'v', 'sha', ?3, ?4)",
+                rusqlite::params![status, i as i64, status, passed],
+            )
+            .unwrap();
+        }
+        assert_eq!(queue_counts(&conn, &[]).unwrap().total_runs_completed, 3);
+        let failed: Vec<String> = list_runs(
+            &conn,
+            &RunsQuery {
+                model_id: None,
+                config_id: None,
+                status: Some("failed".into()),
+                level: None,
+                limit: None,
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+        assert_eq!(failed.len(), 2, "{failed:?}");
+        assert!(failed.contains(&"turn_limit".to_string()), "{failed:?}");
+    }
 }

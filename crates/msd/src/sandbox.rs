@@ -608,11 +608,6 @@ mod tests {
         assert!(ok, "extracted patch must apply cleanly via git apply");
     }
 
-    /// Real Docker end-to-end test:
-    /// 1. Mock OpenAI server returns a bash tool call that edits src/lib.rs (and verifies no internet & no /hidden access).
-    /// 2. OpenCode 2.4.3 inside `modelseek/sandbox-dev:v1` (`--network none --read-only`) executes via ms-bridge -> proxy.sock -> msd::proxy.
-    /// 3. Sandbox extracts patch.diff; Evaluator applies patch to a fresh repo with hidden/:ro and asserts PASS.
-    /// 4. Verifies zero leftover containers or work directories.
     #[test]
     fn a_turn_cap_stop_is_not_reported_as_a_loop() {
         assert_eq!(
@@ -622,6 +617,11 @@ mod tests {
         assert_eq!(stop_status(false).0, RunStatus::LoopAbort);
     }
 
+    /// Real Docker end-to-end test:
+    /// 1. Mock OpenAI server returns a bash tool call that edits src/lib.rs (and verifies no internet & no /hidden access).
+    /// 2. OpenCode 2.4.3 inside `modelseek/sandbox-dev:v1` (`--network none --read-only`) executes via ms-bridge -> proxy.sock -> msd::proxy.
+    /// 3. Sandbox extracts patch.diff; Evaluator applies patch to a fresh repo with hidden/:ro and asserts PASS.
+    /// 4. Verifies zero leftover containers or work directories.
     #[tokio::test]
     async fn docker_mock_llm_sandbox_and_evaluator_end_to_end() {
         let Ok(docker) = DockerCtl::connect(
