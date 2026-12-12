@@ -631,7 +631,7 @@ pub fn queue_counts(conn: &Connection, enabled: &[HardwareTarget]) -> Result<Que
 /// A config that finished its L3 screen (repeat 0 of every L3 task) and waits at Stage 3 for
 /// the finals decision, which comes only after every other config's screen. It holds no claim
 /// on its weights meanwhile: they may be reclaimed and are fetched again if it makes the finals.
-const SCREENED_WAITING: &str = "status = 'passed_l2' AND stage = 3
+const SCREENED_WAITING: &str = "status IN ('passed_l2', 'queued') AND stage = 3
     AND (SELECT COUNT(*) FROM tasks WHERE level = 'L3') > 0
     AND (SELECT COUNT(DISTINCT r.task_id) FROM runs r JOIN tasks t ON t.id = r.task_id
          WHERE r.config_id = configs.id AND r.repeat_idx = 0 AND t.level = 'L3'
