@@ -50,6 +50,18 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         "ALTER TABLE models ADD COLUMN precise_checked INTEGER NOT NULL DEFAULT 1;
          UPDATE models SET precise_checked = 0;",
     ),
+    (
+        6,
+        // Runs stopped by the turn cap now have their own status, `turn_limit`; before, the
+        // cap reused `loop_abort`. Relabel the past ones: a loop abort at or past its level's
+        // cap (L1 40, L2 80, L3 150: the defaults, the only caps ever set). A real loop is
+        // caught well before the cap (4 identical or 8 same-tool calls in a row).
+        "UPDATE runs SET status = 'turn_limit'
+          WHERE status = 'loop_abort'
+            AND total_requests >= (SELECT CASE t.level WHEN 'L1' THEN 40 WHEN 'L2' THEN 80
+                                                       ELSE 150 END
+                                     FROM tasks t WHERE t.id = runs.task_id);",
+    ),
 ];
 
 /// The schema version this build reads and writes.
@@ -223,6 +235,52 @@ mod tests {
             .unwrap()
         };
         assert_eq!((flag("old"), flag("new")), (0, 1));
+    }
+
+    #[test]
+    fn loop_aborts_at_the_turn_cap_are_relabeled_turn_limit() {
+        // Live finding: every `loop_abort` in the campaign database was a run that reached its
+        // level's turn cap (L1 40, L2 80, L3 150, the only caps ever used) while making
+        // progress, not a tool-call loop.
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_with(&mut conn, &MIGRATIONS[..4], None).unwrap();
+        // Only run statuses matter here, not the config rows runs point at.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        for (id, level) in [("a", "L1"), ("b", "L2"), ("c", "L3")] {
+            conn.execute(
+                "INSERT INTO tasks (id, suite_name, level, category, weight, timeout_secs,
+                                    fixture_hash, fixture_path)
+                 VALUES (?1, 's', ?2, 'x', 1, 60, 'h', 'p')",
+                [id, level],
+            )
+            .unwrap();
+        }
+        let run = |c: &Connection, id: &str, task: &str, status: &str, turns: i64| {
+            c.execute(
+                "INSERT INTO runs (id, config_id, task_id, repeat_idx, opencode_version,
+                                   opencode_sha256, status, total_requests)
+                 VALUES (?1, 'cfg', ?2, (SELECT COUNT(*) FROM runs), 'v', 'sha', ?3, ?4)",
+                rusqlite::params![id, task, status, turns],
+            )
+            .unwrap();
+        };
+        run(&conn, "l1-cap", "a", "loop_abort", 40);
+        run(&conn, "l2-cap", "b", "loop_abort", 80);
+        run(&conn, "l3-cap", "c", "loop_abort", 150);
+        run(&conn, "l3-loop", "c", "loop_abort", 64);
+        run(&conn, "l2-loop", "b", "loop_abort", 30);
+        run(&conn, "l3-done", "c", "completed", 150);
+        migrate(&mut conn, None).unwrap();
+        let status = |id: &str| -> String {
+            conn.query_row("SELECT status FROM runs WHERE id = ?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(status("l1-cap"), "turn_limit");
+        assert_eq!(status("l2-cap"), "turn_limit");
+        assert_eq!(status("l3-cap"), "turn_limit");
+        assert_eq!(status("l3-loop"), "loop_abort");
+        assert_eq!(status("l2-loop"), "loop_abort");
+        assert_eq!(status("l3-done"), "completed");
     }
 
     #[test]

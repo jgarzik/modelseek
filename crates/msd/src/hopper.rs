@@ -3160,7 +3160,7 @@ async fn execute_single_run(
     let clock_cb = clock.clone();
     let turn_cb = Arc::new(move |tn: crate::proxy::TurnNotification| {
         let msg = format!(
-            "[proxy] turn={} status={} ttft={:.0}ms pre={:.1}t/s dec={:.1}t/s in={} out={} tools={} malformed={}{}",
+            "[proxy] turn={} status={} ttft={:.0}ms pre={:.1}t/s dec={:.1}t/s in={} out={} tools={} malformed={}{}{}",
             tn.seq_idx,
             tn.http_status,
             tn.ttft_ms.unwrap_or(0.0),
@@ -3172,6 +3172,11 @@ async fn execute_single_run(
             tn.malformed,
             if tn.loop_triggered {
                 " loop_guard=ABORT"
+            } else {
+                ""
+            },
+            if tn.turn_limit_reached {
+                " turn_limit=STOP"
             } else {
                 ""
             },
@@ -3256,7 +3261,7 @@ async fn execute_single_run(
         task_rec.timeout_secs,
         Some(clock.clone()),
         st.cfg.run_wall_cap_factor,
-        proxy.loop_abort_notify.clone(),
+        proxy.stop.clone(),
         Some(st.active_cancel.clone()),
         Some(log_writer.clone()),
     )
@@ -3272,11 +3277,12 @@ async fn execute_single_run(
             log_writer.append(
                 LogStream::Msd,
                 format!(
-                    "[msd] sandbox finished status={} exit={} files_changed={} loop_aborted={}",
+                    "[msd] sandbox finished status={} exit={} files_changed={} loop_aborted={} turn_limited={}",
                     s.status.as_str(),
                     s.exit_code,
                     s.files_changed.len(),
-                    proxy_sum.loop_aborted
+                    proxy_sum.loop_aborted,
+                    proxy_sum.turn_limited
                 ),
             );
             (

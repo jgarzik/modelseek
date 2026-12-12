@@ -464,6 +464,8 @@ pub enum RunStatus {
     Completed,
     Timeout,
     LoopAbort,
+    /// Stopped at the agent's turn cap (`max_turns_l1/l2/l3`): out of turns, not looping.
+    TurnLimit,
     Error,
     Interrupted,
     Cancelled,
@@ -477,6 +479,7 @@ impl RunStatus {
             Self::Completed => "completed",
             Self::Timeout => "timeout",
             Self::LoopAbort => "loop_abort",
+            Self::TurnLimit => "turn_limit",
             Self::Error => "error",
             Self::Interrupted => "interrupted",
             Self::Cancelled => "cancelled",
@@ -489,6 +492,7 @@ impl RunStatus {
             Self::Completed
                 | Self::Timeout
                 | Self::LoopAbort
+                | Self::TurnLimit
                 | Self::Error
                 | Self::Interrupted
                 | Self::Cancelled
@@ -505,6 +509,7 @@ impl FromStr for RunStatus {
             "completed" => Ok(Self::Completed),
             "timeout" => Ok(Self::Timeout),
             "loop_abort" => Ok(Self::LoopAbort),
+            "turn_limit" => Ok(Self::TurnLimit),
             "error" => Ok(Self::Error),
             "interrupted" => Ok(Self::Interrupted),
             "cancelled" => Ok(Self::Cancelled),

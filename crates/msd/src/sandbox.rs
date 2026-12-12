@@ -44,6 +44,16 @@ pub fn max_output_tokens(context_size: u32) -> u32 {
     (context_size / 4).max(4096)
 }
 
+/// The run status and log reason for a stop the proxy asked for: the turn cap, or a tool-call
+/// loop.
+fn stop_status(turn_limited: bool) -> (RunStatus, &'static str) {
+    if turn_limited {
+        (RunStatus::TurnLimit, "turn limit reached")
+    } else {
+        (RunStatus::LoopAbort, "consecutive tool-call loop detected")
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn run_sandbox(
     docker: &DockerCtl,
@@ -61,7 +71,7 @@ pub async fn run_sandbox(
     timeout_secs: u64,
     clock: Option<Arc<crate::budget::RunClock>>,
     wall_cap_factor: f64,
-    loop_abort_notify: Arc<Notify>,
+    proxy_stop: crate::proxy::ProxyStop,
     cancel_notify: Option<Arc<Notify>>,
     log_writer: Option<Arc<RunLogWriter>>,
 ) -> Result<SandboxOutcome> {
@@ -336,13 +346,14 @@ pub async fn run_sandbox(
             docker.stop_and_remove_container(&cid, 15).await;
             (RunStatus::Timeout, -1, charged)
         }
-        _ = loop_abort_notify.notified() => {
+        _ = proxy_stop.notify.notified() => {
             let charged = charged_now();
+            let (status, why) = stop_status(proxy_stop.turn_limited());
             if let Some(ref lw) = log_writer {
-                lw.append(LogStream::Msd, "[msd] consecutive tool-call loop detected; aborting sandbox");
+                lw.append(LogStream::Msd, format!("[msd] {why}; stopping sandbox"));
             }
             docker.kill_and_remove_container(&cid).await;
-            (RunStatus::LoopAbort, -1, charged)
+            (status, -1, charged)
         }
         _ = cancel_fut => {
             let charged = charged_now();
@@ -602,6 +613,15 @@ mod tests {
     /// 2. OpenCode 2.4.3 inside `modelseek/sandbox-dev:v1` (`--network none --read-only`) executes via ms-bridge -> proxy.sock -> msd::proxy.
     /// 3. Sandbox extracts patch.diff; Evaluator applies patch to a fresh repo with hidden/:ro and asserts PASS.
     /// 4. Verifies zero leftover containers or work directories.
+    #[test]
+    fn a_turn_cap_stop_is_not_reported_as_a_loop() {
+        assert_eq!(
+            stop_status(true),
+            (RunStatus::TurnLimit, "turn limit reached")
+        );
+        assert_eq!(stop_status(false).0, RunStatus::LoopAbort);
+    }
+
     #[tokio::test]
     async fn docker_mock_llm_sandbox_and_evaluator_end_to_end() {
         let Ok(docker) = DockerCtl::connect(
@@ -833,7 +853,7 @@ mod tests {
             90,
             None,
             4.0,
-            proxy.loop_abort_notify.clone(),
+            proxy.stop.clone(),
             None,
             Some(lw.clone()),
         )
