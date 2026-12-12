@@ -1,61 +1,40 @@
-# Manufacturer-recommended inference settings, from each model's Hugging Face card.
+# Model-card overrides on top of each model's own defaults.
 #
-# Every run sends these with each request (see ms_core::model_settings). A model without an
-# entry gets no sampling overrides: llama.cpp then applies its own defaults and any
-# `general.sampling.*` values embedded in the GGUF.
+# Policy: a model runs with the sampling defaults its maker ships in the GGUF
+# (`general.sampling.*`, copied from its generation_config), which llama.cpp applies when a
+# request sets none. The proxy removes the client's own sampling fields, so nothing else
+# leaks in. An entry here overrides those defaults only where the model's Hugging Face card
+# indicates something different for coding / agentic use, or states a value the GGUF does not
+# carry (e.g. min_p, where llama.cpp would otherwise use its generic 0.05, or a chat-template
+# switch the card recommends for agents). A model whose card matches its GGUF has an entry with
+# no values: that records it was reviewed.
 #
-# Preset choice: our suites are agentic coding in an opencode harness, so each entry takes the
-# card's agentic / SWE-bench / Terminal-Bench settings where the card gives them, else its
-# coding preset, else its general (thinking) preset. Values the chosen source leaves out are
-# taken from the same card's thinking-mode preset. Where the card states no sampling at all,
-# the maker's generation_config values (embedded in its GGUF as general.sampling.*) are used;
-# anything neither states is left unset.
 # `match` lists the original repo and the GGUF repos (case-insensitive, compared with both the
-# model id and the artifact's repo).
-#
-# Changing an entry changes its settings hash: at the next daemon start every run of that
-# model measured under other settings is archived and run again.
+# model id and the artifact's repo). Changing an entry changes its settings stamp: at the next
+# daemon start every run of that model measured under other settings is archived and re-run.
 
 [[model]]
 match = ["Qwen/Qwen3.6-35B-A3B", "ggml-org/Qwen3.6-35B-A3B-GGUF"]
 source = "https://huggingface.co/Qwen/Qwen3.6-35B-A3B"
-preset = "SWE-bench/Terminal-Bench footnotes (temp 1.0, top_p 0.95, top_k 20); min_p, penalties from thinking-general"
-temperature = 1.0
-top_p = 0.95
-top_k = 20
+note = "GGUF 1.0/0.95/top_k 20 = the card's SWE-bench/Terminal-Bench settings; card min_p 0; preserved thinking recommended for agents"
 min_p = 0.0
-presence_penalty = 1.5
-repetition_penalty = 1.0
 chat_template_kwargs = { preserve_thinking = true }
 
 [[model]]
 match = ["Qwen/Qwen4-35B-A3B", "unsloth/Qwen4-35B-A3B-GGUF", "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"]
 source = "https://huggingface.co/Qwen/Qwen4-35B-A3B"
-preset = "thinking mode (no agentic preset); the Uncensored fork's chat preset (temp 0.35, 1024 tokens) is not for agentic use"
-temperature = 1.0
-top_p = 0.95
-top_k = 20
+note = "GGUF = card thinking preset; card min_p 0; preserve_thinking and reasoning_effort high are template defaults. The Uncensored fork's chat preset (temp 0.35, 1024 tokens) is not for agentic use"
 min_p = 0.0
-presence_penalty = 0.0
-repetition_penalty = 1.0
-chat_template_kwargs = { preserve_thinking = true, reasoning_effort = "high" }
 
 [[model]]
 match = ["Qwen/Qwen3-Coder-30B-A3B-Instruct", "ggml-org/Qwen3-Coder-30B-A3B-Instruct-GGUF"]
 source = "https://huggingface.co/Qwen/Qwen3-Coder-30B-A3B-Instruct"
-preset = "single preset (non-thinking coder)"
-temperature = 0.7
-top_p = 0.8
-top_k = 20
-repetition_penalty = 1.05
+note = "GGUF 0.7/0.8/top_k 20/repeat 1.05 = the card's preset"
 
 [[model]]
 match = ["Qwen/Qwen3-Coder-Next", "Qwen/Qwen3-Coder-Next-GGUF"]
 source = "https://huggingface.co/Qwen/Qwen3-Coder-Next"
-preset = "single preset (non-thinking coder)"
-temperature = 1.0
-top_p = 0.95
-top_k = 40
+note = "GGUF 1.0/0.95/top_k 40 = the card's preset; card's llama.cpp example sets min_p 0"
 min_p = 0.0
 
 [[model]]
@@ -65,13 +44,11 @@ match = [
   "Qwen/Qwen3.5-4B", "ggml-org/Qwen3.5-4B-GGUF",
 ]
 source = "https://huggingface.co/Qwen/Qwen3.5-27B"
-preset = "thinking, precise coding (no agentic footnotes); matches the GGUF-embedded defaults"
+note = "card's precise-coding preset (0.6/0.95/top_k 20, embedded in the unsloth GGUFs; the 4B BF16 GGUF has none); card min_p 0"
 temperature = 0.6
 top_p = 0.95
 top_k = 20
 min_p = 0.0
-presence_penalty = 0.0
-repetition_penalty = 1.0
 
 [[model]]
 match = [
@@ -79,48 +56,29 @@ match = [
   "Qwen/Qwen3.8-Flash-Next", "unsloth/Qwen3.8-Flash-Next-GGUF",
 ]
 source = "https://huggingface.co/Qwen/Qwen3.8-27B"
-preset = "SWE-bench Pro/DeepSWE footnotes (temp 1.0, top_p 0.95); top_k, min_p, penalties from thinking mode"
-temperature = 1.0
-top_p = 0.95
-top_k = 20
+note = "GGUF 1.0/0.95/top_k 20 = the card's thinking preset and SWE-bench settings; card min_p 0; preserved thinking on by default"
 min_p = 0.0
-presence_penalty = 0.0
-repetition_penalty = 1.0
-chat_template_kwargs = { preserve_thinking = true }
 
 [[model]]
 match = ["empero-ai/Qwen3.8-35B-A3B-Distill", "empero-ai/Qwen3.8-35B-A3B-Distill-GGUF"]
 source = "https://huggingface.co/empero-ai/Qwen3.8-35B-A3B-Distill"
-preset = "single preset (card warns greedy decoding loops)"
+note = "card recommends temp 0.6 (GGUF carries the base model's 1.0)"
 temperature = 0.6
-top_p = 0.95
-top_k = 20
 
 [[model]]
 match = ["ggml-org/Flint-v1.1-GGUF", "unsloth/flint-v1.1-GGUF", "RecursiveSI/flint-v1.1"]
 source = "https://huggingface.co/RecursiveSI/flint-v1.1"
-preset = "single preset, also used for SWE-bench and Terminal-Bench"
-temperature = 1.0
-top_p = 0.95
-top_k = 20
+note = "GGUF 1.0/0.95/top_k 20 = the card's settings, also used for SWE-bench and Terminal-Bench"
 
 [[model]]
 match = ["thinkingmachines/Inkling-2-Mini", "ggml-org/Inkling-2-Mini-GGUF", "unsloth/Inkling-2-Mini-GGUF"]
 source = "https://huggingface.co/thinkingmachines/Inkling-2-Mini"
-preset = "card states no sampling: values from the maker's generation_config (embedded in its GGUF); reasoning effort at its default (high)"
-temperature = 1.0
-top_p = 1.0
-top_k = 50
-min_p = 0.0
-chat_template_kwargs = { reasoning_effort = "high" }
+note = "card states no sampling; each GGUF's own defaults apply; reasoning effort at its default (high)"
 
 [[model]]
 match = ["ggml-org/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-GGUF", "nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"]
 source = "https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-BF16"
-preset = "recommended sampling, thinking on (the card's force_nonempty_content is not read by the GGUF chat template)"
-temperature = 1.0
-top_p = 0.95
-chat_template_kwargs = { enable_thinking = true }
+note = "GGUF 1.0/0.95 = the card's settings; thinking on by default; the card's force_nonempty_content is not read by the GGUF template"
 
 [[model]]
 match = [
@@ -128,11 +86,10 @@ match = [
   "google/gemma-4-31B-it", "unsloth/gemma-4-31B-it-GGUF",
 ]
 source = "https://huggingface.co/google/gemma-4-26B-A4B-it"
-preset = "standardized config for all use cases; thinking enabled (off unless requested)"
+note = "card's standardized settings (some GGUFs, e.g. BF16, carry none); thinking left at the template default (off): the card does not tie it to coding"
 temperature = 1.0
 top_p = 0.95
 top_k = 64
-chat_template_kwargs = { enable_thinking = true }
 
 [[model]]
 match = [
@@ -141,21 +98,18 @@ match = [
   "unsloth/Devstral-Small-2-24B-Instruct-2512-GGUF",
 ]
 source = "https://huggingface.co/mistralai/Devstral-Small-2-24B-Instruct-2512"
-preset = "temperature from the card's serving snippets (no other sampling stated)"
+note = "GGUF carries no sampling; temperature from the card's serving snippets"
 temperature = 0.15
 
 [[model]]
 match = ["ornith-ai/Ornith-1.5-35B-A3B", "ornith-ai/Ornith-1.5-35B-A3B-GGUF"]
 source = "https://huggingface.co/ornith-ai/Ornith-1.5-35B-A3B"
-preset = "SWE-bench/DeepSWE footnotes (temp 1.0, top_p 0.95); top_k from general"
-temperature = 1.0
-top_p = 0.95
-top_k = 20
+note = "GGUF 1.0/0.95/top_k 20 = the card's SWE-bench settings"
 
 [[model]]
 match = ["unsloth/Muse-Glimmer-30B-GGUF", "meta-models/Muse-Glimmer-30B"]
 source = "https://huggingface.co/meta-models/Muse-Glimmer-30B"
-preset = "single preset; reasoning strength is a system-prompt line, not set here"
+note = "GGUF carries no sampling; card's settings. Reasoning strength is a system-prompt line, not set here"
 temperature = 1.0
 top_p = 0.95
 top_k = 64
@@ -163,17 +117,14 @@ top_k = 64
 [[model]]
 match = ["zai-org/GLM-4.7-Flash", "unsloth/GLM-4.7-Flash-GGUF"]
 source = "https://huggingface.co/zai-org/GLM-4.7-Flash"
-preset = "Terminal/SWE-bench (temp 0.7, top_p 1.0); unsloth: min_p 0.01, repeat penalty off"
+note = "card's Terminal/SWE-bench settings (0.7, top_p 1.0; GGUF has the general 1.0/0.95); unsloth: min_p 0.01; preserved thinking for agents (clear_thinking false)"
 temperature = 0.7
 top_p = 1.0
 min_p = 0.01
-repetition_penalty = 1.0
+chat_template_kwargs = { clear_thinking = false }
 
 [[model]]
 match = ["Xylolabs/Ling-3.2-air-GGUF", "inclusionAI/Ling-3.2-air"]
 source = "https://huggingface.co/inclusionAI/Ling-3.2-air"
-preset = "single preset; thinking enabled as the card recommends"
-temperature = 1.0
-top_p = 0.95
-top_k = 20
+note = "GGUF 1.0/0.95/top_k 20 = the card's settings; card: enable thinking for better performance"
 chat_template_kwargs = { enable_thinking = true }

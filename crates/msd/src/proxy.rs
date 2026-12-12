@@ -1151,7 +1151,7 @@ mod tests {
     #[test]
     fn requests_carry_the_models_recommended_settings() {
         // Bug: every model ran at one harness-wide temperature 0.2 (and seed 42 on every
-        // repeat) instead of its manufacturer's recommended settings.
+        // repeat), overriding its maker's GGUF defaults and card recommendations.
         let settings = ms_core::model_settings::RunSettings {
             model: ms_core::model_settings::for_model(["Qwen/Qwen3.6-35B-A3B"]).cloned(),
             seed: 7,
@@ -1162,18 +1162,17 @@ mod tests {
             "chat_template_kwargs": {"keep": "me"},
         });
         apply_run_settings(req.as_object_mut().unwrap(), &settings);
+        // The GGUF already carries Qwen3.6's card settings: the client's temperature is
+        // dropped (llama.cpp applies the GGUF's), and only the card's overrides are added.
         assert_eq!(
-            req["temperature"], 1.0,
-            "the card's value replaces the client's"
+            req,
+            serde_json::json!({
+                "messages": [],
+                "min_p": 0.0,
+                "seed": 7,
+                "chat_template_kwargs": {"keep": "me", "preserve_thinking": true},
+            })
         );
-        assert_eq!(req["top_p"], serde_json::json!(0.95_f32));
-        assert_eq!(req["top_k"], 20);
-        assert_eq!(req["min_p"], 0.0);
-        assert_eq!(req["presence_penalty"], 1.5);
-        assert_eq!(req["repeat_penalty"], 1.0);
-        assert_eq!(req["seed"], 7);
-        assert_eq!(req["chat_template_kwargs"]["preserve_thinking"], true);
-        assert_eq!(req["chat_template_kwargs"]["keep"], "me");
 
         // No entry: the client's own sampling choices are dropped too, so the backend's (and
         // GGUF's) defaults apply and what the run used is what its stamp says. (Review

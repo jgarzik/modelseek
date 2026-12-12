@@ -2357,8 +2357,8 @@ async fn execute_single_run(
     if settings.model.is_none() {
         warn!(
             model_id = %cfg_rec.model_id,
-            "no model-card settings for this model (add it to model-settings.toml); \
-             running with backend defaults"
+            "no model-settings.toml entry for this model (review its card and add one); \
+             running with its GGUF defaults"
         );
     }
 

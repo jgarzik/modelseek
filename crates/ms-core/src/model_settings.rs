@@ -1,9 +1,11 @@
-//! Manufacturer-recommended inference settings per model (`model-settings.toml`, built in).
+//! Model-card overrides on top of each model's own defaults (`model-settings.toml`, built in).
 //!
-//! Models are tested with the settings their makers recommend on the model card, not with one
-//! harness-wide sampling choice. [`for_model`] resolves a model's entry; [`RunSettings`] is what
-//! a run actually sends (the entry plus a per-run seed), and its [`RunSettings::stamp`] is
-//! recorded on the run so results measured under other settings are re-run.
+//! Models run with the sampling defaults their makers ship in the GGUF (llama.cpp applies them
+//! when a request sets none; the proxy removes the client's own sampling fields), plus the
+//! overrides their Hugging Face card indicates for coding / agentic use. [`for_model`]
+//! resolves a model's entry; [`RunSettings`] is what a run sends (the overrides plus a per-run
+//! seed), and its [`RunSettings::stamp`] is recorded on the run so results measured under
+//! other settings are re-run.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -12,7 +14,7 @@ use std::sync::OnceLock;
 
 const TABLE: &str = include_str!("../model-settings.toml");
 
-/// One model's recommended settings, as listed in `model-settings.toml`.
+/// One model's card overrides, as listed in `model-settings.toml` (unset: the GGUF default).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ModelSettings {
@@ -22,9 +24,9 @@ pub struct ModelSettings {
     /// Where the values come from (model card URL).
     #[serde(default)]
     pub source: String,
-    /// Which of the card's presets was chosen, and why.
+    /// How the card's recommendations relate to the GGUF defaults, and why each override.
     #[serde(default)]
-    pub preset: String,
+    pub note: String,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
     pub top_k: Option<u32>,
@@ -122,11 +124,7 @@ mod tests {
                 "entry without a model-card source: {:?}",
                 m.matches
             );
-            assert!(
-                !m.preset.is_empty(),
-                "entry without preset note: {:?}",
-                m.matches
-            );
+            assert!(!m.note.is_empty(), "entry without a note: {:?}", m.matches);
         }
     }
 
@@ -142,10 +140,11 @@ mod tests {
 
     #[test]
     fn models_resolve_by_model_id_or_gguf_repo() {
+        // Qwen3.6's GGUF already carries its card's agentic settings: only min_p and the
+        // preserved-thinking switch are overrides.
         let q = for_model(["Qwen/Qwen3.6-35B-A3B"]).unwrap();
-        assert_eq!(q.temperature, Some(1.0));
-        assert_eq!(q.top_k, Some(20));
-        assert_eq!(q.presence_penalty, Some(1.5));
+        assert_eq!(q.temperature, None);
+        assert_eq!(q.min_p, Some(0.0));
         assert_eq!(
             q.chat_template_kwargs["preserve_thinking"],
             Value::Bool(true)
@@ -178,7 +177,7 @@ mod tests {
         };
         assert_eq!(a.stamp(), b.stamp());
         let mut changed = q.unwrap();
-        changed.temperature = Some(0.6);
+        changed.min_p = Some(0.05);
         assert_ne!(a.stamp(), stamp_of(Some(&changed)));
         assert_ne!(a.stamp(), stamp_of(None));
         assert!(a.stamp().starts_with("card-v1:"));
