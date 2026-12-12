@@ -232,6 +232,12 @@ if timeout 120 /tmp/c03_hidden "$NONCE" > /tmp/c03_hidden.out 2>&1 \
   echo '{"compiled":true,"fail_to_pass_ok":3,"fail_to_pass_total":3,"pass_to_pass_ok":1,"pass_to_pass_total":1,"spec_compliant":true,"passed":true}' > /tmp/eval_result.json
   exit 0
 else
+  # Show why: the end of each test program's output (the hidden test stops at its first
+  # failed check, so its last lines name it).
+  echo "--- hidden test (last 40 lines)" >&2
+  tail -n 40 /tmp/c03_hidden.out >&2 2>/dev/null
+  echo "--- visible test_basic (last 40 lines; not run if the hidden test failed)" >&2
+  tail -n 40 /tmp/test_slab.out >&2 2>/dev/null
   echo '{"compiled":true,"fail_to_pass_ok":0,"fail_to_pass_total":3,"pass_to_pass_ok":0,"pass_to_pass_total":1,"spec_compliant":false,"passed":false}' > /tmp/eval_result.json
   exit 1
 fi

@@ -637,6 +637,72 @@ mod tests {
         }
     }
 
+    /// Files a grader script captures a program's output into (`> /tmp/x 2>&1`), other than
+    /// the verdict JSON.
+    fn captured_outputs(script: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for line in script.lines().filter(|l| l.contains("2>&1")) {
+            for (i, _) in line.match_indices("> /tmp/") {
+                let path: String = line[i + 2..]
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && *c != ';')
+                    .collect();
+                if !path.ends_with(".json") && !out.contains(&path) {
+                    out.push(path);
+                }
+            }
+        }
+        out
+    }
+
+    /// Whether the script prints `path` somewhere (cat, tail or head of it), so the eval log
+    /// shows why a run failed.
+    fn prints_file(script: &str, path: &str) -> bool {
+        script.lines().any(|l| {
+            l.contains(path)
+                && ["cat ", "tail ", "head "].iter().any(|cmd| l.contains(cmd))
+                && !l.contains(&format!("> {path}"))
+        })
+    }
+
+    #[test]
+    fn graders_print_the_output_they_capture() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../suites");
+        let mut checked = 0;
+        let mut hidden = Vec::new();
+        for suite in fs::read_dir(&root).unwrap().flatten() {
+            for task in fs::read_dir(suite.path()).unwrap().flatten() {
+                let Ok(script) = fs::read_to_string(task.path().join("hidden/evaluate.sh")) else {
+                    continue;
+                };
+                checked += 1;
+                for path in captured_outputs(&script) {
+                    if !prints_file(&script, &path) {
+                        hidden.push(format!("{}: {path}", task.path().display()));
+                    }
+                }
+            }
+        }
+        assert!(
+            checked > 20,
+            "found only {checked} graders under {}",
+            root.display()
+        );
+        assert!(
+            hidden.is_empty(),
+            "graders capture test output they never print, so a failure leaves no reason in the eval log: {hidden:?}"
+        );
+    }
+
+    #[test]
+    fn captured_output_detection() {
+        let s = "if timeout 9 /tmp/t > /tmp/t.out 2>&1; then\n  echo '{}' > /tmp/eval_result.json\nfi\n";
+        assert_eq!(captured_outputs(s), vec!["/tmp/t.out".to_string()]);
+        assert!(!prints_file(s, "/tmp/t.out"));
+        assert!(!prints_file("grep -q x /tmp/t.out", "/tmp/t.out"));
+        assert!(prints_file("tail -n 50 /tmp/t.out >&2", "/tmp/t.out"));
+    }
+
     #[test]
     fn pending_reports_new_and_changed_fixtures_only() {
         let disk = vec![
