@@ -228,6 +228,14 @@ async fn run_daemon(cfg: MsConfig, start_paused: bool) -> Result<()> {
             warn!(error = %e, "failed to queue timeouts from an older time rule for re-running")
         }
     }
+    match hopper::rerun_turn_limited(&db, &cfg).await {
+        Ok(0) => {}
+        Ok(n) => info!(
+            runs = n,
+            "queued runs stopped by a turn cap that no longer applies to run again"
+        ),
+        Err(e) => warn!(error = %e, "failed to queue turn-capped runs for re-running"),
+    }
 
     let st = state::DaemonState::new(cfg.clone(), db, hw_profile, hw_warnings);
     if start_paused {

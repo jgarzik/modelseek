@@ -1482,6 +1482,63 @@ pub fn timed_out_reruns(
     enabled: &[HardwareTarget],
     rules: &RerunRules,
 ) -> Vec<RerunPlan> {
+    stale_limit_reruns(
+        all_cfgs,
+        tasks,
+        runs,
+        held_models,
+        enabled,
+        rules,
+        |r, _| {
+            r.status == RunStatus::Timeout
+                && r.budget_policy.as_deref() != Some(crate::budget::POLICY)
+        },
+    )
+}
+
+/// Failed runs stopped by the agent's turn cap where the current cap (`caps`, per level L1,
+/// L2, L3; 0 = no cap) would not have stopped them, per config, planned for re-running under
+/// the same rule as [`timed_out_reruns`] (only where the outcome could change). A run stopped
+/// at a cap that still applies stands.
+pub fn turn_limited_reruns(
+    all_cfgs: &[ConfigRecord],
+    tasks: &[TaskRecord],
+    runs: &[RunRecord],
+    held_models: &std::collections::HashSet<String>,
+    enabled: &[HardwareTarget],
+    rules: &RerunRules,
+    caps: [u32; 3],
+) -> Vec<RerunPlan> {
+    stale_limit_reruns(
+        all_cfgs,
+        tasks,
+        runs,
+        held_models,
+        enabled,
+        rules,
+        |r, lvl| {
+            let cap = match lvl {
+                TaskLevel::L1 => caps[0],
+                TaskLevel::L2 => caps[1],
+                TaskLevel::L3 => caps[2],
+            };
+            r.status == RunStatus::TurnLimit
+                && (cap == 0 || r.total_requests.unwrap_or(0) < u64::from(cap))
+        },
+    )
+}
+
+/// Failed runs that `is_stale` says ended on a limit that no longer applies, per config, where
+/// re-running them could change the outcome (see [`timed_out_reruns`] for the rule).
+fn stale_limit_reruns(
+    all_cfgs: &[ConfigRecord],
+    tasks: &[TaskRecord],
+    runs: &[RunRecord],
+    held_models: &std::collections::HashSet<String>,
+    enabled: &[HardwareTarget],
+    rules: &RerunRules,
+    is_stale: impl Fn(&RunRecord, TaskLevel) -> bool,
+) -> Vec<RerunPlan> {
     let level: HashMap<&str, TaskLevel> = tasks.iter().map(|t| (t.id.as_str(), t.level)).collect();
     let mut out = Vec::new();
     for c in all_cfgs {
@@ -1498,10 +1555,10 @@ pub fn timed_out_reruns(
             .iter()
             .filter(|r| {
                 r.config_id == c.id
-                    && r.status == RunStatus::Timeout
-                    && r.budget_policy.as_deref() != Some(crate::budget::POLICY)
                     && r.passed != Some(true)
-                    && level.contains_key(r.task_id.as_str())
+                    && level
+                        .get(r.task_id.as_str())
+                        .is_some_and(|lvl| is_stale(r, *lvl))
             })
             .collect();
         if stale.is_empty() {
@@ -1883,6 +1940,70 @@ pub async fn rerun_old_clock_timeouts(
     db: &crate::db::Db,
     cfg: &ms_core::config::MsConfig,
 ) -> Result<usize> {
+    let (held_models, all_cfgs, tasks, runs) = rerun_inputs(db).await?;
+    let plan = timed_out_reruns(
+        &all_cfgs,
+        &tasks,
+        &runs,
+        &held_models,
+        &cfg.enabled_devices,
+        &rerun_rules_from(cfg),
+    );
+    apply_reruns(
+        db,
+        &plan,
+        &format!(
+            "timed out under an older time rule; re-run under {}",
+            crate::budget::POLICY
+        ),
+    )
+    .await
+}
+
+/// Re-run failed runs the agent's turn cap stopped where the current caps would not have (see
+/// [`turn_limited_reruns`]): archive them as superseded and re-open their configs. Run at
+/// startup next to [`rerun_old_clock_timeouts`]. Idempotent: under the same caps nothing new
+/// qualifies.
+pub async fn rerun_turn_limited(
+    db: &crate::db::Db,
+    cfg: &ms_core::config::MsConfig,
+) -> Result<usize> {
+    let (held_models, all_cfgs, tasks, runs) = rerun_inputs(db).await?;
+    let plan = turn_limited_reruns(
+        &all_cfgs,
+        &tasks,
+        &runs,
+        &held_models,
+        &cfg.enabled_devices,
+        &rerun_rules_from(cfg),
+        [cfg.max_turns_l1, cfg.max_turns_l2, cfg.max_turns_l3],
+    );
+    apply_reruns(
+        db,
+        &plan,
+        "stopped by a turn cap that no longer applies; re-run",
+    )
+    .await
+}
+
+fn rerun_rules_from(cfg: &ms_core::config::MsConfig) -> RerunRules {
+    RerunRules {
+        l1_fail_fast: cfg.l1_fail_fast_failures,
+        l1_min_pass_rate: cfg.l1_min_pass_rate,
+        margin: cfg.stage2_leader_margin,
+    }
+}
+
+/// What the startup re-run passes plan from: held models (not active or completed), configs,
+/// tasks and every run.
+async fn rerun_inputs(
+    db: &crate::db::Db,
+) -> Result<(
+    std::collections::HashSet<String>,
+    Vec<ConfigRecord>,
+    Vec<TaskRecord>,
+    Vec<RunRecord>,
+)> {
     let (models, all_cfgs, tasks, runs) = db
         .read(|conn| {
             Ok((
@@ -1902,33 +2023,12 @@ pub async fn rerun_old_clock_timeouts(
             ))
         })
         .await?;
-    let held_models: std::collections::HashSet<String> = models
+    let held_models = models
         .iter()
         .filter(|m| !matches!(m.status, ModelStatus::Completed | ModelStatus::Active))
         .map(|m| m.id.clone())
         .collect();
-    let rules = RerunRules {
-        l1_fail_fast: cfg.l1_fail_fast_failures,
-        l1_min_pass_rate: cfg.l1_min_pass_rate,
-        margin: cfg.stage2_leader_margin,
-    };
-    let plan = timed_out_reruns(
-        &all_cfgs,
-        &tasks,
-        &runs,
-        &held_models,
-        &cfg.enabled_devices,
-        &rules,
-    );
-    apply_reruns(
-        db,
-        &plan,
-        &format!(
-            "timed out under an older time rule; re-run under {}",
-            crate::budget::POLICY
-        ),
-    )
-    .await
+    Ok((held_models, all_cfgs, tasks, runs))
 }
 
 /// Re-open Stage-2 finishers for Stage 3 after L3 tasks appear (run once at startup, after
@@ -3160,7 +3260,7 @@ async fn execute_single_run(
     let clock_cb = clock.clone();
     let turn_cb = Arc::new(move |tn: crate::proxy::TurnNotification| {
         let msg = format!(
-            "[proxy] turn={} status={} ttft={:.0}ms pre={:.1}t/s dec={:.1}t/s in={} out={} tools={} malformed={}{}",
+            "[proxy] turn={} status={} ttft={:.0}ms pre={:.1}t/s dec={:.1}t/s in={} out={} tools={} malformed={}{}{}",
             tn.seq_idx,
             tn.http_status,
             tn.ttft_ms.unwrap_or(0.0),
@@ -3172,6 +3272,11 @@ async fn execute_single_run(
             tn.malformed,
             if tn.loop_triggered {
                 " loop_guard=ABORT"
+            } else {
+                ""
+            },
+            if tn.turn_limit_reached {
+                " turn_limit=STOP"
             } else {
                 ""
             },
@@ -3256,7 +3361,7 @@ async fn execute_single_run(
         task_rec.timeout_secs,
         Some(clock.clone()),
         st.cfg.run_wall_cap_factor,
-        proxy.loop_abort_notify.clone(),
+        proxy.stop.clone(),
         Some(st.active_cancel.clone()),
         Some(log_writer.clone()),
     )
@@ -3272,11 +3377,12 @@ async fn execute_single_run(
             log_writer.append(
                 LogStream::Msd,
                 format!(
-                    "[msd] sandbox finished status={} exit={} files_changed={} loop_aborted={}",
+                    "[msd] sandbox finished status={} exit={} files_changed={} loop_aborted={} turn_limited={}",
                     s.status.as_str(),
                     s.exit_code,
                     s.files_changed.len(),
-                    proxy_sum.loop_aborted
+                    proxy_sum.loop_aborted,
+                    proxy_sum.turn_limited
                 ),
             );
             (
@@ -5145,6 +5251,91 @@ mod tests {
                 &[HardwareTarget::Cpu]
             )
             .is_empty()
+        );
+    }
+
+    fn turn_limited(cfg: &str, task: &str, turns: u64) -> RunRecord {
+        let mut r = mk_run(cfg, task, false);
+        r.status = RunStatus::TurnLimit;
+        r.total_requests = Some(turns);
+        r
+    }
+
+    #[test]
+    fn turn_limited_runs_rerun_once_the_cap_would_not_stop_them() {
+        // Live: Qwen3.6 Q4_K_M and Q8_0 failed C07 at the old 150-turn L3 cap with most of
+        // their time budget left. With the cap off (or raised past where they stopped) the run
+        // is re-done; under the same cap it would stop the same way, so it stands.
+        let tasks = suite(true);
+        let cfgs = vec![
+            // Finished its L3: score can change.
+            mk_cfg(
+                "fin",
+                "a1",
+                HardwareTarget::GpuNvidia,
+                3,
+                ConfigStatus::Completed,
+                100,
+            ),
+            // Pruned at 3/4 L2, its one failure turn-limited: could reach the gate.
+            mk_cfg(
+                "close",
+                "a2",
+                HardwareTarget::GpuNvidia,
+                2,
+                ConfigStatus::Pruned,
+                100,
+            ),
+            mk_cfg(
+                "best",
+                "a3",
+                HardwareTarget::GpuNvidia,
+                3,
+                ConfigStatus::Completed,
+                100,
+            ),
+        ];
+        let mut runs = runs_for("best", 4);
+        runs.push(mk_run("best", "C01", true));
+        runs.extend(runs_for("fin", 4));
+        runs.push(turn_limited("fin", "C01", 150));
+        runs.extend(runs_for("close", 3));
+        runs.retain(|r| !(r.config_id == "close" && r.task_id == "B03"));
+        runs.push(turn_limited("close", "B03", 80));
+        // A loop abort is a real verdict, never re-run here.
+        let mut looped = mk_run("close", "C01", false);
+        looped.status = RunStatus::LoopAbort;
+        runs.push(looped);
+
+        let plan = |caps: [u32; 3]| -> Vec<(String, usize, ConfigStatus, u32)> {
+            let mut got =
+                turn_limited_reruns(&cfgs, &tasks, &runs, &no_holds(), &[], &rerun_rules(), caps);
+            got.sort_by(|a, b| a.config_id.cmp(&b.config_id));
+            got.into_iter()
+                .map(|r| {
+                    (
+                        r.config_id,
+                        r.run_ids.len(),
+                        r.reopen_status,
+                        r.reopen_stage,
+                    )
+                })
+                .collect()
+        };
+        // Caps off: both re-run, each from the level of its turn-limited run.
+        assert_eq!(
+            plan([0, 0, 0]),
+            vec![
+                ("close".to_string(), 1, ConfigStatus::PassedL1, 2),
+                ("fin".to_string(), 1, ConfigStatus::PassedL2, 3),
+            ]
+        );
+        // The same caps: nothing would change.
+        assert!(plan([40, 80, 150]).is_empty());
+        // L3 cap raised past 150, L2 cap unchanged: only the L3 run.
+        assert_eq!(
+            plan([40, 80, 300]),
+            vec![("fin".to_string(), 1, ConfigStatus::PassedL2, 3)]
         );
     }
 

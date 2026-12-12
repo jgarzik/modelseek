@@ -119,6 +119,8 @@ pub struct TurnNotification {
     pub malformed: bool,
     pub http_status: u16,
     pub loop_triggered: bool,
+    /// This turn reached the turn cap.
+    pub turn_limit_reached: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -135,6 +137,23 @@ pub struct ProxySummary {
     pub malformed_tool_calls: u64,
     pub repeated_cmd_loops: u64,
     pub loop_aborted: bool,
+    /// Stopped at the turn cap (`LoopLimits::max_turns`), not for a loop.
+    pub turn_limited: bool,
+}
+
+/// How the proxy tells the sandbox to stop the agent: `notify` fires on a tool-call loop or on
+/// reaching the turn cap, and `turn_limited` says which.
+#[derive(Clone)]
+pub struct ProxyStop {
+    pub notify: Arc<Notify>,
+    turn_limited: Arc<AtomicBool>,
+}
+
+impl ProxyStop {
+    /// Whether the stop was the turn cap rather than a loop.
+    pub fn turn_limited(&self) -> bool {
+        self.turn_limited.load(Ordering::Relaxed)
+    }
 }
 
 #[derive(Default)]
@@ -169,6 +188,7 @@ struct ProxyState {
     seq_counter: AtomicU32,
     acc: Mutex<ProxyAccumulator>,
     loop_aborted: AtomicBool,
+    turn_limited: Arc<AtomicBool>,
     loop_abort_notify: Arc<Notify>,
     cancel_notify: Arc<Notify>,
     on_turn: Option<TurnCallback>,
@@ -180,7 +200,7 @@ pub struct RunProxyHandle {
     shutdown_tx: Option<oneshot::Sender<()>>,
     join_handle: Option<tokio::task::JoinHandle<()>>,
     state: Arc<ProxyState>,
-    pub loop_abort_notify: Arc<Notify>,
+    pub stop: ProxyStop,
 }
 
 impl RunProxyHandle {
@@ -219,6 +239,7 @@ impl RunProxyHandle {
         let client = reqwest::Client::builder().tcp_nodelay(true).build()?;
 
         let loop_abort_notify = Arc::new(Notify::new());
+        let turn_limited = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
         let state = Arc::new(ProxyState {
             run_id,
@@ -231,6 +252,7 @@ impl RunProxyHandle {
             seq_counter: AtomicU32::new(0),
             acc: Mutex::new(ProxyAccumulator::default()),
             loop_aborted: AtomicBool::new(false),
+            turn_limited: turn_limited.clone(),
             loop_abort_notify: loop_abort_notify.clone(),
             cancel_notify,
             on_turn,
@@ -255,13 +277,21 @@ impl RunProxyHandle {
             shutdown_tx: Some(shutdown_tx),
             join_handle: Some(join_handle),
             state,
-            loop_abort_notify,
+            stop: ProxyStop {
+                notify: loop_abort_notify,
+                turn_limited,
+            },
         })
     }
 
     #[cfg(test)]
     pub fn is_loop_aborted(&self) -> bool {
         self.state.loop_aborted.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub fn is_turn_limited(&self) -> bool {
+        self.stop.turn_limited()
     }
 
     pub async fn stop_and_summarize(mut self) -> ProxySummary {
@@ -287,6 +317,7 @@ impl RunProxyHandle {
             malformed_tool_calls: acc.malformed_tool_calls,
             repeated_cmd_loops: acc.repeated_cmd_loops,
             loop_aborted: self.state.loop_aborted.load(Ordering::Relaxed),
+            turn_limited: self.state.turn_limited.load(Ordering::Relaxed),
         }
     }
 }
@@ -1007,6 +1038,7 @@ async fn record_turn(
     };
 
     let mut loop_triggered = false;
+    let mut turn_limit_reached = false;
     {
         let mut acc = st.acc.lock().unwrap();
         acc.total_requests += 1;
@@ -1085,10 +1117,15 @@ async fn record_turn(
             acc.consecutive_same_tool = 0;
         }
 
-        if st.loop_limits.max_turns > 0 && acc.total_requests >= st.loop_limits.max_turns as u64 {
-            st.loop_aborted.store(true, Ordering::Relaxed);
+        // The turn cap stops the agent too, but it is not a loop: it gets its own flag (and
+        // run status), and a loop found on the same turn still counts as the loop.
+        if st.loop_limits.max_turns > 0
+            && acc.total_requests >= st.loop_limits.max_turns as u64
+            && !st.loop_aborted.load(Ordering::Relaxed)
+        {
+            st.turn_limited.store(true, Ordering::Relaxed);
             st.loop_abort_notify.notify_waiters();
-            loop_triggered = true;
+            turn_limit_reached = true;
         }
     }
 
@@ -1107,6 +1144,7 @@ async fn record_turn(
         "tool_calls": tool_calls.iter().map(|(n, _)| n).collect::<Vec<_>>(),
         "malformed_tool_call": any_malformed,
         "loop_triggered": loop_triggered,
+        "turn_limit_reached": turn_limit_reached,
     });
     if let Some(obj) = trace_obj.as_object_mut() {
         obj.extend(end_fields);
@@ -1149,6 +1187,7 @@ async fn record_turn(
             malformed: any_malformed,
             http_status,
             loop_triggered,
+            turn_limit_reached,
         });
     }
 }
@@ -1452,6 +1491,103 @@ mod tests {
         );
         let sum = proxy.stop_and_summarize().await;
         assert!(sum.loop_aborted);
+    }
+
+    #[tokio::test]
+    async fn proxy_stops_at_the_turn_limit_without_calling_it_a_loop() {
+        // A model making progress (a different edit every turn) that reaches the turn cap is
+        // stopped, but reported as turn-limited, not as a tool-call loop: live, Qwen3.6 Q8_0's
+        // C07 run was logged "consecutive tool-call loop detected" at turn 150 while testing
+        // and fixing different formatter cases.
+        let counter = Arc::new(AtomicU32::new(0));
+        let c_bg = counter.clone();
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |_body: Bytes| {
+                let c = c_bg.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::Relaxed);
+                    let args = format!("{{\"path\":\"src/f{n}.rs\",\"newString\":\"{n}\"}}");
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "id": format!("call_{n}"),
+                                    "type": "function",
+                                    "function": { "name": "edit", "arguments": args }
+                                }]
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 50, "completion_tokens": 10 }
+                    });
+                    (StatusCode::OK, axum::Json(body)).into_response()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("proxy-turns.sock");
+        let proxy = RunProxyHandle::start(
+            "run-turns".into(),
+            sock.clone(),
+            format!("http://{addr}"),
+            dir.path().join("trace-turns.jsonl"),
+            RunSettings {
+                model: None,
+                seed: 0,
+                sampling: None,
+            },
+            LoopLimits {
+                max_identical_repeats: 4,
+                max_same_tool_repeats: 8,
+                max_turns: 3,
+            },
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        for i in 0..3 {
+            assert!(!proxy.is_turn_limited(), "stopped early, before turn {i}");
+            let stream = UnixStream::connect(&sock).await.unwrap();
+            let (mut sender, conn) = http1::handshake(TokioIo::new(stream)).await.unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let payload = serde_json::json!({
+                "model": "test",
+                "stream": false,
+                "tools": [{"type":"function","function":{"name":"edit"}}],
+                "messages": [{"role":"user","content": "go"}]
+            });
+            let req = hyper::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&payload).unwrap(),
+                )))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            let _ = resp.into_body().collect().await.unwrap();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(proxy.is_turn_limited(), "the 3rd turn reaches the cap");
+        assert!(!proxy.is_loop_aborted(), "distinct edits are not a loop");
+        let sum = proxy.stop_and_summarize().await;
+        assert_eq!(sum.total_requests, 3);
+        assert!(sum.turn_limited);
+        assert!(!sum.loop_aborted);
+        assert_eq!(sum.repeated_cmd_loops, 0);
     }
 
     #[tokio::test]

@@ -75,6 +75,11 @@ pub struct MsConfig {
     pub stage3_repeats: u32,
     pub max_loop_repeats: u32,
     pub max_same_tool_repeats: u32,
+    /// Agent turn caps per task level; 0 (the default) = no cap. The run's time budget is
+    /// what bounds a run: a cap stopped slow, careful models making progress (live, C07 at
+    /// 150 turns with most of the budget left) and favors fewer, longer turns. A run stopped
+    /// by a cap is `turn_limit`; raising or removing a cap re-runs those it would no longer
+    /// stop (at msd start).
     pub max_turns_l1: u32,
     pub max_turns_l2: u32,
     pub max_turns_l3: u32,
@@ -141,9 +146,9 @@ impl Default for MsConfig {
             stage3_repeats: 3,
             max_loop_repeats: 4,
             max_same_tool_repeats: 8,
-            max_turns_l1: 40,
-            max_turns_l2: 80,
-            max_turns_l3: 150,
+            max_turns_l1: 0,
+            max_turns_l2: 0,
+            max_turns_l3: 0,
             llm_ref_prefill_tok_s: 2000.0,
             llm_ref_decode_tok_s: 250.0,
             run_wall_cap_factor: 4.0,

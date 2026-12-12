@@ -403,6 +403,7 @@ OpenCode does not reliably expose backend-internal timings (TTFT, prompt prefill
   - `valid_tool_calls` vs. `malformed_tool_calls` (invalid JSON arguments, unknown tool names, raw XML/JSON tool syntax leaked into `content` instead of `tool_calls`).
   - `repeated_identical_calls` (same tool + identical args called >=3 times consecutively -> loop detector can optionally terminate infinite loops early after `max_loop_repeats`, saving wall-clock time!).
   - `failed_edit_attempts`, `context_compactions`, `total_requests`, `inference_wait_secs` vs. `tool_exec_secs`.
+  - Turn cap (`max_turns_l1/l2/l3`, default 0 = none: the run's time budget bounds a run, and a cap only stopped slow, careful models that were making progress). If set, reaching it stops the agent with run status `turn_limit`, logged "turn limit reached" (` turn_limit=STOP` on the proxy line). It is not a loop: a run stopped by the loop detector is `loop_abort`. At msd start, failed `turn_limit` runs that the current caps would not have stopped are re-run where the outcome could change (the same rule as timeouts from an older time rule).
 - Persists every turn to `llm_requests` table and writes full raw JSONL to `<data_root>/runs/<run_id>/proxy_trace.jsonl`.
 
 ### 4.7 Ephemeral Agent Sandbox & Independent Evaluator
@@ -566,7 +567,7 @@ CREATE TABLE runs (
     repeat_idx          INTEGER NOT NULL,
     opencode_version    TEXT NOT NULL,
     opencode_sha256     TEXT NOT NULL,
-    status              TEXT NOT NULL, -- queued | running | completed | timeout | loop_abort | error | interrupted | cancelled
+    status              TEXT NOT NULL, -- queued | running | completed | timeout | loop_abort | turn_limit | error | interrupted | cancelled
     started_at          TEXT,
     finished_at         TEXT,
     wall_secs           REAL,
