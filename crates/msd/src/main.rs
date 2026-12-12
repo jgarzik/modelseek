@@ -207,6 +207,14 @@ async fn run_daemon(cfg: MsConfig, start_paused: bool) -> Result<()> {
         ),
         Err(e) => warn!(error = %e, "failed to evaluate Stage-3 retro-promotion"),
     }
+    match hopper::rerun_stale_settings(&db, &cfg).await {
+        Ok(0) => {}
+        Ok(n) => info!(
+            runs = n,
+            "queued runs measured under other inference settings to run again"
+        ),
+        Err(e) => warn!(error = %e, "failed to queue runs under other settings for re-running"),
+    }
     match hopper::rerun_old_clock_timeouts(&db, &cfg).await {
         Ok(0) => {}
         Ok(n) => info!(
