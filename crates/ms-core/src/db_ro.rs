@@ -6,6 +6,7 @@ use crate::types::{
 };
 use anyhow::{Context, Result};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use std::collections::HashMap;
 use std::path::Path;
 use std::str::FromStr;
 
@@ -232,6 +233,13 @@ pub fn list_artifacts(conn: &Connection) -> Result<Vec<ArtifactRecord>> {
         out.push(r?);
     }
     Ok(out)
+}
+
+/// When each artifact's files were last compared with Hugging Face (None: never).
+pub fn artifacts_upstream_checked(conn: &Connection) -> Result<HashMap<String, Option<String>>> {
+    let mut stmt = conn.prepare("SELECT id, upstream_checked_at FROM model_artifacts")?;
+    let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get(1)?)))?;
+    Ok(rows.collect::<std::result::Result<_, _>>()?)
 }
 
 pub fn get_artifact(conn: &Connection, artifact_id: &str) -> Result<Option<ArtifactRecord>> {

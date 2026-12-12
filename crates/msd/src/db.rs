@@ -28,6 +28,42 @@ pub struct Db {
 
 /// Move one run and its LLM request records into `superseded_runs` (as JSON) and delete them.
 /// Returns false if there is no such run.
+fn upsert_artifact_conn(conn: &Connection, art: &ArtifactRecord) -> Result<()> {
+    let shards = serde_json::to_string(&art.shard_files)?;
+    let meta = art
+        .gguf_meta
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
+    conn.execute(
+        "INSERT INTO model_artifacts (
+            id, model_id, hf_repo, hf_commit_sha, filename, shard_files_json,
+            format, quantization, size_bytes, gguf_meta_json, local_path, sha256, fetched_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+         ON CONFLICT(id) DO UPDATE SET
+            gguf_meta_json = COALESCE(excluded.gguf_meta_json, model_artifacts.gguf_meta_json),
+            local_path = COALESCE(excluded.local_path, model_artifacts.local_path),
+            sha256 = COALESCE(excluded.sha256, model_artifacts.sha256),
+            fetched_at = COALESCE(excluded.fetched_at, model_artifacts.fetched_at)",
+        params![
+            art.id,
+            art.model_id,
+            art.hf_repo,
+            art.hf_commit_sha,
+            art.filename,
+            shards,
+            art.format.as_str(),
+            art.quantization,
+            art.size_bytes as i64,
+            meta,
+            art.local_path,
+            art.sha256,
+            art.fetched_at,
+        ],
+    )?;
+    Ok(())
+}
+
 fn archive_run(conn: &Connection, id: &str, reason: &str, now: &str) -> Result<bool> {
     let Some(run) = db_ro::get_run(conn, id)? else {
         return Ok(false);
@@ -264,40 +300,133 @@ impl Db {
     }
 
     pub async fn upsert_artifact(&self, art: ArtifactRecord) -> Result<()> {
+        self.write(move |conn| upsert_artifact_conn(conn, &art))
+            .await
+    }
+
+    /// Store an artifact's GGUF sampling defaults (only that: other columns may have changed
+    /// since the record was read).
+    pub async fn set_artifact_gguf_sampling(
+        &self,
+        artifact_id: String,
+        sampling: ms_core::model_settings::Sampling,
+    ) -> Result<()> {
         self.write(move |conn| {
-            let shards = serde_json::to_string(&art.shard_files)?;
-            let meta = art
-                .gguf_meta
-                .as_ref()
-                .map(serde_json::to_string)
-                .transpose()?;
+            let tx = conn.transaction()?;
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT gguf_meta_json FROM model_artifacts WHERE id = ?1",
+                    params![artifact_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let mut meta: ms_core::types::GgufMeta = raw
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok())
+                .unwrap_or_default();
+            meta.sampling = Some(sampling);
+            tx.execute(
+                "UPDATE model_artifacts SET gguf_meta_json = ?1 WHERE id = ?2",
+                params![serde_json::to_string(&meta)?, artifact_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Record that an artifact's files were just compared with Hugging Face.
+    pub async fn set_artifact_upstream_checked(&self, artifact_id: String) -> Result<()> {
+        self.write(move |conn| {
             conn.execute(
-                "INSERT INTO model_artifacts (
-                    id, model_id, hf_repo, hf_commit_sha, filename, shard_files_json,
-                    format, quantization, size_bytes, gguf_meta_json, local_path, sha256, fetched_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
-                 ON CONFLICT(id) DO UPDATE SET
-                    gguf_meta_json = COALESCE(excluded.gguf_meta_json, model_artifacts.gguf_meta_json),
-                    local_path = COALESCE(excluded.local_path, model_artifacts.local_path),
-                    sha256 = COALESCE(excluded.sha256, model_artifacts.sha256),
-                    fetched_at = COALESCE(excluded.fetched_at, model_artifacts.fetched_at)",
-                params![
-                    art.id,
-                    art.model_id,
-                    art.hf_repo,
-                    art.hf_commit_sha,
-                    art.filename,
-                    shards,
-                    art.format.as_str(),
-                    art.quantization,
-                    art.size_bytes as i64,
-                    meta,
-                    art.local_path,
-                    art.sha256,
-                    art.fetched_at,
-                ],
+                "UPDATE model_artifacts SET upstream_checked_at = ?1 WHERE id = ?2",
+                params![Utc::now().to_rfc3339(), artifact_id],
             )?;
             Ok(())
+        })
+        .await
+    }
+
+    /// The files of artifact `old_id` changed upstream: add `new` (pinned to the new commit,
+    /// marked checked) and re-test every config that used the old files on the new ones. In
+    /// one transaction, each such config (all but dropped, errored and skipped ones, which
+    /// stay as they are) has its runs archived with `reason`, switches to `new` and starts
+    /// again at Stage 1: Queued, or still Paused if paused (resumed by the user). A Completed
+    /// model becomes Active again. Returns the re-tested configs.
+    pub async fn upgrade_artifact(
+        &self,
+        old_id: String,
+        new: ArtifactRecord,
+        reason: String,
+    ) -> Result<Vec<String>> {
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            let now = Utc::now().to_rfc3339();
+            upsert_artifact_conn(&tx, &new)?;
+            tx.execute(
+                "UPDATE model_artifacts SET upstream_checked_at = ?1 WHERE id = ?2",
+                params![now, new.id],
+            )?;
+            let cfgs: Vec<ConfigRecord> = db_ro::list_configs(&tx)?
+                .into_iter()
+                .filter(|c| {
+                    c.artifact_id == old_id
+                        && !matches!(
+                            c.status,
+                            ConfigStatus::Dropped | ConfigStatus::Error | ConfigStatus::Skipped
+                        )
+                })
+                .collect();
+            let mut retested = Vec::new();
+            for c in &cfgs {
+                let run_ids: Vec<String> = tx
+                    .prepare("SELECT id FROM runs WHERE config_id = ?1")?
+                    .query_map(params![c.id], |r| r.get(0))?
+                    .collect::<std::result::Result<_, _>>()?;
+                for id in &run_ids {
+                    archive_run(&tx, id, &reason, &now)?;
+                }
+                // A paused model's configs all come back paused (pause leaves finished
+                // configs as they were), so they run only once the user resumes it.
+                let model_paused = tx
+                    .query_row(
+                        "SELECT status FROM models WHERE id = ?1",
+                        params![c.model_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .is_some_and(|s| s == ModelStatus::Paused.as_str());
+                let status = if c.status == ConfigStatus::Paused || model_paused {
+                    ConfigStatus::Paused
+                } else {
+                    ConfigStatus::Queued
+                };
+                // The template comes from the new file (a common reason for re-uploads).
+                let template_hash = new
+                    .gguf_meta
+                    .as_ref()
+                    .and_then(|m| m.chat_template_hash.clone())
+                    .or_else(|| c.chat_template_hash.clone());
+                tx.execute(
+                    "UPDATE configs SET artifact_id = ?1, status = ?2, stage = 1,
+                         skip_or_fail_reason = ?3, updated_at = ?4, chat_template_hash = ?5
+                     WHERE id = ?6",
+                    params![new.id, status.as_str(), reason, now, template_hash, c.id],
+                )?;
+                tx.execute(
+                    "UPDATE models SET status = ?1, error_message = NULL
+                     WHERE id = ?2 AND status = ?3",
+                    params![
+                        ModelStatus::Active.as_str(),
+                        c.model_id,
+                        ModelStatus::Completed.as_str()
+                    ],
+                )?;
+                retested.push(c.id.clone());
+            }
+            tx.commit()?;
+            Ok(retested)
         })
         .await
     }
@@ -393,6 +522,39 @@ impl Db {
                 )?;
             }
             Ok(())
+        })
+        .await
+    }
+
+    /// Set a config's status (and stage, if given) only if its status is one of `from`.
+    /// Returns whether it changed; a concurrent change (pause, drop) wins.
+    pub async fn set_config_status_if(
+        &self,
+        config_id: String,
+        from: Vec<ConfigStatus>,
+        to: ConfigStatus,
+        stage: Option<u32>,
+    ) -> Result<bool> {
+        self.write(move |conn| {
+            let now = Utc::now().to_rfc3339();
+            let mut n = 0;
+            for f in from {
+                n += conn.execute(
+                    "UPDATE configs SET status = ?1, stage = COALESCE(?2, stage), updated_at = ?3
+                     WHERE id = ?4 AND status = ?5",
+                    params![
+                        to.as_str(),
+                        stage.map(i64::from),
+                        now,
+                        config_id,
+                        f.as_str()
+                    ],
+                )?;
+                if n > 0 {
+                    break;
+                }
+            }
+            Ok(n > 0)
         })
         .await
     }

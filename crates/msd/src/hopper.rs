@@ -8,6 +8,7 @@ use crate::hw::{
 use crate::logs::{RunLogWriter, compress_run_dir};
 use crate::proxy::{LoopLimits, RunProxyHandle, RunSettings};
 use crate::sandbox::run_sandbox;
+use crate::settings_sources::CurrentSettings;
 use crate::state::DaemonState;
 use crate::suites::load_active_fixture;
 use crate::telemetry::TelemetrySamplerHandle;
@@ -567,6 +568,49 @@ async fn resume_model(
     Ok(())
 }
 
+/// Whether the worker's current download, load or run belongs to `model_id`.
+async fn active_work_is_model(st: &Arc<DaemonState>, model_id: &str) -> bool {
+    let Some(aid) = st.active_artifact_id.read().await.clone() else {
+        return false;
+    };
+    st.db
+        .read(move |conn| db_ro::get_artifact(conn, &aid))
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|a| a.model_id == model_id)
+}
+
+/// Whether a config is still Running (not paused or dropped since the worker took it).
+async fn config_still_running(st: &Arc<DaemonState>, config_id: &str) -> bool {
+    let id = config_id.to_string();
+    st.db
+        .read(move |conn| db_ro::get_config(conn, &id))
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|c| c.status == ConfigStatus::Running)
+}
+
+/// After a run: set a config that is still Running back to its stage's runnable status, so
+/// stage evaluation sees clean state. Returns false, changing nothing, if it was paused or
+/// dropped meanwhile.
+async fn restore_after_run(st: &Arc<DaemonState>, config_id: &str, stage: u32) -> Result<bool> {
+    let restore_status = match stage {
+        1 => ConfigStatus::Queued,
+        2 => ConfigStatus::PassedL1,
+        _ => ConfigStatus::PassedL2,
+    };
+    st.db
+        .set_config_status_if(
+            config_id.to_string(),
+            vec![ConfigStatus::Running],
+            restore_status,
+            Some(stage),
+        )
+        .await
+}
+
 pub async fn patch_model(
     st: &Arc<DaemonState>,
     model_id: &str,
@@ -577,17 +621,25 @@ pub async fn patch_model(
             st.db
                 .update_model_status(model_id.to_string(), ModelStatus::Paused, None)
                 .await?;
+            // The config mid-run (or mid-download) too: the worker's status reset after the
+            // run only applies to a config still Running, so the pause sticks.
             st.db
                 .set_model_configs_status(
                     model_id.to_string(),
                     vec![
                         ConfigStatus::Queued,
+                        ConfigStatus::Fetching,
+                        ConfigStatus::Running,
                         ConfigStatus::PassedL1,
                         ConfigStatus::PassedL2,
                     ],
                     ConfigStatus::Paused,
                 )
                 .await?;
+            // Stop its in-flight run (re-run on resume), not anyone else's.
+            if active_work_is_model(st, model_id).await {
+                st.active_cancel.notify_waiters();
+            }
         }
         "resume" => {
             resume_model(&st.db, &st.cfg, model_id).await?;
@@ -603,6 +655,7 @@ pub async fn patch_model(
                     vec![
                         ConfigStatus::Queued,
                         ConfigStatus::Fetching,
+                        ConfigStatus::Running,
                         ConfigStatus::Paused,
                         ConfigStatus::PassedL1,
                         ConfigStatus::PassedL2,
@@ -610,7 +663,9 @@ pub async fn patch_model(
                     ConfigStatus::Dropped,
                 )
                 .await?;
-            st.active_cancel.notify_waiters();
+            if active_work_is_model(st, model_id).await {
+                st.active_cancel.notify_waiters();
+            }
             if st
                 .current_snapshot()
                 .prefetch
@@ -1462,18 +1517,17 @@ pub async fn apply_reruns(db: &crate::db::Db, plan: &[RerunPlan], reason: &str) 
     Ok(total)
 }
 
-/// Re-run failed runs that timed out under an older time rule where the outcome could change
-/// (see [`timed_out_reruns`]): archive them as superseded and re-open their configs. Run at
-/// startup after suite sync and retro-promotion. Idempotent: re-runs record the new policy.
-/// Finished runs not measured under their model's current recommended settings (stamp differs,
-/// or None: before model-card settings existed), planned for re-running. Unlike the timeout
+/// Finished runs not measured under their model's current settings (stamp differs, or None:
+/// before model-card settings existed), planned for re-running. A card-v1 run that sent
+/// exactly today's values (see `RunSettings::same_as_card_v1`) stands. Unlike the timeout
 /// re-runs this ignores outcomes: a different temperature can change any result, so passes,
-/// fails and disqualified or completed configs are all re-measured. `artifact_repos` maps
-/// artifact id to its Hugging Face repo (part of the settings lookup). Skipped like other
-/// re-runs: held models, disabled devices, and errored, skipped or dropped configs.
+/// fails and disqualified or completed configs are all re-measured. `current` holds each
+/// config's current settings; a config missing from it (a source unreachable) is left for a
+/// later start. Skipped like other re-runs: held models, disabled devices, and errored,
+/// skipped or dropped configs.
 pub fn stale_settings_reruns(
     all_cfgs: &[ConfigRecord],
-    artifact_repos: &HashMap<String, String>,
+    current: &HashMap<String, CurrentSettings>,
     tasks: &[TaskRecord],
     runs: &[RunRecord],
     held_models: &HashSet<String>,
@@ -1491,18 +1545,21 @@ pub fn stale_settings_reruns(
         {
             continue;
         }
-        let repo = artifact_repos
-            .get(&c.artifact_id)
-            .map(String::as_str)
-            .unwrap_or("");
-        let current =
-            ms_core::model_settings::stamp_of(config_model_settings(&c.model_id, repo).as_ref());
+        // Settings not known now (a source unreachable): decide on a later start.
+        let Some(cur) = current.get(&c.id) else {
+            continue;
+        };
+        let stamp = cur.settings.stamp();
         let stale: Vec<&RunRecord> = runs
             .iter()
             .filter(|r| {
                 r.config_id == c.id
                     && r.status.is_finished()
-                    && r.settings_stamp.as_deref() != Some(current.as_str())
+                    && r.settings_stamp.as_deref() != Some(stamp.as_str())
+                    && !r.settings_stamp.as_deref().is_some_and(|s| {
+                        s.starts_with(ms_core::model_settings::CARD_V1)
+                            && cur.settings.same_as_card_v1(s, &cur.gguf)
+                    })
             })
             .collect();
         if !stale.is_empty() {
@@ -1544,10 +1601,47 @@ pub async fn rerun_stale_settings(
         .filter(|m| !matches!(m.status, ModelStatus::Completed | ModelStatus::Active))
         .map(|m| m.id.clone())
         .collect();
-    let repos: HashMap<String, String> = arts.into_iter().map(|a| (a.id, a.hf_repo)).collect();
+    // Current settings of each config with finished runs (sources read once and stored).
+    let with_runs: HashSet<&str> = runs
+        .iter()
+        .filter(|r| r.status.is_finished())
+        .map(|r| r.config_id.as_str())
+        .collect();
+    let arts: HashMap<String, ArtifactRecord> =
+        arts.into_iter().map(|a| (a.id.clone(), a)).collect();
+    // Only configs the pass can act on; the GGUF's defaults are read from stored metadata or
+    // a local file, so the network is used only for generation_config.json (cached; a model
+    // whose sources fail is not tried again in this pass), keeping startup quick offline.
+    let enabled = &cfg.enabled_devices;
+    let mut current = HashMap::new();
+    let mut unknown_models: HashSet<String> = HashSet::new();
+    for c in &all_cfgs {
+        if !with_runs.contains(c.id.as_str())
+            || held_models.contains(&c.model_id)
+            || unknown_models.contains(&c.model_id)
+            || !(enabled.is_empty() || enabled.contains(&c.device))
+            || matches!(
+                c.status,
+                ConfigStatus::Error | ConfigStatus::Skipped | ConfigStatus::Dropped
+            )
+        {
+            continue;
+        }
+        let Some(art) = arts.get(&c.artifact_id) else {
+            continue;
+        };
+        match crate::settings_sources::current_settings(cfg, db, c, art, 0).await {
+            Some(cur) => {
+                current.insert(c.id.clone(), cur);
+            }
+            None => {
+                unknown_models.insert(c.model_id.clone());
+            }
+        }
+    }
     let plan = stale_settings_reruns(
         &all_cfgs,
-        &repos,
+        &current,
         &tasks,
         &runs,
         &held_models,
@@ -1564,6 +1658,9 @@ pub async fn rerun_stale_settings(
     .await
 }
 
+/// Re-run failed runs that timed out under an older time rule where the outcome could change
+/// (see [`timed_out_reruns`]): archive them as superseded and re-open their configs. Run at
+/// startup after suite sync and retro-promotion. Idempotent: re-runs record the new policy.
 pub async fn rerun_old_clock_timeouts(
     db: &crate::db::Db,
     cfg: &ms_core::config::MsConfig,
@@ -1986,6 +2083,7 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
     let mut warm_stage: Option<u32> = None;
     let mut last_artifact_id: Option<String> = None;
     let mut consecutive_run_errors: u32 = 0;
+    let mut upstream_retry_after: HashMap<String, Instant> = HashMap::new();
 
     loop {
         if st.shutting_down.load(Ordering::Relaxed) {
@@ -1996,6 +2094,68 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
         apply_pending_reruns(&st).await;
         if let Err(e) = decide_finals(&st).await {
             warn!(error = %e, "failed to decide L3 finals");
+        }
+        // Re-test models whose files changed on Hugging Face (each checked at most daily).
+        // Here, between runs, no run is using the files being replaced.
+        let refreshed = tokio::select! {
+            _ = st.shutdown_notify.notified() => break,
+            r = crate::upstream::refresh_upstream(&st, &mut upstream_retry_after) => r,
+        };
+        match refreshed {
+            Ok(upgrades) => {
+                for u in &upgrades {
+                    if warm_inf
+                        .as_ref()
+                        .is_some_and(|inf| u.config_ids.contains(&inf.config_id))
+                        && let Some(inf) = warm_inf.take()
+                    {
+                        st.set_phase(ActivePhase::TearingDown {
+                            config_id: inf.config_id.clone(),
+                            device: inf.device,
+                        });
+                        inf.stop(&docker, true).await;
+                        warm_stage = None;
+                    }
+                    if last_artifact_id.as_deref() == Some(u.old_artifact_id.as_str()) {
+                        last_artifact_id = None;
+                    }
+                    {
+                        let mut active = st.active_artifact_id.write().await;
+                        if active.as_deref() == Some(u.old_artifact_id.as_str()) {
+                            *active = None;
+                        }
+                    }
+                    if st
+                        .current_snapshot()
+                        .prefetch
+                        .is_some_and(|p| p.artifact_id == u.old_artifact_id)
+                    {
+                        st.prefetch_cancel.notify_waiters();
+                    }
+                    if !st
+                        .in_flight_downloads
+                        .lock()
+                        .await
+                        .contains_key(&u.old_artifact_id)
+                    {
+                        match artifacts::delete_cached_artifact(&st.cfg, &st.db, &u.old_artifact_id)
+                            .await
+                        {
+                            Ok(freed) if freed > 0 => info!(
+                                artifact_id = %u.old_artifact_id,
+                                freed_mb = freed / (1024 * 1024),
+                                "deleted superseded model weights"
+                            ),
+                            Ok(_) => {}
+                            Err(e) => warn!(error = %e, "failed to delete superseded weights"),
+                        }
+                    }
+                }
+                if !upgrades.is_empty() {
+                    st.schedule_notify.notify_waiters();
+                }
+            }
+            Err(e) => warn!(error = %e, "upstream weights check failed"),
         }
 
         if st.paused.load(Ordering::Relaxed) {
@@ -2169,11 +2329,21 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
                 let _ = artifacts::reap_unreferenced_models(&st, Some(&cfg_rec.artifact_id)).await;
             }
 
-            // Dedicated non-timed between-run download window
-            let _ = st
+            // Dedicated non-timed between-run download window. Only from the status it was
+            // selected in: a pause or drop since then wins.
+            if !st
                 .db
-                .update_config_status(cfg_rec.id.clone(), ConfigStatus::Fetching, None, None)
-                .await;
+                .set_config_status_if(
+                    cfg_rec.id.clone(),
+                    vec![cfg_rec.status],
+                    ConfigStatus::Fetching,
+                    None,
+                )
+                .await
+                .unwrap_or(false)
+            {
+                continue;
+            }
             let model_path = match artifacts::ensure_artifact_cached(&st, &art_rec, None).await {
                 Ok(p) => p,
                 Err(e) => {
@@ -2199,10 +2369,19 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
                 }
             };
 
-            let _ = st
+            if !st
                 .db
-                .update_config_status(cfg_rec.id.clone(), ConfigStatus::Running, None, None)
-                .await;
+                .set_config_status_if(
+                    cfg_rec.id.clone(),
+                    vec![ConfigStatus::Fetching],
+                    ConfigStatus::Running,
+                    None,
+                )
+                .await
+                .unwrap_or(false)
+            {
+                continue; // paused or dropped during the download
+            }
             st.set_phase(ActivePhase::LoadingModel {
                 config_id: cfg_rec.id.clone(),
                 model_id: cfg_rec.model_id.clone(),
@@ -2246,10 +2425,24 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
             }
         } else {
             warm_stage = Some(next_wu.stage);
-            let _ = st
+            if !st
                 .db
-                .update_config_status(cfg_rec.id.clone(), ConfigStatus::Running, None, None)
-                .await;
+                .set_config_status_if(
+                    cfg_rec.id.clone(),
+                    vec![cfg_rec.status],
+                    ConfigStatus::Running,
+                    None,
+                )
+                .await
+                .unwrap_or(false)
+            {
+                continue; // paused or dropped since it was selected
+            }
+        }
+
+        // Paused or dropped while its model loaded (no cancel waiter was listening then).
+        if !config_still_running(&st, &cfg_rec.id).await {
+            continue;
         }
 
         // Execute the single atomic (config, task, repeat) run
@@ -2283,26 +2476,17 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
 
         st.run_in_progress.store(false, Ordering::SeqCst);
 
-        // Restore runnable status before stage evaluation so evaluate_stage_transitions sees clean state
-        let restore_status = match next_wu.stage {
-            1 => ConfigStatus::Queued,
-            2 => ConfigStatus::PassedL1,
-            _ => ConfigStatus::PassedL2,
-        };
-        let _ = st
-            .db
-            .update_config_status(
-                cfg_rec.id.clone(),
-                restore_status,
-                Some(next_wu.stage),
-                None,
-            )
-            .await;
-
-        let became_terminal = settle_stage_transitions(&st, &cfg_rec.id)
+        // Restore runnable status before stage evaluation so evaluate_stage_transitions sees
+        // clean state; a config paused or dropped during the run stays so and is not evaluated.
+        let still_ours = restore_after_run(&st, &cfg_rec.id, next_wu.stage)
             .await
             .unwrap_or(false);
-        if became_terminal {
+        let became_terminal = still_ours
+            && settle_stage_transitions(&st, &cfg_rec.id)
+                .await
+                .unwrap_or(false);
+        // Finished, or taken out of the campaign mid-run (paused or dropped): unload it.
+        if became_terminal || !still_ours {
             warm_stage = None;
             *st.active_artifact_id.write().await = None;
             if let Some(inf) = warm_inf.take() {
@@ -2312,7 +2496,9 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
                 });
                 inf.stop(&docker, true).await;
             }
-            update_parent_model_completion(&st, &cfg_rec.model_id).await;
+            if became_terminal {
+                update_parent_model_completion(&st, &cfg_rec.model_id).await;
+            }
             let _ = artifacts::reap_unreferenced_models(&st, None).await;
         }
 
@@ -2610,14 +2796,35 @@ async fn execute_single_run(
     )?;
 
     let aid = cfg_rec.artifact_id.clone();
-    let artifact_repo = st
+    let art = st
         .db
-        .read(move |conn| Ok(db_ro::get_artifact(conn, &aid)?.map(|a| a.hf_repo)))
+        .read(move |conn| db_ro::get_artifact(conn, &aid))
         .await?
-        .unwrap_or_default();
-    let settings = RunSettings {
-        model: config_model_settings(&cfg_rec.model_id, &artifact_repo),
-        seed: ms_core::model_settings::run_seed(&cfg_rec.id, &task_rec.id, repeat_idx),
+        .ok_or_else(|| anyhow::anyhow!("artifact {} not found", cfg_rec.artifact_id))?;
+    let seed = ms_core::model_settings::run_seed(&cfg_rec.id, &task_rec.id, repeat_idx);
+    let settings = match crate::settings_sources::current_settings(
+        &st.cfg, &st.db, cfg_rec, &art, seed,
+    )
+    .await
+    {
+        Some(cur) => cur.settings,
+        // A source unreadable right now. GGUF defaults known (only generation_config.json
+        // missing): resolve without it. GGUF defaults unknown: send only the card's
+        // overrides and leave the rest to the GGUF via the backend, never neutral values in
+        // place of the GGUF's. Either way the run records it and is re-run at a later start
+        // if the full settings turn out different.
+        None => {
+            warn!(config_id = %cfg_rec.id, "sampling sources incomplete; resolving from what is known");
+            let model = config_model_settings(&cfg_rec.model_id, &art.hf_repo);
+            match crate::settings_sources::gguf_sampling(&st.db, &art).await {
+                Some(gguf) => RunSettings::resolved(model.as_ref(), &gguf, None, seed),
+                None => RunSettings {
+                    model,
+                    seed,
+                    sampling: None,
+                },
+            }
+        }
     };
     if settings.model.is_none() {
         warn!(
@@ -3921,6 +4128,286 @@ mod tests {
         assert_eq!((w, s), (0, 1));
     }
 
+    fn upgraded(old: &str) -> ArtifactRecord {
+        ArtifactRecord {
+            id: format!("{old}-v2"),
+            model_id: "m".into(),
+            hf_repo: "org/m".into(),
+            hf_commit_sha: "def".into(),
+            filename: "m.gguf".into(),
+            shard_files: vec![],
+            format: ms_core::types::ArtifactFormat::Gguf,
+            quantization: "Q4_K_M".into(),
+            size_bytes: 2,
+            gguf_meta: None,
+            local_path: None,
+            sha256: Some("c".repeat(64)),
+            fetched_at: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn new_upstream_weights_retest_the_model_from_l1() {
+        // Finished and disqualified configs are re-tested too (results describe old files);
+        // dropped, errored and skipped ones are left alone.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let done = mk_cfg(
+            "done",
+            "art",
+            HardwareTarget::GpuNvidia,
+            3,
+            ConfigStatus::Completed,
+            100,
+        );
+        let dq = mk_cfg(
+            "dq",
+            "art",
+            HardwareTarget::GpuNvidia,
+            1,
+            ConfigStatus::Disqualified,
+            100,
+        );
+        let gone = mk_cfg(
+            "gone",
+            "art",
+            HardwareTarget::GpuNvidia,
+            1,
+            ConfigStatus::Dropped,
+            100,
+        );
+        let other = mk_cfg(
+            "other",
+            "art9",
+            HardwareTarget::GpuNvidia,
+            3,
+            ConfigStatus::Completed,
+            100,
+        );
+        let mut runs = runs_for("done", 4);
+        runs.extend(runs_for("other", 4));
+        seed(
+            &st.db,
+            ModelStatus::Completed,
+            vec![done, dq, gone, other],
+            runs,
+        )
+        .await;
+        let mut got = st
+            .db
+            .upgrade_artifact(
+                "art".into(),
+                upgraded("art"),
+                "weights changed upstream".into(),
+            )
+            .await
+            .unwrap();
+        got.sort();
+        assert_eq!(got, vec!["done".to_string(), "dq".to_string()]);
+        for id in ["done", "dq"] {
+            let c = config(&st, id).await;
+            assert_eq!(
+                (c.status, c.stage, c.artifact_id.as_str()),
+                (ConfigStatus::Queued, 1, "art-v2"),
+                "{id}"
+            );
+            assert!(
+                c.skip_or_fail_reason
+                    .unwrap()
+                    .contains("weights changed upstream")
+            );
+        }
+        let gone = config(&st, "gone").await;
+        assert_eq!(
+            (gone.status, gone.artifact_id.as_str()),
+            (ConfigStatus::Dropped, "art")
+        );
+        let (runs, model, new_art, checked) = st
+            .db
+            .read(|conn| {
+                Ok((
+                    db_ro::list_runs(
+                        conn,
+                        &RunsQuery {
+                            model_id: None,
+                            config_id: None,
+                            status: None,
+                            level: None,
+                            limit: None,
+                        },
+                    )?,
+                    db_ro::list_models(conn)?
+                        .into_iter()
+                        .find(|m| m.id == "m")
+                        .unwrap(),
+                    db_ro::get_artifact(conn, "art-v2")?,
+                    db_ro::artifacts_upstream_checked(conn)?,
+                ))
+            })
+            .await
+            .unwrap();
+        // done's runs archived; the other artifact's config untouched.
+        assert!(runs.iter().all(|r| r.config_id == "other"));
+        assert!(!runs.is_empty());
+        assert_eq!(model.status, ModelStatus::Active);
+        assert_eq!(new_art.unwrap().hf_commit_sha, "def");
+        assert!(checked.get("art-v2").cloned().flatten().is_some());
+    }
+
+    #[tokio::test]
+    async fn new_upstream_weights_keep_a_paused_model_paused() {
+        // The user resumes it when they choose; then it runs the new files from L1. Review
+        // finding: pause leaves finished configs as they are, so a Completed config of a
+        // paused model must also come back paused, not queued.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let c = mk_cfg(
+            "p",
+            "art",
+            HardwareTarget::GpuNvidia,
+            2,
+            ConfigStatus::Paused,
+            100,
+        );
+        let done = mk_cfg(
+            "done",
+            "art",
+            HardwareTarget::GpuNvidia,
+            3,
+            ConfigStatus::Completed,
+            100,
+        );
+        seed(&st.db, ModelStatus::Paused, vec![c, done], runs_for("p", 4)).await;
+        let mut got = st
+            .db
+            .upgrade_artifact(
+                "art".into(),
+                upgraded("art"),
+                "weights changed upstream".into(),
+            )
+            .await
+            .unwrap();
+        got.sort();
+        assert_eq!(got, vec!["done".to_string(), "p".to_string()]);
+        for id in ["p", "done"] {
+            let c = config(&st, id).await;
+            assert_eq!(
+                (c.status, c.stage, c.artifact_id.as_str()),
+                (ConfigStatus::Paused, 1, "art-v2"),
+                "{id}"
+            );
+        }
+        let m = st
+            .db
+            .read(|conn| {
+                Ok(db_ro::list_models(conn)?
+                    .into_iter()
+                    .find(|m| m.id == "m")
+                    .unwrap())
+            })
+            .await
+            .unwrap();
+        assert_eq!(m.status, ModelStatus::Paused);
+    }
+
+    #[tokio::test]
+    async fn pausing_or_dropping_a_model_stops_its_running_config() {
+        // Bug (seen live): pause and drop skipped the config that was mid-run, and the worker
+        // set it back to runnable after the run, so the model kept running.
+        for (action, want) in [
+            ("pause", ConfigStatus::Paused),
+            ("drop", ConfigStatus::Dropped),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let st = crate::state::tests::test_state(dir.path());
+            let c = mk_cfg(
+                "c",
+                "art",
+                HardwareTarget::GpuNvidia,
+                2,
+                ConfigStatus::Running,
+                100,
+            );
+            seed(&st.db, ModelStatus::Active, vec![c], vec![]).await;
+            patch_model(
+                &st,
+                "m",
+                PatchModelRequest {
+                    action: action.into(),
+                    priority: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(config(&st, "c").await.status, want, "{action}");
+            // The worker's status reset after the run must not undo it.
+            assert!(!restore_after_run(&st, "c", 2).await.unwrap(), "{action}");
+            assert_eq!(config(&st, "c").await.status, want, "{action}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_that_was_not_interrupted_restores_its_runnable_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let c = mk_cfg(
+            "c",
+            "art",
+            HardwareTarget::GpuNvidia,
+            2,
+            ConfigStatus::Running,
+            100,
+        );
+        seed(&st.db, ModelStatus::Active, vec![c], vec![]).await;
+        assert!(restore_after_run(&st, "c", 2).await.unwrap());
+        let c = config(&st, "c").await;
+        assert_eq!((c.status, c.stage), (ConfigStatus::PassedL1, 2));
+    }
+
+    #[tokio::test]
+    async fn a_config_paused_while_its_model_loads_does_not_run() {
+        // Review finding: a pause while the model loads wakes no cancel waiter, so the worker
+        // checks the config is still Running right before the run starts.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let c = mk_cfg(
+            "c",
+            "art",
+            HardwareTarget::GpuNvidia,
+            2,
+            ConfigStatus::Running,
+            100,
+        );
+        seed(&st.db, ModelStatus::Active, vec![c], vec![]).await;
+        assert!(config_still_running(&st, "c").await);
+        st.db
+            .update_config_status("c".into(), ConfigStatus::Paused, None, None)
+            .await
+            .unwrap();
+        assert!(!config_still_running(&st, "c").await);
+    }
+
+    #[tokio::test]
+    async fn pausing_one_model_does_not_cancel_another_models_run() {
+        // drop used to cancel whatever run was in flight, whoever's it was.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let c = mk_cfg(
+            "c",
+            "art",
+            HardwareTarget::GpuNvidia,
+            2,
+            ConfigStatus::Running,
+            100,
+        );
+        seed(&st.db, ModelStatus::Active, vec![c], vec![]).await;
+        *st.active_artifact_id.write().await = Some("art".into());
+        assert!(active_work_is_model(&st, "m").await);
+        assert!(!active_work_is_model(&st, "other").await);
+        *st.active_artifact_id.write().await = None;
+        assert!(!active_work_is_model(&st, "m").await);
+    }
+
     #[test]
     fn waiting_and_deferred_configs_are_not_next_in_line() {
         // Review finding: the prefetcher ranked configs with no work now (screened and waiting
@@ -3961,9 +4448,18 @@ mod tests {
         // manufacturer-recommended settings. Every run not measured under its model's current
         // settings (old runs have no stamp) is re-run, at every stage and whatever the
         // config's outcome, so each model gets a fair measurement.
-        let current = |model: &str, repo: &str| {
-            ms_core::model_settings::stamp_of(config_model_settings(model, repo).as_ref())
+        use ms_core::model_settings::{RunSettings, Sampling, stamp_of};
+        let q = config_model_settings("Qwen/Qwen3.6-35B-A3B", "ggml-org/Qwen3.6-35B-A3B-GGUF");
+        // Qwen3.6's GGUF sets temperature, top_p and top_k; the card adds min_p 0.
+        let gguf = Sampling {
+            temperature: Some(1.0),
+            top_p: Some(0.95),
+            top_k: Some(20),
+            ..Sampling::default()
         };
+        let settings = RunSettings::resolved(q.as_ref(), &gguf, None, 0);
+        let current = |_: &str, _: &str| settings.stamp();
+        let card_v1 = stamp_of(q.as_ref());
         let stamped = |cfg: &str, task: &str, stamp: Option<String>| {
             let mut r = mk_run(cfg, task, true);
             r.settings_stamp = stamp;
@@ -4015,13 +4511,22 @@ mod tests {
             // A different, older stamp.
             stamped("dq", "A01", Some("card-v0:abc".into())),
             stamped("fresh", "A01", Some(now.clone())),
+            // card-v1 sent exactly today's values (card + GGUF set them all): stands.
+            stamped("fresh", "A02", Some(card_v1.clone())),
             stamped("err", "A01", None),
         ];
-        let repos: HashMap<String, String> = [(
-            "art".to_string(),
-            "ggml-org/Qwen3.6-35B-A3B-GGUF".to_string(),
-        )]
-        .into();
+        let repos: HashMap<String, CurrentSettings> = cfgs
+            .iter()
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    CurrentSettings {
+                        settings: settings.clone(),
+                        gguf,
+                    },
+                )
+            })
+            .collect();
         let mut plan = stale_settings_reruns(&cfgs, &repos, &suite(true), &runs, &no_holds(), &[]);
         plan.sort_by(|a, b| a.config_id.cmp(&b.config_id));
         for p in &mut plan {
@@ -4054,6 +4559,36 @@ mod tests {
         // Held models and disabled devices wait, as with other re-runs.
         let held: std::collections::HashSet<String> = ["Qwen/Qwen3.6-35B-A3B".to_string()].into();
         assert!(stale_settings_reruns(&cfgs, &repos, &suite(true), &runs, &held, &[]).is_empty());
+        // A config whose current settings are not known (sources unreachable) is left alone.
+        assert!(
+            stale_settings_reruns(
+                &cfgs,
+                &HashMap::new(),
+                &suite(true),
+                &runs,
+                &no_holds(),
+                &[]
+            )
+            .is_empty()
+        );
+        // Without the GGUF's top_k, card-v1 left top_k to llama.cpp (40) where now it is
+        // neutral (0): that card-v1 run is re-run.
+        let no_topk = Sampling {
+            top_k: None,
+            ..gguf
+        };
+        let fresh_only: HashMap<String, CurrentSettings> = [(
+            "fresh".to_string(),
+            CurrentSettings {
+                settings: RunSettings::resolved(q.as_ref(), &no_topk, None, 0),
+                gguf: no_topk,
+            },
+        )]
+        .into();
+        let v1_runs = vec![stamped("fresh", "A02", Some(card_v1))];
+        let plan =
+            stale_settings_reruns(&cfgs, &fresh_only, &suite(true), &v1_runs, &no_holds(), &[]);
+        assert_eq!(plan.len(), 1);
         assert!(
             stale_settings_reruns(
                 &cfgs,

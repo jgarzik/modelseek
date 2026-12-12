@@ -119,14 +119,17 @@ struct CandidateGguf {
     primary_oid: Option<String>,
 }
 
-fn build_hf_client(cfg: &MsConfig) -> Result<(reqwest::Client, Option<String>)> {
+pub(crate) fn build_hf_client(cfg: &MsConfig) -> Result<(reqwest::Client, Option<String>)> {
     let client = reqwest::Client::builder()
         .user_agent("modelseek/0.1")
         .build()?;
     Ok((client, cfg.resolve_hf_token()))
 }
 
-fn apply_auth(rb: reqwest::RequestBuilder, token: &Option<String>) -> reqwest::RequestBuilder {
+pub(crate) fn apply_auth(
+    rb: reqwest::RequestBuilder,
+    token: &Option<String>,
+) -> reqwest::RequestBuilder {
     if let Some(t) = token {
         rb.bearer_auth(t)
     } else {
@@ -781,6 +784,7 @@ pub fn parse_hf_config_json(root: &serde_json::Value) -> GgufMeta {
         kv_latent_dim,
         context_length,
         chat_template_hash: None,
+        sampling: None,
     }
 }
 
@@ -819,12 +823,14 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
     let kv_count = read_u64(&mut cur)?;
 
     let mut meta = GgufMeta::default();
+    let mut sampling = ms_core::model_settings::Sampling::default();
     let mut arch = String::new();
     let mut embedding_len: Option<u32> = None;
     let mut head_count: Option<u32> = None;
     let mut full_attention_interval: Option<u32> = None;
     let mut swa_full_layers: Option<u32> = None;
 
+    let mut parsed = 0u64;
     for _ in 0..kv_count.min(4096) {
         let Ok(key) = read_gguf_str(&mut cur) else {
             break;
@@ -838,7 +844,9 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
                 let Ok(v) = read_u32(&mut cur) else {
                     break;
                 };
-                if key.ends_with(".block_count") {
+                if key == "general.sampling.top_k" {
+                    sampling.top_k = Some(v.min(i32::MAX as u32) as i32);
+                } else if key.ends_with(".block_count") {
                     meta.n_layers = Some(v);
                 } else if key.ends_with(".attention.head_count_kv") {
                     meta.n_kv_heads = Some(v);
@@ -938,6 +946,28 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
                     }
                 }
             }
+            // INT32
+            5 => {
+                let Ok(v) = read_u32(&mut cur) else {
+                    break;
+                };
+                if key == "general.sampling.top_k" {
+                    sampling.top_k = Some(v as i32);
+                }
+            }
+            // FLOAT32
+            6 => {
+                let Ok(v) = read_u32(&mut cur).map(f32::from_bits) else {
+                    break;
+                };
+                match key.as_str() {
+                    "general.sampling.temp" => sampling.temperature = Some(v),
+                    "general.sampling.top_p" => sampling.top_p = Some(v),
+                    "general.sampling.min_p" => sampling.min_p = Some(v),
+                    "general.sampling.penalty_repeat" => sampling.repetition_penalty = Some(v),
+                    _ => {}
+                }
+            }
             // Other scalar types: skip safely
             other => {
                 if skip_gguf_value(&mut cur, other).is_err() {
@@ -945,6 +975,7 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
                 }
             }
         }
+        parsed += 1;
     }
 
     if meta.kv_layers.is_none()
@@ -966,7 +997,20 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
         meta.n_kv_heads = head_count;
     }
     let _ = arch;
+    // Only a fully read header says which sampling keys the GGUF sets; one cut short (a
+    // range read) leaves it unknown.
+    meta.sampling = (parsed == kv_count).then_some(sampling);
     Ok(meta)
+}
+
+/// Parse the header of a GGUF file on disk (reads at most its first 64 MiB, which holds the
+/// metadata of any model including large tokenizer vocabularies).
+pub fn read_local_gguf_header(path: &Path) -> Result<GgufMeta> {
+    let mut buf = Vec::new();
+    File::open(path)?
+        .take(64 * 1024 * 1024)
+        .read_to_end(&mut buf)?;
+    parse_gguf_header(&buf)
 }
 
 fn read_u32(c: &mut Cursor<&[u8]>) -> Result<u32> {
@@ -1065,7 +1109,7 @@ const MANIFEST_FILE: &str = ".sha256-manifest.json";
 /// Written only after every file of the artifact matched its manifest hash.
 const VERIFIED_MARKER: &str = ".verified";
 
-fn artifact_files(art: &ArtifactRecord) -> Vec<String> {
+pub(crate) fn artifact_files(art: &ArtifactRecord) -> Vec<String> {
     if art.shard_files.is_empty() {
         vec![art.filename.clone()]
     } else {
@@ -1113,6 +1157,59 @@ fn expected_sha256_manifest(
         }
     }
     Ok(out)
+}
+
+/// The SHA-256 of each file of `art` as pinned when it was resolved: its saved manifest if the
+/// weights are on disk, else Hugging Face's file list at the pinned commit (not saved, so no
+/// cache directory appears for weights that are not there). For the upstream check.
+pub(crate) async fn pinned_manifest(
+    cfg: &MsConfig,
+    art: &ArtifactRecord,
+) -> Result<Option<HashMap<String, String>>> {
+    let files = artifact_files(art);
+    if let Ok(raw) = fs::read(cfg.models_cache_dir().join(&art.id).join(MANIFEST_FILE))
+        && let Ok(saved) = serde_json::from_slice::<HashMap<String, String>>(&raw)
+        && files.iter().all(|f| saved.contains_key(f))
+    {
+        return Ok(Some(saved));
+    }
+    let (client, token) = build_hf_client(cfg)?;
+    let url = format!(
+        "https://huggingface.co/api/models/{}/tree/{}?recursive=1",
+        art.hf_repo, art.hf_commit_sha
+    );
+    let resp = apply_auth(client.get(&url).timeout(Duration::from_secs(60)), &token)
+        .send()
+        .await?;
+    // The pinned commit no longer exists upstream (history rewritten): None.
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
+    if !resp.status().is_success() {
+        bail!(
+            "HF file list for {} returned {}",
+            art.hf_repo,
+            resp.status()
+        );
+    }
+    expected_sha256_manifest(resp.json().await?, &files).map(Some)
+}
+
+/// GGUF metadata from the header of `filename` at `commit` (one small range request).
+pub(crate) async fn remote_gguf_meta(
+    cfg: &MsConfig,
+    repo: &str,
+    commit: &str,
+    filename: &str,
+) -> Option<GgufMeta> {
+    let (client, token) = build_hf_client(cfg).ok()?;
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        fetch_remote_gguf_header(&client, &token, repo, commit, filename),
+    )
+    .await
+    .ok()?
+    .ok()
 }
 
 /// The artifact's saved manifest, or a fresh one from Hugging Face (saved for next time).
@@ -2682,6 +2779,57 @@ mod tests {
         assert_eq!(meta.n_kv_heads, Some(4));
         assert_eq!(meta.context_length, Some(262144));
         assert!(meta.chat_template_hash.is_some());
+    }
+
+    #[test]
+    fn reads_the_makers_sampling_defaults_from_the_gguf_header() {
+        // general.sampling.*: f32 temp/top_p/min_p/penalty_repeat, int32 or uint32 top_k.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&5u64.to_le_bytes());
+        let write_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        for (k, v) in [
+            ("general.sampling.temp", 0.7f32),
+            ("general.sampling.top_p", 0.8),
+        ] {
+            write_str(&mut buf, k);
+            buf.extend_from_slice(&6u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        write_str(&mut buf, "general.sampling.top_k");
+        buf.extend_from_slice(&5u32.to_le_bytes());
+        buf.extend_from_slice(&20i32.to_le_bytes());
+        write_str(&mut buf, "general.sampling.penalty_repeat");
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&1.05f32.to_le_bytes());
+        write_str(&mut buf, "general.name");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        write_str(&mut buf, "m");
+        let s = parse_gguf_header(&buf).unwrap().sampling.unwrap();
+        assert_eq!(s.temperature, Some(0.7));
+        assert_eq!(s.top_p, Some(0.8));
+        assert_eq!(s.top_k, Some(20));
+        assert_eq!(s.repetition_penalty, Some(1.05));
+        assert_eq!(s.min_p, None);
+        // Review finding: a header cut short (a 256 KiB range read stopping inside the
+        // tokenizer arrays) must leave sampling unknown, not "sets none": keys may follow.
+        let cut = &buf[..buf.len() - 3];
+        assert_eq!(parse_gguf_header(cut).unwrap().sampling, None);
+        // A header without sampling keys: read, none set (not "unknown").
+        let mut bare = Vec::new();
+        bare.extend_from_slice(b"GGUF");
+        bare.extend_from_slice(&3u32.to_le_bytes());
+        bare.extend_from_slice(&0u64.to_le_bytes());
+        bare.extend_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            parse_gguf_header(&bare).unwrap().sampling,
+            Some(ms_core::model_settings::Sampling::default())
+        );
     }
 
     #[test]

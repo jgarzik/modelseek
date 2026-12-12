@@ -65,15 +65,29 @@ pub fn apply_run_settings(obj: &mut serde_json::Map<String, serde_json::Value>, 
     for k in CLIENT_SAMPLING_FIELDS {
         obj.remove(*k);
     }
+    // Every resolved value, explicitly: none is left to the backend's own defaults.
+    if let Some(r) = &s.sampling {
+        let v = &r.values;
+        obj.insert("temperature".into(), json!(v.temperature));
+        obj.insert("top_p".into(), json!(v.top_p));
+        obj.insert("top_k".into(), json!(v.top_k));
+        obj.insert("min_p".into(), json!(v.min_p));
+        obj.insert("presence_penalty".into(), json!(v.presence_penalty));
+        obj.insert("repeat_penalty".into(), json!(v.repetition_penalty));
+    }
     if let Some(m) = &s.model {
-        let fields = [
-            ("temperature", m.temperature.map(|v| json!(v))),
-            ("top_p", m.top_p.map(|v| json!(v))),
-            ("top_k", m.top_k.map(|v| json!(v))),
-            ("min_p", m.min_p.map(|v| json!(v))),
-            ("presence_penalty", m.presence_penalty.map(|v| json!(v))),
-            ("repeat_penalty", m.repetition_penalty.map(|v| json!(v))),
-        ];
+        let fields = if s.sampling.is_some() {
+            Vec::new()
+        } else {
+            vec![
+                ("temperature", m.temperature.map(|v| json!(v))),
+                ("top_p", m.top_p.map(|v| json!(v))),
+                ("top_k", m.top_k.map(|v| json!(v))),
+                ("min_p", m.min_p.map(|v| json!(v))),
+                ("presence_penalty", m.presence_penalty.map(|v| json!(v))),
+                ("repeat_penalty", m.repetition_penalty.map(|v| json!(v))),
+            ]
+        };
         for (k, v) in fields {
             if let Some(v) = v {
                 obj.insert(k.to_string(), v);
@@ -1149,12 +1163,35 @@ mod tests {
     use tokio::net::{TcpListener, UnixStream};
 
     #[test]
+    fn every_resolved_value_is_sent_explicitly() {
+        // Pressure-test finding: values set by neither card nor GGUF were left to llama.cpp's
+        // own defaults (top_k 40, min_p 0.05, ...). Now each run sends all of them.
+        use ms_core::model_settings::{RunSettings, Sampling, for_model};
+        let gemma = for_model(["google/gemma-4-26B-A4B-it"]);
+        let settings = RunSettings::resolved(gemma, &Sampling::default(), None, 5);
+        let mut req = serde_json::json!({"messages": [], "temperature": 0.2, "top_k": 40});
+        apply_run_settings(req.as_object_mut().unwrap(), &settings);
+        assert_eq!(req["temperature"], serde_json::json!(1.0));
+        assert_eq!(req["top_p"], serde_json::json!(0.95f32));
+        assert_eq!(req["top_k"], serde_json::json!(64));
+        assert_eq!(req["min_p"], serde_json::json!(0.0));
+        assert_eq!(req["presence_penalty"], serde_json::json!(0.0));
+        assert_eq!(req["repeat_penalty"], serde_json::json!(1.0));
+        assert_eq!(req["seed"], serde_json::json!(5));
+        assert_eq!(
+            req["chat_template_kwargs"]["enable_thinking"],
+            serde_json::json!(true)
+        );
+    }
+
+    #[test]
     fn requests_carry_the_models_recommended_settings() {
         // Bug: every model ran at one harness-wide temperature 0.2 (and seed 42 on every
         // repeat), overriding its maker's GGUF defaults and card recommendations.
         let settings = ms_core::model_settings::RunSettings {
             model: ms_core::model_settings::for_model(["Qwen/Qwen3.6-35B-A3B"]).cloned(),
             seed: 7,
+            sampling: None,
         };
         let mut req = serde_json::json!({
             "temperature": 0.55,
@@ -1193,6 +1230,7 @@ mod tests {
             &ms_core::model_settings::RunSettings {
                 model: None,
                 seed: 9,
+                sampling: None,
             },
         );
         assert_eq!(req, serde_json::json!({"messages": [], "seed": 9}));
@@ -1204,6 +1242,7 @@ mod tests {
             ])
             .cloned(),
             seed: 3,
+            sampling: None,
         };
         let mut req = serde_json::json!({"messages": [], "temperature": 0.55, "top_p": 1.0});
         apply_run_settings(req.as_object_mut().unwrap(), &devstral);
@@ -1290,6 +1329,7 @@ mod tests {
             RunSettings {
                 model: None,
                 seed: 42,
+                sampling: None,
             },
             LoopLimits {
                 max_identical_repeats: 3,
@@ -1367,6 +1407,7 @@ mod tests {
             RunSettings {
                 model: None,
                 seed: 0,
+                sampling: None,
             },
             LoopLimits {
                 max_identical_repeats: 4,
@@ -1453,6 +1494,7 @@ mod tests {
             RunSettings {
                 model: None,
                 seed: 0,
+                sampling: None,
             },
             LoopLimits::default(),
             None,

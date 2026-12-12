@@ -1,11 +1,15 @@
-//! Model-card overrides on top of each model's own defaults (`model-settings.toml`, built in).
+//! The sampling settings each model is tested with, from its maker.
 //!
-//! Models run with the sampling defaults their makers ship in the GGUF (llama.cpp applies them
-//! when a request sets none; the proxy removes the client's own sampling fields), plus the
-//! overrides their Hugging Face card indicates for coding / agentic use. [`for_model`]
-//! resolves a model's entry; [`RunSettings`] is what a run sends (the overrides plus a per-run
-//! seed), and its [`RunSettings::stamp`] is recorded on the run so results measured under
-//! other settings are re-run.
+//! Each value comes from the most specific source that sets it ([`resolve`]): the overrides
+//! the model's Hugging Face card indicates for coding / agentic use (`model-settings.toml`,
+//! built in), else the defaults the maker ships in the GGUF (`general.sampling.*`), else the
+//! base model's `generation_config.json`, else [`NEUTRAL`] (no truncation, no penalty), which
+//! is how makers measure with transformers or vLLM. Never llama.cpp's own built-in defaults
+//! (top_k 40, min_p 0.05, ...), which no maker chose. The proxy removes the client's sampling
+//! fields and sends every resolved value explicitly. [`RunSettings`] is what a run sends (the
+//! resolved values, the card's chat-template kwargs and a per-run seed); its
+//! [`RunSettings::stamp`] is recorded on the run so results measured under other settings are
+//! re-run.
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -71,27 +75,214 @@ pub fn run_seed(config_id: &str, task_id: &str, repeat_idx: u32) -> i64 {
     i64::from(u32::from_be_bytes([h[0], h[1], h[2], h[3]]) & 0x7fff_ffff)
 }
 
-/// What a run sends with every request.
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-pub struct RunSettings {
-    /// The model's recommended settings (None: no entry, backend defaults).
-    pub model: Option<ModelSettings>,
-    pub seed: i64,
+/// Sampling values one source sets (None: that source does not set it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Serialize, Deserialize)]
+pub struct Sampling {
+    pub temperature: Option<f32>,
+    pub top_p: Option<f32>,
+    pub top_k: Option<i32>,
+    pub min_p: Option<f32>,
+    pub presence_penalty: Option<f32>,
+    pub repetition_penalty: Option<f32>,
 }
 
-/// Version of how settings are resolved and applied; part of every stamp.
-pub const SETTINGS_POLICY: &str = "card-v1";
+/// A full set of sampling values, as sent to the backend.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SamplingValues {
+    pub temperature: f32,
+    pub top_p: f32,
+    /// 0: no top-k truncation.
+    pub top_k: i32,
+    pub min_p: f32,
+    pub presence_penalty: f32,
+    pub repetition_penalty: f32,
+}
 
-impl RunSettings {
-    /// Identifies the settings a config's runs are measured under: the policy and the model's
-    /// sampling values, not the per-run seed (seeds differ between runs by design). Recorded on
-    /// each run; a run whose stamp differs from its config's current stamp is re-run.
-    pub fn stamp(&self) -> String {
-        stamp_of(self.model.as_ref())
+/// For a value no source sets: no truncation and no penalty, as in transformers and vLLM.
+pub const NEUTRAL: SamplingValues = SamplingValues {
+    temperature: 1.0,
+    top_p: 1.0,
+    top_k: 0,
+    min_p: 0.0,
+    presence_penalty: 0.0,
+    repetition_penalty: 1.0,
+};
+
+/// llama.cpp's built-in defaults, which card-v1 runs got for values neither card nor GGUF set.
+pub const LLAMA_CPP_DEFAULTS: SamplingValues = SamplingValues {
+    temperature: 0.8,
+    top_p: 0.95,
+    top_k: 40,
+    min_p: 0.05,
+    presence_penalty: 0.0,
+    repetition_penalty: 1.0,
+};
+
+/// Where a resolved value came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Source {
+    Card,
+    Gguf,
+    GenerationConfig,
+    Neutral,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct SamplingSources {
+    pub temperature: Source,
+    pub top_p: Source,
+    pub top_k: Source,
+    pub min_p: Source,
+    pub presence_penalty: Source,
+    pub repetition_penalty: Source,
+}
+
+/// The values a run sends, and where each came from.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ResolvedSampling {
+    pub values: SamplingValues,
+    pub sources: SamplingSources,
+}
+
+impl ModelSettings {
+    /// The card's sampling overrides.
+    pub fn sampling(&self) -> Sampling {
+        Sampling {
+            temperature: self.temperature,
+            top_p: self.top_p,
+            top_k: self.top_k.map(|k| k.min(i32::MAX as u32) as i32),
+            min_p: self.min_p,
+            presence_penalty: self.presence_penalty,
+            repetition_penalty: self.repetition_penalty,
+        }
     }
 }
 
-/// See [`RunSettings::stamp`].
+fn layered(
+    card: &Sampling,
+    gguf: &Sampling,
+    gen_config: Option<&Sampling>,
+    fallback: SamplingValues,
+) -> ResolvedSampling {
+    let none = Sampling::default();
+    let gen_config = gen_config.unwrap_or(&none);
+    macro_rules! pick {
+        ($f:ident) => {
+            if let Some(v) = card.$f {
+                (v, Source::Card)
+            } else if let Some(v) = gguf.$f {
+                (v, Source::Gguf)
+            } else if let Some(v) = gen_config.$f {
+                (v, Source::GenerationConfig)
+            } else {
+                (fallback.$f, Source::Neutral)
+            }
+        };
+    }
+    let (temperature, s_t) = pick!(temperature);
+    let (top_p, s_p) = pick!(top_p);
+    let (top_k, s_k) = pick!(top_k);
+    let (min_p, s_m) = pick!(min_p);
+    let (presence_penalty, s_pp) = pick!(presence_penalty);
+    let (repetition_penalty, s_rp) = pick!(repetition_penalty);
+    ResolvedSampling {
+        values: SamplingValues {
+            temperature,
+            top_p,
+            top_k,
+            min_p,
+            presence_penalty,
+            repetition_penalty,
+        },
+        sources: SamplingSources {
+            temperature: s_t,
+            top_p: s_p,
+            top_k: s_k,
+            min_p: s_m,
+            presence_penalty: s_pp,
+            repetition_penalty: s_rp,
+        },
+    }
+}
+
+/// Each value from the card override, else the GGUF, else the base model's
+/// `generation_config.json`, else [`NEUTRAL`].
+pub fn resolve(
+    card: &Sampling,
+    gguf: &Sampling,
+    gen_config: Option<&Sampling>,
+) -> ResolvedSampling {
+    layered(card, gguf, gen_config, NEUTRAL)
+}
+
+/// What a run sends with every request.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct RunSettings {
+    /// The model's card entry (overrides, chat-template kwargs); None: no entry.
+    pub model: Option<ModelSettings>,
+    pub seed: i64,
+    /// Every sampling value, resolved (None only in runs recorded before card-v2).
+    #[serde(default)]
+    pub sampling: Option<ResolvedSampling>,
+}
+
+/// Version of how settings are resolved and applied; part of every stamp.
+pub const SETTINGS_POLICY: &str = "card-v2";
+/// The previous policy: card overrides only, other values left to the GGUF or llama.cpp.
+pub const CARD_V1: &str = "card-v1";
+
+impl RunSettings {
+    /// The settings for a run: `model`'s card entry, the GGUF's own sampling defaults and the
+    /// base model's generation_config.json (None: not known), resolved ([`resolve`]).
+    pub fn resolved(
+        model: Option<&ModelSettings>,
+        gguf: &Sampling,
+        gen_config: Option<&Sampling>,
+        seed: i64,
+    ) -> Self {
+        let card = model.map(ModelSettings::sampling).unwrap_or_default();
+        Self {
+            model: model.cloned(),
+            seed,
+            sampling: Some(resolve(&card, gguf, gen_config)),
+        }
+    }
+
+    /// Identifies the settings a config's runs are measured under: the policy, every sampling
+    /// value and the chat-template kwargs, not the per-run seed (seeds differ between runs by
+    /// design). Recorded on each run; a run whose stamp differs from its config's current
+    /// stamp is re-run.
+    pub fn stamp(&self) -> String {
+        let Some(s) = &self.sampling else {
+            return stamp_of(self.model.as_ref());
+        };
+        let kwargs = self.model.as_ref().map(|m| &m.chat_template_kwargs);
+        let canonical =
+            serde_json::json!({ "policy": SETTINGS_POLICY, "values": s.values, "kwargs": kwargs });
+        let h = Sha256::digest(canonical.to_string().as_bytes());
+        let hex: String = h[..6].iter().map(|b| format!("{b:02x}")).collect();
+        format!("{SETTINGS_POLICY}:{hex}")
+    }
+
+    /// Whether a run stamped `run_stamp` under card-v1 sent exactly these settings: measured
+    /// under the same card entry, with the values card-v1 left to the GGUF or llama.cpp's
+    /// built-in defaults equal to today's. Such a run need not be re-run.
+    pub fn same_as_card_v1(&self, run_stamp: &str, gguf: &Sampling) -> bool {
+        let Some(now) = &self.sampling else {
+            return false;
+        };
+        let card = self
+            .model
+            .as_ref()
+            .map(ModelSettings::sampling)
+            .unwrap_or_default();
+        run_stamp == stamp_of(self.model.as_ref())
+            && layered(&card, gguf, None, LLAMA_CPP_DEFAULTS).values == now.values
+    }
+}
+
+/// A card-v1 stamp: the policy and the card's overrides. See [`RunSettings::stamp`].
 pub fn stamp_of(model: Option<&ModelSettings>) -> String {
     let values = model.map(|m| {
         serde_json::json!({
@@ -104,10 +295,10 @@ pub fn stamp_of(model: Option<&ModelSettings>) -> String {
             "chat_template_kwargs": m.chat_template_kwargs,
         })
     });
-    let canonical = serde_json::json!({ "policy": SETTINGS_POLICY, "model": values });
+    let canonical = serde_json::json!({ "policy": CARD_V1, "model": values });
     let h = Sha256::digest(canonical.to_string().as_bytes());
     let hex: String = h[..6].iter().map(|b| format!("{b:02x}")).collect();
-    format!("{SETTINGS_POLICY}:{hex}")
+    format!("{CARD_V1}:{hex}")
 }
 
 #[cfg(test)]
@@ -164,16 +355,70 @@ mod tests {
         assert!((0..=i64::from(i32::MAX)).contains(&a));
     }
 
+    fn samp(t: Option<f32>, p: Option<f32>, k: Option<i32>, m: Option<f32>) -> Sampling {
+        Sampling {
+            temperature: t,
+            top_p: p,
+            top_k: k,
+            min_p: m,
+            ..Sampling::default()
+        }
+    }
+
+    #[test]
+    fn each_value_comes_from_the_most_specific_source_then_neutral() {
+        // Card > GGUF > generation_config.json > neutral, value by value.
+        let card = samp(None, None, None, Some(0.0));
+        let gguf = samp(Some(1.0), Some(0.95), None, None);
+        let gen_config = samp(Some(0.7), Some(0.8), Some(20), None);
+        let r = resolve(&card, &gguf, Some(&gen_config));
+        assert_eq!(r.values.temperature, 1.0);
+        assert_eq!(r.values.top_p, 0.95);
+        assert_eq!(r.values.top_k, 20);
+        assert_eq!(r.values.min_p, 0.0);
+        assert_eq!(r.values.presence_penalty, 0.0);
+        assert_eq!(r.values.repetition_penalty, 1.0);
+        assert_eq!(r.sources.temperature, Source::Gguf);
+        assert_eq!(r.sources.top_k, Source::GenerationConfig);
+        assert_eq!(r.sources.min_p, Source::Card);
+        assert_eq!(r.sources.presence_penalty, Source::Neutral);
+        // Nothing anywhere: neutral, i.e. no truncation (not llama.cpp's own top_k 40 /
+        // min_p 0.05 / top_p 0.95 / temperature 0.8).
+        let n = resolve(&Sampling::default(), &Sampling::default(), None);
+        assert_eq!(n.values, NEUTRAL);
+        assert_eq!(n.values.top_k, 0);
+    }
+
+    #[test]
+    fn card_v1_runs_stay_valid_where_they_sent_the_same_values() {
+        // Under card-v1 a value set by neither card nor GGUF got llama.cpp's built-in default.
+        // Qwen3.6 sets everything via card + GGUF: the same values now, so its runs stand.
+        let q = for_model(["Qwen/Qwen3.6-35B-A3B"]).unwrap();
+        let gguf = samp(Some(1.0), Some(0.95), Some(20), None);
+        let now = RunSettings::resolved(Some(q), &gguf, None, 1);
+        assert!(now.stamp().starts_with("card-v2:"));
+        assert!(now.same_as_card_v1(&stamp_of(Some(q)), &gguf));
+        // Gemma's card sets no min_p: card-v1 sent llama.cpp's 0.05, now 0. Re-run.
+        let g = for_model(["google/gemma-4-26B-A4B-it"]).unwrap();
+        let now = RunSettings::resolved(Some(g), &Sampling::default(), None, 1);
+        assert!(!now.same_as_card_v1(&stamp_of(Some(g)), &Sampling::default()));
+        // A run measured under other card overrides is not the same either.
+        let qn = RunSettings::resolved(Some(q), &gguf, None, 1);
+        assert!(!qn.same_as_card_v1(&stamp_of(Some(g)), &gguf));
+    }
+
     #[test]
     fn stamp_follows_settings_not_seed() {
         let q = for_model(["Qwen/Qwen3.6-35B-A3B"]).cloned();
         let a = RunSettings {
             model: q.clone(),
             seed: 1,
+            sampling: None,
         };
         let b = RunSettings {
             model: q.clone(),
             seed: 2,
+            sampling: None,
         };
         assert_eq!(a.stamp(), b.stamp());
         let mut changed = q.unwrap();

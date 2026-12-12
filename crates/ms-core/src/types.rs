@@ -135,6 +135,10 @@ pub struct GgufMeta {
     pub kv_latent_dim: Option<u32>,
     pub context_length: Option<u32>,
     pub chat_template_hash: Option<String>,
+    /// The maker's sampling defaults (`general.sampling.*`). None: not read yet (metadata
+    /// stored before this was parsed); Some with nothing set: the GGUF sets none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<crate::model_settings::Sampling>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
