@@ -1124,13 +1124,13 @@ fn expected_sha256_manifest(
 pub(crate) async fn pinned_manifest(
     cfg: &MsConfig,
     art: &ArtifactRecord,
-) -> Result<HashMap<String, String>> {
+) -> Result<Option<HashMap<String, String>>> {
     let files = artifact_files(art);
     if let Ok(raw) = fs::read(cfg.models_cache_dir().join(&art.id).join(MANIFEST_FILE))
         && let Ok(saved) = serde_json::from_slice::<HashMap<String, String>>(&raw)
         && files.iter().all(|f| saved.contains_key(f))
     {
-        return Ok(saved);
+        return Ok(Some(saved));
     }
     let (client, token) = build_hf_client(cfg)?;
     let url = format!(
@@ -1140,6 +1140,10 @@ pub(crate) async fn pinned_manifest(
     let resp = apply_auth(client.get(&url).timeout(Duration::from_secs(60)), &token)
         .send()
         .await?;
+    // The pinned commit no longer exists upstream (history rewritten): None.
+    if resp.status() == reqwest::StatusCode::NOT_FOUND {
+        return Ok(None);
+    }
     if !resp.status().is_success() {
         bail!(
             "HF file list for {} returned {}",
@@ -1147,7 +1151,7 @@ pub(crate) async fn pinned_manifest(
             resp.status()
         );
     }
-    expected_sha256_manifest(resp.json().await?, &files)
+    expected_sha256_manifest(resp.json().await?, &files).map(Some)
 }
 
 /// GGUF metadata from the header of `filename` at `commit` (one small range request).
@@ -1158,9 +1162,13 @@ pub(crate) async fn remote_gguf_meta(
     filename: &str,
 ) -> Option<GgufMeta> {
     let (client, token) = build_hf_client(cfg).ok()?;
-    fetch_remote_gguf_header(&client, &token, repo, commit, filename)
-        .await
-        .ok()
+    tokio::time::timeout(
+        Duration::from_secs(60),
+        fetch_remote_gguf_header(&client, &token, repo, commit, filename),
+    )
+    .await
+    .ok()?
+    .ok()
 }
 
 /// The artifact's saved manifest, or a fresh one from Hugging Face (saved for next time).

@@ -355,16 +355,32 @@ impl Db {
                 for id in &run_ids {
                     archive_run(&tx, id, &reason, &now)?;
                 }
-                let status = if c.status == ConfigStatus::Paused {
+                // A paused model's configs all come back paused (pause leaves finished
+                // configs as they were), so they run only once the user resumes it.
+                let model_paused = tx
+                    .query_row(
+                        "SELECT status FROM models WHERE id = ?1",
+                        params![c.model_id],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .optional()?
+                    .is_some_and(|s| s == ModelStatus::Paused.as_str());
+                let status = if c.status == ConfigStatus::Paused || model_paused {
                     ConfigStatus::Paused
                 } else {
                     ConfigStatus::Queued
                 };
+                // The template comes from the new file (a common reason for re-uploads).
+                let template_hash = new
+                    .gguf_meta
+                    .as_ref()
+                    .and_then(|m| m.chat_template_hash.clone())
+                    .or_else(|| c.chat_template_hash.clone());
                 tx.execute(
                     "UPDATE configs SET artifact_id = ?1, status = ?2, stage = 1,
-                         skip_or_fail_reason = ?3, updated_at = ?4
-                     WHERE id = ?5",
-                    params![new.id, status.as_str(), reason, now, c.id],
+                         skip_or_fail_reason = ?3, updated_at = ?4, chat_template_hash = ?5
+                     WHERE id = ?6",
+                    params![new.id, status.as_str(), reason, now, template_hash, c.id],
                 )?;
                 tx.execute(
                     "UPDATE models SET status = ?1, error_message = NULL

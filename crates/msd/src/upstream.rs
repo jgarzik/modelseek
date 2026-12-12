@@ -76,11 +76,14 @@ pub fn compare(
     if !gone.is_empty() {
         return Freshness::Gone(gone);
     }
-    let changed = files.iter().any(|f| {
-        pinned
-            .get(f)
-            .is_none_or(|want| !want.eq_ignore_ascii_case(&by_path[f.as_str()].sha256))
-    });
+    // Compare the files whose pinned hash we know (all of them, normally; only the primary
+    // file's when the pinned commit is gone upstream). Knowing none: re-test on what is
+    // published now.
+    let known: Vec<&String> = files.iter().filter(|f| pinned.contains_key(*f)).collect();
+    let changed = known.is_empty()
+        || known
+            .iter()
+            .any(|f| !pinned[*f].eq_ignore_ascii_case(&by_path[f.as_str()].sha256));
     if !changed {
         return Freshness::Current;
     }
@@ -143,15 +146,22 @@ pub async fn refresh_upstream(
             ))
         })
         .await?;
-    let dropped: HashSet<&str> = models
+    // Models taking part, or paused by the user (re-tested when resumed); not dropped,
+    // errored or still resolving.
+    let checkable: HashSet<&str> = models
         .iter()
-        .filter(|m| m.status == ModelStatus::Dropped)
+        .filter(|m| {
+            matches!(
+                m.status,
+                ModelStatus::Active | ModelStatus::Completed | ModelStatus::Paused
+            )
+        })
         .map(|m| m.id.as_str())
         .collect();
     let in_use: HashSet<&str> = cfgs
         .iter()
         .filter(|c| {
-            !dropped.contains(c.model_id.as_str())
+            checkable.contains(c.model_id.as_str())
                 && !matches!(
                     c.status,
                     ConfigStatus::Dropped | ConfigStatus::Error | ConfigStatus::Skipped
@@ -189,7 +199,17 @@ pub async fn refresh_upstream(
                 Freshness::Current
             } else {
                 match artifacts::pinned_manifest(&st.cfg, art).await {
-                    Ok(pinned) => compare(art, &pinned, &up),
+                    Ok(Some(pinned)) => compare(art, &pinned, &up),
+                    // The pinned commit is gone upstream (history rewritten): only the primary
+                    // file's hash, recorded at resolve time, is still known.
+                    Ok(None) => {
+                        let pinned: HashMap<String, String> = art
+                            .sha256
+                            .iter()
+                            .map(|h| (art.filename.clone(), h.clone()))
+                            .collect();
+                        compare(art, &pinned, &up)
+                    }
                     Err(e) => {
                         warn!(repo, artifact_id = %art.id, error = %e, "upstream check failed; trying again later");
                         retry_after.insert(repo.to_string(), Instant::now() + RETRY_AFTER_FAILURE);
@@ -197,11 +217,19 @@ pub async fn refresh_upstream(
                     }
                 }
             };
+            // A failed write skips this artifact (checked again next pass); upgrades already
+            // made are still returned, so the caller unloads and deletes their old weights.
             match freshness {
-                Freshness::Current => st.db.set_artifact_upstream_checked(art.id.clone()).await?,
+                Freshness::Current => {
+                    if let Err(e) = st.db.set_artifact_upstream_checked(art.id.clone()).await {
+                        warn!(artifact_id = %art.id, error = %e, "failed to record upstream check");
+                    }
+                }
                 Freshness::Gone(files) => {
                     warn!(repo, artifact_id = %art.id, ?files, "model files no longer on Hugging Face; keeping the tested copy");
-                    st.db.set_artifact_upstream_checked(art.id.clone()).await?;
+                    if let Err(e) = st.db.set_artifact_upstream_checked(art.id.clone()).await {
+                        warn!(artifact_id = %art.id, error = %e, "failed to record upstream check");
+                    }
                 }
                 Freshness::Changed(mut new) => {
                     if let Some(meta) = artifacts::remote_gguf_meta(
@@ -220,10 +248,17 @@ pub async fn refresh_upstream(
                         short(&new.hf_commit_sha)
                     );
                     let new_id = new.id.clone();
-                    let config_ids = st
+                    let config_ids = match st
                         .db
                         .upgrade_artifact(art.id.clone(), *new, reason.clone())
-                        .await?;
+                        .await
+                    {
+                        Ok(ids) => ids,
+                        Err(e) => {
+                            warn!(artifact_id = %art.id, error = %e, "failed to switch to new upstream weights");
+                            continue;
+                        }
+                    };
                     info!(
                         repo,
                         quant = %art.quantization,
@@ -349,6 +384,28 @@ mod tests {
         let up = revision("new", &[("m-Q4_K_M.gguf", 'd', 7)]);
         assert!(matches!(
             compare(&a, &pinned(&[("m-Q4_K_M.gguf", 'a')]), &up),
+            Freshness::Changed(_)
+        ));
+    }
+
+    #[test]
+    fn only_the_known_pinned_hashes_are_compared() {
+        // Review finding: when the pinned commit is gone upstream (history rewritten) the only
+        // pinned hash left is the primary file's (`ArtifactRecord::sha256`).
+        let a = art("old", &[S1, S2]);
+        let up = revision("new", &[(S1, 'a', 10), (S2, 'z', 20)]);
+        assert!(matches!(
+            compare(&a, &pinned(&[(S1, 'a')]), &up),
+            Freshness::Current
+        ));
+        let up = revision("new", &[(S1, 'c', 10), (S2, 'b', 20)]);
+        assert!(matches!(
+            compare(&a, &pinned(&[(S1, 'a')]), &up),
+            Freshness::Changed(_)
+        ));
+        // Nothing known at all: re-test on what is published now.
+        assert!(matches!(
+            compare(&a, &HashMap::new(), &up),
             Freshness::Changed(_)
         ));
     }

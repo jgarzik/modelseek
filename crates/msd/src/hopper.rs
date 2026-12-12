@@ -580,6 +580,17 @@ async fn active_work_is_model(st: &Arc<DaemonState>, model_id: &str) -> bool {
         .is_some_and(|a| a.model_id == model_id)
 }
 
+/// Whether a config is still Running (not paused or dropped since the worker took it).
+async fn config_still_running(st: &Arc<DaemonState>, config_id: &str) -> bool {
+    let id = config_id.to_string();
+    st.db
+        .read(move |conn| db_ro::get_config(conn, &id))
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|c| c.status == ConfigStatus::Running)
+}
+
 /// After a run: set a config that is still Running back to its stage's runnable status, so
 /// stage evaluation sees clean state. Returns false, changing nothing, if it was paused or
 /// dropped meanwhile.
@@ -2043,7 +2054,11 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
         }
         // Re-test models whose files changed on Hugging Face (each checked at most daily).
         // Here, between runs, no run is using the files being replaced.
-        match crate::upstream::refresh_upstream(&st, &mut upstream_retry_after).await {
+        let refreshed = tokio::select! {
+            _ = st.shutdown_notify.notified() => break,
+            r = crate::upstream::refresh_upstream(&st, &mut upstream_retry_after) => r,
+        };
+        match refreshed {
             Ok(upgrades) => {
                 for u in &upgrades {
                     if warm_inf
@@ -2380,6 +2395,11 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
             {
                 continue; // paused or dropped since it was selected
             }
+        }
+
+        // Paused or dropped while its model loaded (no cancel waiter was listening then).
+        if !config_still_running(&st, &cfg_rec.id).await {
+            continue;
         }
 
         // Execute the single atomic (config, task, repeat) run
@@ -4172,7 +4192,9 @@ mod tests {
 
     #[tokio::test]
     async fn new_upstream_weights_keep_a_paused_model_paused() {
-        // The user resumes it when they choose; then it runs the new files from L1.
+        // The user resumes it when they choose; then it runs the new files from L1. Review
+        // finding: pause leaves finished configs as they are, so a Completed config of a
+        // paused model must also come back paused, not queued.
         let dir = tempfile::tempdir().unwrap();
         let st = crate::state::tests::test_state(dir.path());
         let c = mk_cfg(
@@ -4183,8 +4205,16 @@ mod tests {
             ConfigStatus::Paused,
             100,
         );
-        seed(&st.db, ModelStatus::Paused, vec![c], runs_for("p", 4)).await;
-        let got = st
+        let done = mk_cfg(
+            "done",
+            "art",
+            HardwareTarget::GpuNvidia,
+            3,
+            ConfigStatus::Completed,
+            100,
+        );
+        seed(&st.db, ModelStatus::Paused, vec![c, done], runs_for("p", 4)).await;
+        let mut got = st
             .db
             .upgrade_artifact(
                 "art".into(),
@@ -4193,12 +4223,16 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(got, vec!["p".to_string()]);
-        let c = config(&st, "p").await;
-        assert_eq!(
-            (c.status, c.stage, c.artifact_id.as_str()),
-            (ConfigStatus::Paused, 1, "art-v2")
-        );
+        got.sort();
+        assert_eq!(got, vec!["done".to_string(), "p".to_string()]);
+        for id in ["p", "done"] {
+            let c = config(&st, id).await;
+            assert_eq!(
+                (c.status, c.stage, c.artifact_id.as_str()),
+                (ConfigStatus::Paused, 1, "art-v2"),
+                "{id}"
+            );
+        }
         let m = st
             .db
             .read(|conn| {
@@ -4264,6 +4298,29 @@ mod tests {
         assert!(restore_after_run(&st, "c", 2).await.unwrap());
         let c = config(&st, "c").await;
         assert_eq!((c.status, c.stage), (ConfigStatus::PassedL1, 2));
+    }
+
+    #[tokio::test]
+    async fn a_config_paused_while_its_model_loads_does_not_run() {
+        // Review finding: a pause while the model loads wakes no cancel waiter, so the worker
+        // checks the config is still Running right before the run starts.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let c = mk_cfg(
+            "c",
+            "art",
+            HardwareTarget::GpuNvidia,
+            2,
+            ConfigStatus::Running,
+            100,
+        );
+        seed(&st.db, ModelStatus::Active, vec![c], vec![]).await;
+        assert!(config_still_running(&st, "c").await);
+        st.db
+            .update_config_status("c".into(), ConfigStatus::Paused, None, None)
+            .await
+            .unwrap();
+        assert!(!config_still_running(&st, "c").await);
     }
 
     #[tokio::test]
