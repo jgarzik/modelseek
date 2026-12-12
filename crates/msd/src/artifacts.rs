@@ -830,6 +830,7 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
     let mut full_attention_interval: Option<u32> = None;
     let mut swa_full_layers: Option<u32> = None;
 
+    let mut parsed = 0u64;
     for _ in 0..kv_count.min(4096) {
         let Ok(key) = read_gguf_str(&mut cur) else {
             break;
@@ -974,6 +975,7 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
                 }
             }
         }
+        parsed += 1;
     }
 
     if meta.kv_layers.is_none()
@@ -995,7 +997,9 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
         meta.n_kv_heads = head_count;
     }
     let _ = arch;
-    meta.sampling = Some(sampling);
+    // Only a fully read header says which sampling keys the GGUF sets; one cut short (a
+    // range read) leaves it unknown.
+    meta.sampling = (parsed == kv_count).then_some(sampling);
     Ok(meta)
 }
 
@@ -2812,6 +2816,10 @@ mod tests {
         assert_eq!(s.top_k, Some(20));
         assert_eq!(s.repetition_penalty, Some(1.05));
         assert_eq!(s.min_p, None);
+        // Review finding: a header cut short (a 256 KiB range read stopping inside the
+        // tokenizer arrays) must leave sampling unknown, not "sets none": keys may follow.
+        let cut = &buf[..buf.len() - 3];
+        assert_eq!(parse_gguf_header(cut).unwrap().sampling, None);
         // A header without sampling keys: read, none set (not "unknown").
         let mut bare = Vec::new();
         bare.extend_from_slice(b"GGUF");

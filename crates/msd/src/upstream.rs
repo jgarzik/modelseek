@@ -94,6 +94,11 @@ pub fn compare(
         sha256: Some(by_path[art.filename.as_str()].sha256.to_ascii_lowercase()),
         local_path: None,
         fetched_at: None,
+        // Sampling defaults are read from the new file, never inherited from the old one.
+        gguf_meta: art.gguf_meta.clone().map(|m| ms_core::types::GgufMeta {
+            sampling: None,
+            ..m
+        }),
         ..art.clone()
     }))
 }
@@ -303,7 +308,13 @@ mod tests {
             format: ArtifactFormat::Gguf,
             quantization: "Q8_0".into(),
             size_bytes: 30,
-            gguf_meta: None,
+            gguf_meta: Some(ms_core::types::GgufMeta {
+                sampling: Some(ms_core::model_settings::Sampling {
+                    temperature: Some(1.0),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
             local_path: Some("/cache/x/m-00001-of-00002.gguf".into()),
             sha256: Some("a".repeat(64)),
             fetched_at: Some("2026-12-11T14:19:30Z".into()),
@@ -363,6 +374,9 @@ mod tests {
         assert_eq!(new.sha256, Some("c".repeat(64)));
         assert_eq!(new.size_bytes, 32);
         assert_eq!((new.local_path, new.fetched_at), (None, None));
+        // Review finding: the new file's sampling defaults are read from the new file, not
+        // inherited from the old one's metadata.
+        assert!(new.gguf_meta.as_ref().is_none_or(|m| m.sampling.is_none()));
         assert_eq!(
             (new.model_id, new.quantization, new.shard_files),
             (a.model_id, a.quantization, a.shard_files)

@@ -1609,16 +1609,34 @@ pub async fn rerun_stale_settings(
         .collect();
     let arts: HashMap<String, ArtifactRecord> =
         arts.into_iter().map(|a| (a.id.clone(), a)).collect();
+    // Only configs the pass can act on; the GGUF's defaults are read from stored metadata or
+    // a local file, so the network is used only for generation_config.json (cached; a model
+    // whose sources fail is not tried again in this pass), keeping startup quick offline.
+    let enabled = &cfg.enabled_devices;
     let mut current = HashMap::new();
+    let mut unknown_models: HashSet<String> = HashSet::new();
     for c in &all_cfgs {
-        if !with_runs.contains(c.id.as_str()) || held_models.contains(&c.model_id) {
+        if !with_runs.contains(c.id.as_str())
+            || held_models.contains(&c.model_id)
+            || unknown_models.contains(&c.model_id)
+            || !(enabled.is_empty() || enabled.contains(&c.device))
+            || matches!(
+                c.status,
+                ConfigStatus::Error | ConfigStatus::Skipped | ConfigStatus::Dropped
+            )
+        {
             continue;
         }
         let Some(art) = arts.get(&c.artifact_id) else {
             continue;
         };
-        if let Some(cur) = crate::settings_sources::current_settings(cfg, db, c, art, 0).await {
-            current.insert(c.id.clone(), cur);
+        match crate::settings_sources::current_settings(cfg, db, c, art, 0).await {
+            Some(cur) => {
+                current.insert(c.id.clone(), cur);
+            }
+            None => {
+                unknown_models.insert(c.model_id.clone());
+            }
         }
     }
     let plan = stale_settings_reruns(
@@ -2790,17 +2808,22 @@ async fn execute_single_run(
     .await
     {
         Some(cur) => cur.settings,
-        // A source unreadable right now: resolve from what is known (the run records it, and
-        // is re-run at a later start if the full settings turn out different).
+        // A source unreadable right now. GGUF defaults known (only generation_config.json
+        // missing): resolve without it. GGUF defaults unknown: send only the card's
+        // overrides and leave the rest to the GGUF via the backend, never neutral values in
+        // place of the GGUF's. Either way the run records it and is re-run at a later start
+        // if the full settings turn out different.
         None => {
             warn!(config_id = %cfg_rec.id, "sampling sources incomplete; resolving from what is known");
             let model = config_model_settings(&cfg_rec.model_id, &art.hf_repo);
-            let gguf = art
-                .gguf_meta
-                .as_ref()
-                .and_then(|m| m.sampling)
-                .unwrap_or_default();
-            RunSettings::resolved(model.as_ref(), &gguf, None, seed)
+            match crate::settings_sources::gguf_sampling(&st.db, &art).await {
+                Some(gguf) => RunSettings::resolved(model.as_ref(), &gguf, None, seed),
+                None => RunSettings {
+                    model,
+                    seed,
+                    sampling: None,
+                },
+            }
         }
     };
     if settings.model.is_none() {

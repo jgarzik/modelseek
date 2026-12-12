@@ -48,9 +48,15 @@ fn gen_config_cache(cfg: &MsConfig, repo: &str) -> PathBuf {
         .join(format!("{}.json", repo.replace('/', "__")))
 }
 
+/// Whether an HTTP status settles that a generation_config.json cannot be had (missing, or a
+/// gated repo we have no access to), as opposed to a failure worth retrying.
+fn gen_config_absent(s: reqwest::StatusCode) -> bool {
+    s.is_client_error() && s != reqwest::StatusCode::TOO_MANY_REQUESTS
+}
+
 /// The base model's generation_config.json sampling values: Ok(default) when the model has no
-/// card entry or its repo has no such file; Err when it could not be fetched (not cached, so
-/// it is tried again). Fetched once and cached.
+/// card entry, or its repo has no such file or is gated to us; Err when it could not be fetched
+/// (not cached, so it is tried again). Fetched once and cached.
 pub async fn generation_config(cfg: &MsConfig, model: Option<&ModelSettings>) -> Result<Sampling> {
     let Some(repo) = model.and_then(source_repo) else {
         return Ok(Sampling::default());
@@ -66,48 +72,44 @@ pub async fn generation_config(cfg: &MsConfig, model: Option<&ModelSettings>) ->
         .await?;
     let sampling = match resp.status() {
         s if s.is_success() => parse_generation_config(&resp.json().await?),
-        reqwest::StatusCode::NOT_FOUND => Sampling::default(),
+        s if gen_config_absent(s) => {
+            warn!(repo, status = %s, "no generation_config.json available; using the other sources");
+            Sampling::default()
+        }
         s => bail!("generation_config.json of {repo}: HTTP {s}"),
     };
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    // A temp name of our own: runs of one model on two devices may fetch at the same time.
+    let tmp = path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
     std::fs::write(&tmp, serde_json::to_vec_pretty(&sampling)?)?;
-    std::fs::rename(&tmp, &path)?;
+    if let Err(e) = std::fs::rename(&tmp, &path) {
+        let _ = std::fs::remove_file(&tmp);
+        if !path.exists() {
+            return Err(e.into());
+        }
+    }
     Ok(sampling)
 }
 
 /// The GGUF's own sampling defaults for `art`: from its stored metadata, or read once from the
-/// file (on disk, else its header on Hugging Face) and stored. None: could not be read.
-pub async fn gguf_sampling(cfg: &MsConfig, db: &Db, art: &ArtifactRecord) -> Option<Sampling> {
+/// whole header of the file on disk and stored. None: not known (not read yet and the weights
+/// are not on disk; a range read of the header on Hugging Face would usually be cut short).
+pub async fn gguf_sampling(db: &Db, art: &ArtifactRecord) -> Option<Sampling> {
     if let Some(s) = art.gguf_meta.as_ref().and_then(|m| m.sampling) {
         return Some(s);
     }
-    let local = art
-        .local_path
-        .as_deref()
-        .map(std::path::Path::new)
-        .filter(|p| p.exists());
-    let read = match local {
-        Some(p) => {
-            let p = p.to_path_buf();
-            tokio::task::spawn_blocking(move || artifacts::read_local_gguf_header(&p))
-                .await
-                .ok()
-                .and_then(Result::ok)
-        }
-        None if art.hf_repo != "local" => {
-            artifacts::remote_gguf_meta(cfg, &art.hf_repo, &art.hf_commit_sha, &art.filename).await
-        }
-        None => None,
-    };
-    let sampling = read?.sampling?;
-    let mut updated = art.clone();
-    let mut meta = updated.gguf_meta.take().unwrap_or_default();
-    meta.sampling = Some(sampling);
-    updated.gguf_meta = Some(meta);
-    if let Err(e) = db.upsert_artifact(updated).await {
+    let path = std::path::PathBuf::from(art.local_path.as_deref()?);
+    let sampling = tokio::task::spawn_blocking(move || artifacts::read_local_gguf_header(&path))
+        .await
+        .ok()?
+        .ok()?
+        .sampling?;
+    if let Err(e) = db
+        .set_artifact_gguf_sampling(art.id.clone(), sampling)
+        .await
+    {
         warn!(artifact_id = %art.id, error = %e, "failed to store GGUF sampling defaults");
     }
     Some(sampling)
@@ -130,7 +132,7 @@ pub async fn current_settings(
     seed: i64,
 ) -> Option<CurrentSettings> {
     let model = crate::hopper::config_model_settings(&config.model_id, &art.hf_repo);
-    let gguf = gguf_sampling(cfg, db, art).await?;
+    let gguf = gguf_sampling(db, art).await?;
     let gen_config = match generation_config(cfg, model.as_ref()).await {
         Ok(g) => g,
         Err(e) => {
@@ -169,6 +171,23 @@ mod tests {
             parse_generation_config(&serde_json::json!({"temperature": 1.0})).top_k,
             None
         );
+    }
+
+    #[test]
+    fn a_gated_or_missing_generation_config_is_settled_not_retried() {
+        // Review finding: Gemma's base repo is gated (401/403 without a token); treating that
+        // as "try again" left its settings unknown forever and refetched on every run.
+        use reqwest::StatusCode;
+        for s in [
+            StatusCode::NOT_FOUND,
+            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
+        ] {
+            assert!(gen_config_absent(s), "{s}");
+        }
+        for s in [StatusCode::TOO_MANY_REQUESTS, StatusCode::BAD_GATEWAY] {
+            assert!(!gen_config_absent(s), "{s}");
+        }
     }
 
     #[test]

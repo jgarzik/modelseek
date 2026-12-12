@@ -304,6 +304,38 @@ impl Db {
             .await
     }
 
+    /// Store an artifact's GGUF sampling defaults (only that: other columns may have changed
+    /// since the record was read).
+    pub async fn set_artifact_gguf_sampling(
+        &self,
+        artifact_id: String,
+        sampling: ms_core::model_settings::Sampling,
+    ) -> Result<()> {
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            let raw: Option<String> = tx
+                .query_row(
+                    "SELECT gguf_meta_json FROM model_artifacts WHERE id = ?1",
+                    params![artifact_id],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let mut meta: ms_core::types::GgufMeta = raw
+                .as_deref()
+                .and_then(|j| serde_json::from_str(j).ok())
+                .unwrap_or_default();
+            meta.sampling = Some(sampling);
+            tx.execute(
+                "UPDATE model_artifacts SET gguf_meta_json = ?1 WHERE id = ?2",
+                params![serde_json::to_string(&meta)?, artifact_id],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+    }
+
     /// Record that an artifact's files were just compared with Hugging Face.
     pub async fn set_artifact_upstream_checked(&self, artifact_id: String) -> Result<()> {
         self.write(move |conn| {
