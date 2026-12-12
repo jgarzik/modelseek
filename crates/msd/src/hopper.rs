@@ -8,6 +8,7 @@ use crate::hw::{
 use crate::logs::{RunLogWriter, compress_run_dir};
 use crate::proxy::{LoopLimits, RunProxyHandle, RunSettings};
 use crate::sandbox::run_sandbox;
+use crate::settings_sources::CurrentSettings;
 use crate::state::DaemonState;
 use crate::suites::load_active_fixture;
 use crate::telemetry::TelemetrySamplerHandle;
@@ -1516,18 +1517,17 @@ pub async fn apply_reruns(db: &crate::db::Db, plan: &[RerunPlan], reason: &str) 
     Ok(total)
 }
 
-/// Re-run failed runs that timed out under an older time rule where the outcome could change
-/// (see [`timed_out_reruns`]): archive them as superseded and re-open their configs. Run at
-/// startup after suite sync and retro-promotion. Idempotent: re-runs record the new policy.
-/// Finished runs not measured under their model's current recommended settings (stamp differs,
-/// or None: before model-card settings existed), planned for re-running. Unlike the timeout
+/// Finished runs not measured under their model's current settings (stamp differs, or None:
+/// before model-card settings existed), planned for re-running. A card-v1 run that sent
+/// exactly today's values (see `RunSettings::same_as_card_v1`) stands. Unlike the timeout
 /// re-runs this ignores outcomes: a different temperature can change any result, so passes,
-/// fails and disqualified or completed configs are all re-measured. `artifact_repos` maps
-/// artifact id to its Hugging Face repo (part of the settings lookup). Skipped like other
-/// re-runs: held models, disabled devices, and errored, skipped or dropped configs.
+/// fails and disqualified or completed configs are all re-measured. `current` holds each
+/// config's current settings; a config missing from it (a source unreachable) is left for a
+/// later start. Skipped like other re-runs: held models, disabled devices, and errored,
+/// skipped or dropped configs.
 pub fn stale_settings_reruns(
     all_cfgs: &[ConfigRecord],
-    artifact_repos: &HashMap<String, String>,
+    current: &HashMap<String, CurrentSettings>,
     tasks: &[TaskRecord],
     runs: &[RunRecord],
     held_models: &HashSet<String>,
@@ -1545,18 +1545,21 @@ pub fn stale_settings_reruns(
         {
             continue;
         }
-        let repo = artifact_repos
-            .get(&c.artifact_id)
-            .map(String::as_str)
-            .unwrap_or("");
-        let current =
-            ms_core::model_settings::stamp_of(config_model_settings(&c.model_id, repo).as_ref());
+        // Settings not known now (a source unreachable): decide on a later start.
+        let Some(cur) = current.get(&c.id) else {
+            continue;
+        };
+        let stamp = cur.settings.stamp();
         let stale: Vec<&RunRecord> = runs
             .iter()
             .filter(|r| {
                 r.config_id == c.id
                     && r.status.is_finished()
-                    && r.settings_stamp.as_deref() != Some(current.as_str())
+                    && r.settings_stamp.as_deref() != Some(stamp.as_str())
+                    && !r.settings_stamp.as_deref().is_some_and(|s| {
+                        s.starts_with(ms_core::model_settings::CARD_V1)
+                            && cur.settings.same_as_card_v1(s, &cur.gguf)
+                    })
             })
             .collect();
         if !stale.is_empty() {
@@ -1598,10 +1601,29 @@ pub async fn rerun_stale_settings(
         .filter(|m| !matches!(m.status, ModelStatus::Completed | ModelStatus::Active))
         .map(|m| m.id.clone())
         .collect();
-    let repos: HashMap<String, String> = arts.into_iter().map(|a| (a.id, a.hf_repo)).collect();
+    // Current settings of each config with finished runs (sources read once and stored).
+    let with_runs: HashSet<&str> = runs
+        .iter()
+        .filter(|r| r.status.is_finished())
+        .map(|r| r.config_id.as_str())
+        .collect();
+    let arts: HashMap<String, ArtifactRecord> =
+        arts.into_iter().map(|a| (a.id.clone(), a)).collect();
+    let mut current = HashMap::new();
+    for c in &all_cfgs {
+        if !with_runs.contains(c.id.as_str()) || held_models.contains(&c.model_id) {
+            continue;
+        }
+        let Some(art) = arts.get(&c.artifact_id) else {
+            continue;
+        };
+        if let Some(cur) = crate::settings_sources::current_settings(cfg, db, c, art, 0).await {
+            current.insert(c.id.clone(), cur);
+        }
+    }
     let plan = stale_settings_reruns(
         &all_cfgs,
-        &repos,
+        &current,
         &tasks,
         &runs,
         &held_models,
@@ -1618,6 +1640,9 @@ pub async fn rerun_stale_settings(
     .await
 }
 
+/// Re-run failed runs that timed out under an older time rule where the outcome could change
+/// (see [`timed_out_reruns`]): archive them as superseded and re-open their configs. Run at
+/// startup after suite sync and retro-promotion. Idempotent: re-runs record the new policy.
 pub async fn rerun_old_clock_timeouts(
     db: &crate::db::Db,
     cfg: &ms_core::config::MsConfig,
@@ -2753,14 +2778,30 @@ async fn execute_single_run(
     )?;
 
     let aid = cfg_rec.artifact_id.clone();
-    let artifact_repo = st
+    let art = st
         .db
-        .read(move |conn| Ok(db_ro::get_artifact(conn, &aid)?.map(|a| a.hf_repo)))
+        .read(move |conn| db_ro::get_artifact(conn, &aid))
         .await?
-        .unwrap_or_default();
-    let settings = RunSettings {
-        model: config_model_settings(&cfg_rec.model_id, &artifact_repo),
-        seed: ms_core::model_settings::run_seed(&cfg_rec.id, &task_rec.id, repeat_idx),
+        .ok_or_else(|| anyhow::anyhow!("artifact {} not found", cfg_rec.artifact_id))?;
+    let seed = ms_core::model_settings::run_seed(&cfg_rec.id, &task_rec.id, repeat_idx);
+    let settings = match crate::settings_sources::current_settings(
+        &st.cfg, &st.db, cfg_rec, &art, seed,
+    )
+    .await
+    {
+        Some(cur) => cur.settings,
+        // A source unreadable right now: resolve from what is known (the run records it, and
+        // is re-run at a later start if the full settings turn out different).
+        None => {
+            warn!(config_id = %cfg_rec.id, "sampling sources incomplete; resolving from what is known");
+            let model = config_model_settings(&cfg_rec.model_id, &art.hf_repo);
+            let gguf = art
+                .gguf_meta
+                .as_ref()
+                .and_then(|m| m.sampling)
+                .unwrap_or_default();
+            RunSettings::resolved(model.as_ref(), &gguf, None, seed)
+        }
     };
     if settings.model.is_none() {
         warn!(
@@ -4384,9 +4425,18 @@ mod tests {
         // manufacturer-recommended settings. Every run not measured under its model's current
         // settings (old runs have no stamp) is re-run, at every stage and whatever the
         // config's outcome, so each model gets a fair measurement.
-        let current = |model: &str, repo: &str| {
-            ms_core::model_settings::stamp_of(config_model_settings(model, repo).as_ref())
+        use ms_core::model_settings::{RunSettings, Sampling, stamp_of};
+        let q = config_model_settings("Qwen/Qwen3.6-35B-A3B", "ggml-org/Qwen3.6-35B-A3B-GGUF");
+        // Qwen3.6's GGUF sets temperature, top_p and top_k; the card adds min_p 0.
+        let gguf = Sampling {
+            temperature: Some(1.0),
+            top_p: Some(0.95),
+            top_k: Some(20),
+            ..Sampling::default()
         };
+        let settings = RunSettings::resolved(q.as_ref(), &gguf, None, 0);
+        let current = |_: &str, _: &str| settings.stamp();
+        let card_v1 = stamp_of(q.as_ref());
         let stamped = |cfg: &str, task: &str, stamp: Option<String>| {
             let mut r = mk_run(cfg, task, true);
             r.settings_stamp = stamp;
@@ -4438,13 +4488,22 @@ mod tests {
             // A different, older stamp.
             stamped("dq", "A01", Some("card-v0:abc".into())),
             stamped("fresh", "A01", Some(now.clone())),
+            // card-v1 sent exactly today's values (card + GGUF set them all): stands.
+            stamped("fresh", "A02", Some(card_v1.clone())),
             stamped("err", "A01", None),
         ];
-        let repos: HashMap<String, String> = [(
-            "art".to_string(),
-            "ggml-org/Qwen3.6-35B-A3B-GGUF".to_string(),
-        )]
-        .into();
+        let repos: HashMap<String, CurrentSettings> = cfgs
+            .iter()
+            .map(|c| {
+                (
+                    c.id.clone(),
+                    CurrentSettings {
+                        settings: settings.clone(),
+                        gguf,
+                    },
+                )
+            })
+            .collect();
         let mut plan = stale_settings_reruns(&cfgs, &repos, &suite(true), &runs, &no_holds(), &[]);
         plan.sort_by(|a, b| a.config_id.cmp(&b.config_id));
         for p in &mut plan {
@@ -4477,6 +4536,36 @@ mod tests {
         // Held models and disabled devices wait, as with other re-runs.
         let held: std::collections::HashSet<String> = ["Qwen/Qwen3.6-35B-A3B".to_string()].into();
         assert!(stale_settings_reruns(&cfgs, &repos, &suite(true), &runs, &held, &[]).is_empty());
+        // A config whose current settings are not known (sources unreachable) is left alone.
+        assert!(
+            stale_settings_reruns(
+                &cfgs,
+                &HashMap::new(),
+                &suite(true),
+                &runs,
+                &no_holds(),
+                &[]
+            )
+            .is_empty()
+        );
+        // Without the GGUF's top_k, card-v1 left top_k to llama.cpp (40) where now it is
+        // neutral (0): that card-v1 run is re-run.
+        let no_topk = Sampling {
+            top_k: None,
+            ..gguf
+        };
+        let fresh_only: HashMap<String, CurrentSettings> = [(
+            "fresh".to_string(),
+            CurrentSettings {
+                settings: RunSettings::resolved(q.as_ref(), &no_topk, None, 0),
+                gguf: no_topk,
+            },
+        )]
+        .into();
+        let v1_runs = vec![stamped("fresh", "A02", Some(card_v1))];
+        let plan =
+            stale_settings_reruns(&cfgs, &fresh_only, &suite(true), &v1_runs, &no_holds(), &[]);
+        assert_eq!(plan.len(), 1);
         assert!(
             stale_settings_reruns(
                 &cfgs,

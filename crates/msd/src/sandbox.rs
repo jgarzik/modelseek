@@ -770,6 +770,7 @@ mod tests {
             RunSettings {
                 model: None,
                 seed: 42,
+                sampling: None,
             },
             LoopLimits::default(),
             None,

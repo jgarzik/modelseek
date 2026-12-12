@@ -10,6 +10,7 @@ mod ipc;
 mod logs;
 mod proxy;
 mod sandbox;
+mod settings_sources;
 mod state;
 mod suites;
 mod telemetry;

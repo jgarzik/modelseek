@@ -784,6 +784,7 @@ pub fn parse_hf_config_json(root: &serde_json::Value) -> GgufMeta {
         kv_latent_dim,
         context_length,
         chat_template_hash: None,
+        sampling: None,
     }
 }
 
@@ -822,6 +823,7 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
     let kv_count = read_u64(&mut cur)?;
 
     let mut meta = GgufMeta::default();
+    let mut sampling = ms_core::model_settings::Sampling::default();
     let mut arch = String::new();
     let mut embedding_len: Option<u32> = None;
     let mut head_count: Option<u32> = None;
@@ -841,7 +843,9 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
                 let Ok(v) = read_u32(&mut cur) else {
                     break;
                 };
-                if key.ends_with(".block_count") {
+                if key == "general.sampling.top_k" {
+                    sampling.top_k = Some(v.min(i32::MAX as u32) as i32);
+                } else if key.ends_with(".block_count") {
                     meta.n_layers = Some(v);
                 } else if key.ends_with(".attention.head_count_kv") {
                     meta.n_kv_heads = Some(v);
@@ -941,6 +945,28 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
                     }
                 }
             }
+            // INT32
+            5 => {
+                let Ok(v) = read_u32(&mut cur) else {
+                    break;
+                };
+                if key == "general.sampling.top_k" {
+                    sampling.top_k = Some(v as i32);
+                }
+            }
+            // FLOAT32
+            6 => {
+                let Ok(v) = read_u32(&mut cur).map(f32::from_bits) else {
+                    break;
+                };
+                match key.as_str() {
+                    "general.sampling.temp" => sampling.temperature = Some(v),
+                    "general.sampling.top_p" => sampling.top_p = Some(v),
+                    "general.sampling.min_p" => sampling.min_p = Some(v),
+                    "general.sampling.penalty_repeat" => sampling.repetition_penalty = Some(v),
+                    _ => {}
+                }
+            }
             // Other scalar types: skip safely
             other => {
                 if skip_gguf_value(&mut cur, other).is_err() {
@@ -969,7 +995,18 @@ pub fn parse_gguf_header(buf: &[u8]) -> Result<GgufMeta> {
         meta.n_kv_heads = head_count;
     }
     let _ = arch;
+    meta.sampling = Some(sampling);
     Ok(meta)
+}
+
+/// Parse the header of a GGUF file on disk (reads at most its first 64 MiB, which holds the
+/// metadata of any model including large tokenizer vocabularies).
+pub fn read_local_gguf_header(path: &Path) -> Result<GgufMeta> {
+    let mut buf = Vec::new();
+    File::open(path)?
+        .take(64 * 1024 * 1024)
+        .read_to_end(&mut buf)?;
+    parse_gguf_header(&buf)
 }
 
 fn read_u32(c: &mut Cursor<&[u8]>) -> Result<u32> {
@@ -2738,6 +2775,53 @@ mod tests {
         assert_eq!(meta.n_kv_heads, Some(4));
         assert_eq!(meta.context_length, Some(262144));
         assert!(meta.chat_template_hash.is_some());
+    }
+
+    #[test]
+    fn reads_the_makers_sampling_defaults_from_the_gguf_header() {
+        // general.sampling.*: f32 temp/top_p/min_p/penalty_repeat, int32 or uint32 top_k.
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"GGUF");
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&0u64.to_le_bytes());
+        buf.extend_from_slice(&5u64.to_le_bytes());
+        let write_str = |b: &mut Vec<u8>, s: &str| {
+            b.extend_from_slice(&(s.len() as u64).to_le_bytes());
+            b.extend_from_slice(s.as_bytes());
+        };
+        for (k, v) in [
+            ("general.sampling.temp", 0.7f32),
+            ("general.sampling.top_p", 0.8),
+        ] {
+            write_str(&mut buf, k);
+            buf.extend_from_slice(&6u32.to_le_bytes());
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        write_str(&mut buf, "general.sampling.top_k");
+        buf.extend_from_slice(&5u32.to_le_bytes());
+        buf.extend_from_slice(&20i32.to_le_bytes());
+        write_str(&mut buf, "general.sampling.penalty_repeat");
+        buf.extend_from_slice(&6u32.to_le_bytes());
+        buf.extend_from_slice(&1.05f32.to_le_bytes());
+        write_str(&mut buf, "general.name");
+        buf.extend_from_slice(&8u32.to_le_bytes());
+        write_str(&mut buf, "m");
+        let s = parse_gguf_header(&buf).unwrap().sampling.unwrap();
+        assert_eq!(s.temperature, Some(0.7));
+        assert_eq!(s.top_p, Some(0.8));
+        assert_eq!(s.top_k, Some(20));
+        assert_eq!(s.repetition_penalty, Some(1.05));
+        assert_eq!(s.min_p, None);
+        // A header without sampling keys: read, none set (not "unknown").
+        let mut bare = Vec::new();
+        bare.extend_from_slice(b"GGUF");
+        bare.extend_from_slice(&3u32.to_le_bytes());
+        bare.extend_from_slice(&0u64.to_le_bytes());
+        bare.extend_from_slice(&0u64.to_le_bytes());
+        assert_eq!(
+            parse_gguf_header(&bare).unwrap().sampling,
+            Some(ms_core::model_settings::Sampling::default())
+        );
     }
 
     #[test]

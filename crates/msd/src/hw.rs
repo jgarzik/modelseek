@@ -682,6 +682,7 @@ mod tests {
             kv_latent_dim: None,
             context_length: Some(262_144),
             chat_template_hash: None,
+            sampling: None,
         };
 
         // Q4_K_M (~18.0 GB) fits a 32 GiB NVIDIA GPU at full 256K context with q8_0 KV
@@ -768,6 +769,7 @@ mod tests {
             kv_latent_dim: None,
             context_length: Some(262_144),
             chat_template_hash: None,
+            sampling: None,
         };
         let f_hybrid_attn = evaluate_feasibility(
             &profile,
@@ -799,6 +801,7 @@ mod tests {
             kv_latent_dim: Some(576),
             context_length: Some(202_752),
             chat_template_hash: None,
+            sampling: None,
         };
         let f_mla = evaluate_feasibility(
             &profile,
