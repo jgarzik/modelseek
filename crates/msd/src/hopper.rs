@@ -691,7 +691,8 @@ pub fn select_next_work_unit(
     last_artifact_id: Option<&str>,
     stage3_repeats: u32,
 ) -> Option<WorkUnit> {
-    let runnable: Vec<&ConfigRecord> = configs.iter().filter(|c| c.status.is_runnable()).collect();
+    // Configs with work now; finals wait for every screen (see schedulable_configs).
+    let runnable = schedulable_configs(configs, tasks, runs, stage3_repeats);
     if runnable.is_empty() || tasks.is_empty() {
         return None;
     }
@@ -779,7 +780,8 @@ fn run_error_backoff(consecutive: u32) -> Duration {
 fn active_stage(c: &ConfigRecord) -> u32 {
     match c.status {
         ConfigStatus::PassedL1 => 2,
-        ConfigStatus::PassedL2 => 3,
+        // PassedL2 at stage 3 is the L3 screen; at stage 4, the L3 repeats (finals).
+        ConfigStatus::PassedL2 => c.stage.max(3),
         _ => c.stage.max(1),
     }
 }
@@ -796,7 +798,8 @@ fn next_task_for_config(
         2 => TaskLevel::L2,
         _ => TaskLevel::L3,
     };
-    let repeats = if stage >= 3 { stage3_repeats.max(1) } else { 1 };
+    // Stage 3 screens each L3 task once; Stage 4 (finalists) adds the remaining repeats.
+    let repeats = if stage >= 4 { stage3_repeats.max(1) } else { 1 };
 
     let mut stage_tasks: Vec<&TaskRecord> = tasks.iter().filter(|t| t.level == level).collect();
     stage_tasks.sort_by(|a, b| a.id.cmp(&b.id));
@@ -883,9 +886,251 @@ fn stage2_standing(config_id: &str, scores: &[(String, f64)]) -> (usize, f64, f6
     }
 }
 
-/// Stage 2 -> Stage 3 gate: top-K, or within `margin` of the leader.
-fn stage2_qualifies(rank: usize, score: f64, leader: f64, top_k: usize, margin: f64) -> bool {
-    rank < top_k || (leader - score) <= margin
+/// Stage 2 -> Stage 3 gate: within `margin` of the L1+L2 leader. L1+L2 are a gate, not a
+/// ranking (the top models all score 100% there); every config near the top is screened on L3.
+fn stage2_gate(score: f64, leader: f64, margin: f64) -> bool {
+    (leader - score) <= margin
+}
+
+/// L3 screen score (pass fraction of the repeat-0 run of every L3 task) of every config that
+/// has finished its screen, best first.
+fn l3_screen_scores(
+    all_cfgs: &[ConfigRecord],
+    tasks: &[TaskRecord],
+    runs: &[RunRecord],
+) -> Vec<(String, f64)> {
+    let l3: HashSet<&str> = tasks
+        .iter()
+        .filter(|t| t.level == TaskLevel::L3)
+        .map(|t| t.id.as_str())
+        .collect();
+    let mut scores: Vec<(String, f64)> = Vec::new();
+    for c in all_cfgs {
+        let screen: Vec<&RunRecord> = runs
+            .iter()
+            .filter(|r| {
+                r.config_id == c.id
+                    && r.repeat_idx == 0
+                    && r.status.is_finished()
+                    && !matches!(r.status, RunStatus::Interrupted | RunStatus::Cancelled)
+                    && l3.contains(r.task_id.as_str())
+            })
+            .collect();
+        if l3.is_empty() || screen.len() < l3.len() {
+            continue;
+        }
+        let passed = screen.iter().filter(|r| r.passed == Some(true)).count();
+        scores.push((c.id.clone(), passed as f64 / l3.len() as f64));
+    }
+    scores.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+    scores
+}
+
+/// Runnable configs with work to run now, as the scheduler sees them: finals (Stage 4) are held
+/// back while any config still has L1, L2 or L3-screen work, so models are compared side by
+/// side first. Shared by the serial worker and the prefetcher.
+pub fn schedulable_configs<'a>(
+    configs: &'a [ConfigRecord],
+    tasks: &[TaskRecord],
+    runs: &[RunRecord],
+    stage3_repeats: u32,
+) -> Vec<&'a ConfigRecord> {
+    let mut with_work: Vec<&ConfigRecord> = configs
+        .iter()
+        .filter(|c| {
+            c.status.is_runnable() && next_task_for_config(c, tasks, runs, stage3_repeats).is_some()
+        })
+        .collect();
+    if with_work.iter().any(|c| active_stage(c) <= 3) {
+        with_work.retain(|c| active_stage(c) <= 3);
+    }
+    with_work
+}
+
+/// The finals decision for configs that finished their L3 screen.
+#[derive(Debug, Default, PartialEq)]
+pub struct FinalsPlan {
+    /// Go to Stage 4 for the remaining repeats.
+    pub finalists: Vec<String>,
+    /// Complete at Stage 3 with their screen result.
+    pub screened_only: Vec<String>,
+}
+
+/// Decide finals for every config waiting at Stage 3 with its screen done, in one pass once no
+/// config has L1, L2 or screen work left (None before that), so the outcome does not depend on
+/// who finished first. A waiting config is a finalist if it is in the top `top_k` by L3 screen
+/// score, or within `margin` of the best (brute-force configs always), among configs that can
+/// still take part: not dropped, errored, skipped, disqualified or pruned, and not of a held
+/// model. Configs already in or through finals count in the ranking.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_finals(
+    all_cfgs: &[ConfigRecord],
+    tasks: &[TaskRecord],
+    sched_tasks: &[TaskRecord],
+    runs: &[RunRecord],
+    held_models: &HashSet<String>,
+    top_k: usize,
+    margin: f64,
+    stage3_repeats: u32,
+) -> Option<FinalsPlan> {
+    // Earlier work as the scheduler sees it (runnable configs of any model status, tasks
+    // not quarantined), so no config is screened after the decision.
+    let earlier_work = all_cfgs.iter().any(|c| {
+        c.status.is_runnable()
+            && active_stage(c) <= 3
+            && next_task_for_config(c, sched_tasks, runs, stage3_repeats).is_some()
+    });
+    if earlier_work {
+        return None;
+    }
+    let eligible: Vec<ConfigRecord> = all_cfgs
+        .iter()
+        .filter(|c| {
+            !held_models.contains(&c.model_id)
+                && !matches!(
+                    c.status,
+                    ConfigStatus::Dropped
+                        | ConfigStatus::Error
+                        | ConfigStatus::Skipped
+                        | ConfigStatus::Disqualified
+                        | ConfigStatus::Pruned
+                        | ConfigStatus::Paused
+                )
+        })
+        .cloned()
+        .collect();
+    let scores = l3_screen_scores(&eligible, tasks, runs);
+    let leader = scores.first().map(|s| s.1).unwrap_or(0.0);
+    let mut plan = FinalsPlan::default();
+    for c in &eligible {
+        // Waiting at Stage 3 (PassedL2, or Queued after its model was paused and resumed).
+        if !(c.status.is_runnable() && active_stage(c) == 3) {
+            continue;
+        }
+        let Some(rank) = scores.iter().position(|(id, _)| *id == c.id) else {
+            continue; // screen not complete
+        };
+        let qualifies = stage3_repeats > 1
+            && (c.exec_mode == ExecMode::BruteForce
+                || rank < top_k
+                || (leader - scores[rank].1) <= margin);
+        if qualifies {
+            plan.finalists.push(c.id.clone());
+        } else {
+            plan.screened_only.push(c.id.clone());
+        }
+    }
+    Some(plan)
+}
+
+/// Apply [`plan_finals`] (called by the serial worker between runs). Returns how many configs
+/// moved.
+async fn decide_finals(st: &Arc<DaemonState>) -> Result<usize> {
+    let quarantined = st
+        .quarantined_tasks
+        .lock()
+        .map(|q| q.clone())
+        .unwrap_or_default();
+    let devices = st.cfg.enabled_devices.clone();
+    let (models, cfgs, tasks, runs) = st
+        .db
+        .read(move |conn| {
+            Ok((
+                db_ro::list_models(conn)?,
+                on_enabled_devices(db_ro::list_configs(conn)?, &devices),
+                db_ro::list_tasks(conn)?,
+                db_ro::list_runs(
+                    conn,
+                    &RunsQuery {
+                        model_id: None,
+                        config_id: None,
+                        status: None,
+                        level: None,
+                        limit: None,
+                    },
+                )?,
+            ))
+        })
+        .await?;
+    let held: HashSet<String> = models
+        .iter()
+        .filter(|m| !matches!(m.status, ModelStatus::Completed | ModelStatus::Active))
+        .map(|m| m.id.clone())
+        .collect();
+    let sched_tasks = schedulable_tasks(tasks.clone(), &quarantined);
+    let Some(plan) = plan_finals(
+        &cfgs,
+        &tasks,
+        &sched_tasks,
+        &runs,
+        &held,
+        st.cfg.stage2_top_k,
+        st.cfg.stage2_leader_margin,
+        st.cfg.stage3_repeats,
+    ) else {
+        return Ok(0);
+    };
+    // Writes are compare-and-set against the snapshot: a pause or drop landing meanwhile wins.
+    let mut moved = 0;
+    let mut completed = Vec::new();
+    for id in &plan.finalists {
+        let Some(c) = cfgs.iter().find(|c| c.id == *id) else {
+            continue;
+        };
+        if !st
+            .db
+            .move_config_if(id.clone(), (c.status, c.stage), (ConfigStatus::PassedL2, 4))
+            .await?
+        {
+            continue;
+        }
+        moved += 1;
+        info!(config_id = %id, "L3 screen done: finalist, running the remaining repeats");
+        // Repeats already on record (an upgrade from the one-stage L3, or a re-run of only a
+        // screen run): nothing left to run, so finish now.
+        let mut fin = c.clone();
+        fin.status = ConfigStatus::PassedL2;
+        fin.stage = 4;
+        if next_task_for_config(&fin, &sched_tasks, &runs, st.cfg.stage3_repeats).is_none()
+            && st
+                .db
+                .move_config_if(
+                    id.clone(),
+                    (ConfigStatus::PassedL2, 4),
+                    (ConfigStatus::Completed, 4),
+                )
+                .await?
+        {
+            completed.push((c, "L3 finals done"));
+        }
+    }
+    for id in &plan.screened_only {
+        let Some(c) = cfgs.iter().find(|c| c.id == *id) else {
+            continue;
+        };
+        if st
+            .db
+            .move_config_if(
+                id.clone(),
+                (c.status, c.stage),
+                (ConfigStatus::Completed, 3),
+            )
+            .await?
+        {
+            moved += 1;
+            completed.push((c, "L3 screen done; not a finalist"));
+        }
+    }
+    for (c, reason) in completed {
+        st.emit_event(DaemonEvent::ConfigTransition {
+            ts_ms: Utc::now().timestamp_millis(),
+            config_id: c.id.clone(),
+            status: ConfigStatus::Completed,
+            reason: Some(reason.into()),
+        });
+        update_parent_model_completion(st, &c.model_id).await;
+    }
+    Ok(moved)
 }
 
 /// Configs to (re-)open for Stage 3 after the L3 task set changed:
@@ -901,7 +1146,6 @@ pub fn stage3_retro_promotions(
     tasks: &[TaskRecord],
     runs: &[RunRecord],
     held_models: &std::collections::HashSet<String>,
-    top_k: usize,
     margin: f64,
     stage3_repeats: u32,
 ) -> Vec<String> {
@@ -916,11 +1160,11 @@ pub fn stage3_retro_promotions(
         .filter(|c| match c.stage {
             2 => {
                 c.exec_mode == ExecMode::BruteForce || {
-                    let (rank, score, leader) = stage2_standing(&c.id, &scores);
-                    stage2_qualifies(rank, score, leader, top_k, margin)
+                    let (_, score, leader) = stage2_standing(&c.id, &scores);
+                    stage2_gate(score, leader, margin)
                 }
             }
-            3 => next_task_for_config(c, tasks, runs, stage3_repeats).is_some(),
+            3 | 4 => next_task_for_config(c, tasks, runs, stage3_repeats).is_some(),
             _ => false,
         })
         .map(|c| c.id.clone())
@@ -931,7 +1175,6 @@ pub fn stage3_retro_promotions(
 pub struct RerunRules {
     pub l1_fail_fast: u32,
     pub l1_min_pass_rate: f64,
-    pub top_k: usize,
     pub margin: f64,
 }
 
@@ -950,7 +1193,7 @@ pub struct RerunPlan {
 /// where re-running them on the normalized clock could change the outcome:
 /// - configs still in progress, or Completed at Stage 3: their score can change;
 /// - Pruned, or Completed at Stage 2: only if counting those timeouts as passes would clear
-///   the Stage-2 gate (top-K or within the margin of the leader);
+///   the Stage-2 gate (within the margin of the leader);
 /// - Disqualified at L1: only if, with those timeouts and the L1 tasks never run counted as
 ///   passes, it would clear both the fail-fast limit and the L1 pass-rate floor.
 ///
@@ -1009,8 +1252,8 @@ pub fn timed_out_reruns(
                     })
                     .collect();
                 let scores = stage2_scores(all_cfgs, tasks, &best);
-                let (rank, score, leader) = stage2_standing(&c.id, &scores);
-                stage2_qualifies(rank, score, leader, rules.top_k, rules.margin)
+                let (_, score, leader) = stage2_standing(&c.id, &scores);
+                stage2_gate(score, leader, rules.margin)
             }
             ConfigStatus::Disqualified => {
                 let l1: Vec<&TaskRecord> =
@@ -1352,7 +1595,6 @@ pub async fn rerun_old_clock_timeouts(
     let rules = RerunRules {
         l1_fail_fast: cfg.l1_fail_fast_failures,
         l1_min_pass_rate: cfg.l1_min_pass_rate,
-        top_k: cfg.stage2_top_k,
         margin: cfg.stage2_leader_margin,
     };
     let plan = timed_out_reruns(
@@ -1410,7 +1652,6 @@ pub async fn retro_promote_into_stage3(
         &tasks,
         &runs,
         &held_models,
-        cfg.stage2_top_k,
         cfg.stage2_leader_margin,
         cfg.stage3_repeats,
     );
@@ -1477,7 +1718,6 @@ async fn settle_stage_transitions(st: &Arc<DaemonState>, config_id: &str) -> Res
 async fn evaluate_stage_transitions(st: &Arc<DaemonState>, config_id: &str) -> Result<bool> {
     let cfg_l1_fail_fast = st.cfg.l1_fail_fast_failures;
     let cfg_l1_min_rate = st.cfg.l1_min_pass_rate;
-    let cfg_top_k = st.cfg.stage2_top_k;
     let cfg_margin = st.cfg.stage2_leader_margin;
     let cfg_s3_reps = st.cfg.stage3_repeats;
 
@@ -1652,7 +1892,7 @@ async fn evaluate_stage_transitions(st: &Arc<DaemonState>, config_id: &str) -> R
             let scores = stage2_scores(&all_cfgs, &tasks, &runs);
             let (rank, my_score, leader) = stage2_standing(&cfg_rec.id, &scores);
 
-            if stage2_qualifies(rank, my_score, leader, cfg_top_k, cfg_margin) {
+            if stage2_gate(my_score, leader, cfg_margin) {
                 st.db
                     .update_config_status(cfg_rec.id.clone(), ConfigStatus::PassedL2, Some(3), None)
                     .await?;
@@ -1684,26 +1924,33 @@ async fn evaluate_stage_transitions(st: &Arc<DaemonState>, config_id: &str) -> R
         return Ok(false);
     }
 
-    // Stage 3 (L3 with repeats)
+    // Stage 3: the L3 screen (each task once). Stage 4: finalists' remaining repeats.
     let l3_ids: HashSet<&str> = l3_tasks.iter().map(|t| t.id.as_str()).collect();
-    let l3_done = cfg_runs
+    let l3_runs = cfg_runs
         .iter()
-        .filter(|r| l3_ids.contains(r.task_id.as_str()))
-        .count();
-    if l3_done >= l3_tasks.len() * (cfg_s3_reps.max(1) as usize) {
-        st.db
-            .update_config_status(cfg_rec.id.clone(), ConfigStatus::Completed, Some(3), None)
-            .await?;
-        st.emit_event(DaemonEvent::ConfigTransition {
-            ts_ms: Utc::now().timestamp_millis(),
-            config_id: cfg_rec.id.clone(),
-            status: ConfigStatus::Completed,
-            reason: None,
-        });
-        return Ok(true);
+        .filter(|r| l3_ids.contains(r.task_id.as_str()));
+    if stage == 3 {
+        // Screen done or not, the config waits here: finals are decided for everyone at once
+        // when no config has earlier work left (decide_finals).
+        return Ok(false);
+    } else if l3_runs.count() < l3_tasks.len() * (cfg_s3_reps.max(1) as usize) {
+        return Ok(false);
     }
-
-    Ok(false)
+    st.db
+        .update_config_status(
+            cfg_rec.id.clone(),
+            ConfigStatus::Completed,
+            Some(stage),
+            None,
+        )
+        .await?;
+    st.emit_event(DaemonEvent::ConfigTransition {
+        ts_ms: Utc::now().timestamp_millis(),
+        config_id: cfg_rec.id.clone(),
+        status: ConfigStatus::Completed,
+        reason: None,
+    });
+    Ok(true)
 }
 
 async fn update_parent_model_completion(st: &Arc<DaemonState>, model_id: &str) {
@@ -1747,6 +1994,9 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
 
         // Between runs: apply queued `msc rerun` requests (DB only, so also while paused).
         apply_pending_reruns(&st).await;
+        if let Err(e) = decide_finals(&st).await {
+            warn!(error = %e, "failed to decide L3 finals");
+        }
 
         if st.paused.load(Ordering::Relaxed) {
             if let Some(inf) = warm_inf.take() {
@@ -2190,10 +2440,17 @@ pub async fn run_prefetch_worker(st: Arc<DaemonState>) {
         let active_aid = st.active_artifact_id.read().await.clone();
         let max_pf = st.cfg.max_prefetch_models;
         let devices = st.cfg.enabled_devices.clone();
+        let s3_reps = st.cfg.stage3_repeats;
+        let quarantined = st
+            .quarantined_tasks
+            .lock()
+            .map(|q| q.clone())
+            .unwrap_or_default();
         let next_art_res = st
             .db
             .read(move |conn| {
-                let configs = on_enabled_devices(db_ro::list_configs(conn)?, &devices);
+                let all_configs = on_enabled_devices(db_ro::list_configs(conn)?, &devices);
+                let tasks = schedulable_tasks(db_ro::list_tasks(conn)?, &quarantined);
                 let arts = db_ro::list_artifacts(conn)?;
                 let cached: HashSet<String> = arts
                     .iter()
@@ -2205,7 +2462,7 @@ pub async fn run_prefetch_worker(st: Arc<DaemonState>) {
                     })
                     .map(|a| a.id.clone())
                     .collect();
-                let started: HashSet<String> = db_ro::list_runs(
+                let runs = db_ro::list_runs(
                     conn,
                     &RunsQuery {
                         model_id: None,
@@ -2214,11 +2471,19 @@ pub async fn run_prefetch_worker(st: Arc<DaemonState>) {
                         level: None,
                         limit: None,
                     },
-                )?
-                .into_iter()
-                .filter(|r| r.status.is_finished())
-                .map(|r| r.config_id)
-                .collect();
+                )?;
+                // Only what the worker would actually run next: not configs waiting for the
+                // finals decision, nor finals held back while screening goes on.
+                let configs: Vec<ConfigRecord> =
+                    schedulable_configs(&all_configs, &tasks, &runs, s3_reps)
+                        .into_iter()
+                        .cloned()
+                        .collect();
+                let started: HashSet<String> = runs
+                    .into_iter()
+                    .filter(|r| r.status.is_finished())
+                    .map(|r| r.config_id)
+                    .collect();
                 let Some(next_id) = select_next_prefetch_artifact(
                     &configs,
                     &cached,
@@ -3208,7 +3473,6 @@ mod tests {
         RerunRules {
             l1_fail_fast: 2,
             l1_min_pass_rate: 0.95,
-            top_k: 1,
             margin: 0.15,
         }
     }
@@ -3331,6 +3595,364 @@ mod tests {
             )
             .is_empty()
         );
+    }
+
+    #[test]
+    fn stage2_is_a_gate_not_a_ranking() {
+        // L1+L2 no longer separate the top models (five configs at 100%), so Stage 2 passes
+        // every config within the margin of the leader to the L3 screen; top-K by L1+L2 no
+        // longer decides who gets to L3.
+        assert!(stage2_gate(0.9, 1.0, 0.15));
+        assert!(stage2_gate(1.0, 1.0, 0.15));
+        assert!(
+            !stage2_gate(0.5, 1.0, 0.15),
+            "second place far behind no longer qualifies by rank"
+        );
+    }
+
+    #[test]
+    fn stage3_screens_each_l3_task_once_and_stage4_runs_the_repeats() {
+        let tasks = suite(true);
+        let mut runs = runs_for("s", 4);
+        let screen = mk_cfg(
+            "s",
+            "art",
+            HardwareTarget::GpuNvidia,
+            3,
+            ConfigStatus::PassedL2,
+            100,
+        );
+        assert_eq!(
+            next_task_for_config(&screen, &tasks, &runs, 3).map(|w| (w.task_id, w.repeat_idx)),
+            Some(("C01".to_string(), 0))
+        );
+        runs.push(mk_run("s", "C01", true));
+        assert!(
+            next_task_for_config(&screen, &tasks, &runs, 3).is_none(),
+            "the screen is one repeat"
+        );
+        let finals = mk_cfg(
+            "s",
+            "art",
+            HardwareTarget::GpuNvidia,
+            4,
+            ConfigStatus::PassedL2,
+            100,
+        );
+        assert_eq!(active_stage(&finals), 4);
+        assert_eq!(
+            next_task_for_config(&finals, &tasks, &runs, 3).map(|w| (w.task_id, w.repeat_idx)),
+            Some(("C01".to_string(), 1))
+        );
+    }
+
+    #[test]
+    fn finals_wait_until_no_config_has_earlier_work() {
+        // Screen broadly first: a config's L3 repeats (Stage 4) run only once no other config
+        // has L1, L2 or L3-screen work, even when the finalist is warm and higher priority.
+        let tasks = suite(true);
+        let mut runs = runs_for("fin", 4);
+        runs.push(mk_run("fin", "C01", true));
+        let cfgs = vec![
+            mk_cfg(
+                "fin",
+                "a1",
+                HardwareTarget::GpuNvidia,
+                4,
+                ConfigStatus::PassedL2,
+                300,
+            ),
+            mk_cfg(
+                "scr",
+                "a2",
+                HardwareTarget::GpuNvidia,
+                1,
+                ConfigStatus::Queued,
+                100,
+            ),
+        ];
+        let warm = WarmContext {
+            config_id: "fin",
+            stage: 4,
+        };
+        let cached: HashSet<String> = ["a1".to_string(), "a2".to_string()].into();
+        let wu = select_next_work_unit(&cfgs, &tasks, &runs, &cached, Some(warm), Some("a1"), 3)
+            .unwrap();
+        assert_eq!(wu.config_id, "scr");
+        // Nothing earlier left: the finals run.
+        let wu = select_next_work_unit(&cfgs[..1], &tasks, &runs, &cached, None, None, 3).unwrap();
+        assert_eq!((wu.config_id.as_str(), wu.repeat_idx), ("fin", 1));
+    }
+
+    /// A config that finished its L3 screen (C01, the only L3 task in `suite(true)`).
+    fn screened(id: &str, pass: bool) -> (ConfigRecord, Vec<RunRecord>) {
+        let mut runs = runs_for(id, 4);
+        runs.push(mk_run(id, "C01", pass));
+        (
+            mk_cfg(
+                id,
+                id,
+                HardwareTarget::GpuNvidia,
+                3,
+                ConfigStatus::PassedL2,
+                100,
+            ),
+            runs,
+        )
+    }
+
+    #[test]
+    fn finals_are_decided_once_for_everyone_after_screening() {
+        // Review findings: deciding each config's finals when its own screen finished made the
+        // first config to finish a finalist whatever its score; reopened or upgraded configs
+        // could sit at Stage 3 with no work forever. Finals are decided in one pass, once no
+        // config has L1/L2/screen work left, over all screened configs.
+        let tasks = suite(true);
+        let (low, mut runs) = screened("low", false);
+        let (high, r) = screened("high", true);
+        runs.extend(r);
+        let queued = mk_cfg(
+            "new",
+            "new",
+            HardwareTarget::GpuNvidia,
+            1,
+            ConfigStatus::Queued,
+            1,
+        );
+        let mut cfgs = vec![low.clone(), high.clone(), queued];
+        let held = no_holds();
+        // Someone still has earlier work: no decision yet, whoever finished first.
+        assert_eq!(
+            plan_finals(&cfgs, &tasks, &tasks, &runs, &held, 1, 0.15, 3),
+            None
+        );
+        cfgs.pop();
+        let plan = plan_finals(&cfgs, &tasks, &tasks, &runs, &held, 1, 0.15, 3).unwrap();
+        assert_eq!(plan.finalists, vec!["high".to_string()]);
+        assert_eq!(plan.screened_only, vec!["low".to_string()]);
+        // Top-K admits second place.
+        let plan = plan_finals(&cfgs, &tasks, &tasks, &runs, &held, 2, 0.15, 3).unwrap();
+        assert_eq!(plan.finalists.len(), 2);
+        // One repeat only: nobody needs finals.
+        let plan = plan_finals(&cfgs, &tasks, &tasks, &runs, &held, 2, 0.15, 1).unwrap();
+        assert!(plan.finalists.is_empty() && plan.screened_only.len() == 2);
+    }
+
+    #[test]
+    fn finals_edge_cases_from_review() {
+        let tasks = suite(true);
+        // A paused-then-resumed model leaves its waiting config at Queued@3: still decided.
+        let (mut resumed, runs) = screened("resumed", true);
+        resumed.status = ConfigStatus::Queued;
+        let plan = plan_finals(
+            std::slice::from_ref(&resumed),
+            &tasks,
+            &tasks,
+            &runs,
+            &no_holds(),
+            1,
+            0.15,
+            3,
+        )
+        .unwrap();
+        assert_eq!(plan.finalists, vec!["resumed".to_string()]);
+
+        // A quarantined L3 task: the screen is not complete without it, so nobody is ranked
+        // on fewer tasks (it is not runnable work either, so the decision just waits).
+        let mut full = tasks.clone();
+        full.push(mk_task("C02", TaskLevel::L3));
+        let (w, runs) = screened("w", true);
+        assert_eq!(
+            plan_finals(
+                std::slice::from_ref(&w),
+                &full,
+                &tasks,
+                &runs,
+                &no_holds(),
+                1,
+                0.15,
+                3
+            ),
+            Some(FinalsPlan::default())
+        );
+
+        // A runnable config of a held (e.g. still resolving) model is still work the scheduler
+        // will run, so finals wait for it.
+        let (w, mut runs) = screened("w", true);
+        let resolving = mk_cfg(
+            "r",
+            "r",
+            HardwareTarget::GpuNvidia,
+            1,
+            ConfigStatus::Queued,
+            100,
+        );
+        runs.extend(runs_for("other", 0));
+        let held: HashSet<String> = ["m".to_string()].into();
+        assert_eq!(
+            plan_finals(&[w, resolving], &tasks, &tasks, &runs, &held, 1, 0.15, 3),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_finalist_with_its_repeats_already_run_completes() {
+        // Review finding: a config promoted to finals whose repeats already exist (an upgrade
+        // from the one-stage L3, or a re-run of only its repeat-0 run) had no work at Stage 4
+        // and never completed.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let (c, mut runs) = screened("done", true);
+        for rep in 1..3 {
+            let mut r = mk_run("done", "C01", true);
+            r.repeat_idx = rep;
+            r.id = format!("run-done-C01-{rep}");
+            runs.push(r);
+        }
+        seed(&st.db, ModelStatus::Active, vec![c], runs).await;
+        assert_eq!(decide_finals(&st).await.unwrap(), 1);
+        let c = config(&st, "done").await;
+        assert_eq!((c.status, c.stage), (ConfigStatus::Completed, 4));
+    }
+
+    #[tokio::test]
+    async fn finals_do_not_overwrite_a_concurrent_drop() {
+        // Review finding: decide_finals plans from a snapshot; a pause or drop landing before
+        // its write must win.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let (c, runs) = screened("x", true);
+        seed(&st.db, ModelStatus::Active, vec![c], runs).await;
+        let moved = st
+            .db
+            .move_config_if(
+                "x".into(),
+                (ConfigStatus::PassedL2, 3),
+                (ConfigStatus::PassedL2, 4),
+            )
+            .await
+            .unwrap();
+        assert!(moved);
+        st.db
+            .update_config_status("x".into(), ConfigStatus::Dropped, None, None)
+            .await
+            .unwrap();
+        let moved = st
+            .db
+            .move_config_if(
+                "x".into(),
+                (ConfigStatus::PassedL2, 4),
+                (ConfigStatus::Completed, 4),
+            )
+            .await
+            .unwrap();
+        assert!(!moved);
+        assert_eq!(config(&st, "x").await.status, ConfigStatus::Dropped);
+    }
+
+    #[test]
+    fn finals_ranking_ignores_configs_that_cannot_run() {
+        // A dropped leader, or a held model's config, neither sets the bar nor takes a slot.
+        let tasks = suite(true);
+        let (mut dropped, mut runs) = screened("dropped", true);
+        dropped.status = ConfigStatus::Dropped;
+        let (live, r) = screened("live", false);
+        runs.extend(r);
+        let plan = plan_finals(
+            &[dropped, live],
+            &tasks,
+            &tasks,
+            &runs,
+            &no_holds(),
+            1,
+            0.15,
+            3,
+        )
+        .unwrap();
+        assert_eq!(plan.finalists, vec!["live".to_string()]);
+        let (a, runs) = screened("a", true);
+        let held: HashSet<String> = ["m".to_string()].into();
+        assert_eq!(
+            plan_finals(&[a], &tasks, &tasks, &runs, &held, 1, 0.15, 3),
+            Some(FinalsPlan::default())
+        );
+    }
+
+    #[test]
+    fn an_interrupted_screen_run_is_not_a_result() {
+        let tasks = suite(true);
+        let (c, mut runs) = screened("c", true);
+        runs.last_mut().unwrap().status = RunStatus::Interrupted;
+        assert!(l3_screen_scores(std::slice::from_ref(&c), &tasks, &runs).is_empty());
+        // ... and it is work still to do, so finals wait.
+        assert_eq!(
+            plan_finals(&[c], &tasks, &tasks, &runs, &no_holds(), 1, 0.15, 3),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn weights_of_configs_waiting_for_the_finals_decision_can_be_reclaimed() {
+        // Review finding: finals wait for every screen, so screened configs stay non-terminal
+        // for a long time; counting them as active pinned their weights and starved the disk.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let (waiting, mut runs) = screened("waiting", true);
+        let screening = mk_cfg(
+            "screening",
+            "screening",
+            HardwareTarget::GpuNvidia,
+            3,
+            ConfigStatus::PassedL2,
+            100,
+        );
+        runs.extend(runs_for("screening", 4));
+        seed(&st.db, ModelStatus::Active, vec![waiting, screening], runs).await;
+        let (w, s) = st
+            .db
+            .read(|conn| {
+                Ok((
+                    db_ro::artifact_active_refcount(conn, "waiting", &[])?,
+                    db_ro::artifact_active_refcount(conn, "screening", &[])?,
+                ))
+            })
+            .await
+            .unwrap();
+        assert_eq!((w, s), (0, 1));
+    }
+
+    #[test]
+    fn waiting_and_deferred_configs_are_not_next_in_line() {
+        // Review finding: the prefetcher ranked configs with no work now (screened and waiting
+        // for the finals decision, or finalists while screening goes on) as upcoming, so it
+        // counted their weights as the prefetch and never fetched the next model to screen.
+        let tasks = suite(true);
+        let (waiting, mut runs) = screened("waiting", true);
+        let mut fin = mk_cfg(
+            "fin",
+            "fin",
+            HardwareTarget::GpuNvidia,
+            4,
+            ConfigStatus::PassedL2,
+            100,
+        );
+        fin.priority = 300;
+        runs.extend(runs_for("fin", 4));
+        runs.push(mk_run("fin", "C01", true));
+        let next = mk_cfg(
+            "next",
+            "next",
+            HardwareTarget::GpuNvidia,
+            1,
+            ConfigStatus::Queued,
+            100,
+        );
+        let cfgs = vec![waiting, fin, next];
+        let ids: Vec<&str> = schedulable_configs(&cfgs, &tasks, &runs, 3)
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect();
+        assert_eq!(ids, vec!["next"]);
     }
 
     #[test]
@@ -3722,9 +4344,9 @@ mod tests {
         )];
         let runs = runs_for("a", 4);
         let held: std::collections::HashSet<String> = ["m".to_string()].into();
-        assert!(stage3_retro_promotions(&cfgs, &suite(true), &runs, &held, 3, 0.15, 3).is_empty());
+        assert!(stage3_retro_promotions(&cfgs, &suite(true), &runs, &held, 0.15, 3).is_empty());
         assert_eq!(
-            stage3_retro_promotions(&cfgs, &suite(true), &runs, &no_holds(), 3, 0.15, 3),
+            stage3_retro_promotions(&cfgs, &suite(true), &runs, &no_holds(), 0.15, 3),
             vec!["a".to_string()]
         );
     }
@@ -4142,20 +4764,19 @@ mod tests {
         )];
         let runs = runs_for("a", 4);
         assert!(
-            stage3_retro_promotions(&cfgs, &suite(false), &runs, &no_holds(), 3, 0.15, 3)
-                .is_empty()
+            stage3_retro_promotions(&cfgs, &suite(false), &runs, &no_holds(), 0.15, 3).is_empty()
         );
         assert_eq!(
-            stage3_retro_promotions(&cfgs, &suite(true), &runs, &no_holds(), 3, 0.15, 3),
+            stage3_retro_promotions(&cfgs, &suite(true), &runs, &no_holds(), 0.15, 3),
             vec!["a".to_string()]
         );
     }
 
     #[test]
-    fn retro_promotion_applies_top_k_and_margin_gate() {
+    fn retro_promotion_applies_the_margin_gate() {
         let mut cfgs = Vec::new();
         let mut runs = Vec::new();
-        // Leader 100%; "close" within margin; "far" outside both top-K(=1) and margin.
+        // Leader 100%; "close" within the margin; "far" outside it.
         for (id, l2) in [("lead", 4), ("close", 4), ("far", 0)] {
             cfgs.push(mk_cfg(
                 id,
@@ -4167,7 +4788,7 @@ mod tests {
             ));
             runs.extend(runs_for(id, l2));
         }
-        let mut got = stage3_retro_promotions(&cfgs, &suite(true), &runs, &no_holds(), 1, 0.15, 3);
+        let mut got = stage3_retro_promotions(&cfgs, &suite(true), &runs, &no_holds(), 0.15, 3);
         got.sort();
         assert_eq!(got, vec!["close".to_string(), "lead".to_string()]);
     }
@@ -4227,7 +4848,7 @@ mod tests {
             r.id = format!("run-s3done-C01-{rep}");
             runs.push(r);
         }
-        let mut got = stage3_retro_promotions(&cfgs, &suite(true), &runs, &no_holds(), 1, 0.0, 3);
+        let mut got = stage3_retro_promotions(&cfgs, &suite(true), &runs, &no_holds(), 0.0, 3);
         got.sort();
         assert_eq!(got, vec!["bf".to_string(), "lead".to_string()]);
     }
@@ -4251,11 +4872,11 @@ mod tests {
         }
         let mut tasks = suite(true);
         // All registered L3 work done: stays completed.
-        assert!(stage3_retro_promotions(&cfgs, &tasks, &runs, &no_holds(), 1, 0.0, 3).is_empty());
+        assert!(stage3_retro_promotions(&cfgs, &tasks, &runs, &no_holds(), 0.0, 3).is_empty());
         // A new L3 task appears: re-open to finish it.
         tasks.push(mk_task("C02", TaskLevel::L3));
         assert_eq!(
-            stage3_retro_promotions(&cfgs, &tasks, &runs, &no_holds(), 1, 0.0, 3),
+            stage3_retro_promotions(&cfgs, &tasks, &runs, &no_holds(), 0.0, 3),
             vec!["s3".to_string()]
         );
     }

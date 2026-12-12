@@ -628,6 +628,16 @@ pub fn queue_counts(conn: &Connection, enabled: &[HardwareTarget]) -> Result<Que
 
 /// Unfinished configs on enabled devices (`enabled`, empty = all) that still need this
 /// artifact. Configs on disabled devices never run, so they do not keep weights alive.
+/// A config that finished its L3 screen (repeat 0 of every L3 task) and waits at Stage 3 for
+/// the finals decision, which comes only after every other config's screen. It holds no claim
+/// on its weights meanwhile: they may be reclaimed and are fetched again if it makes the finals.
+const SCREENED_WAITING: &str = "status IN ('passed_l2', 'queued') AND stage = 3
+    AND (SELECT COUNT(*) FROM tasks WHERE level = 'L3') > 0
+    AND (SELECT COUNT(DISTINCT r.task_id) FROM runs r JOIN tasks t ON t.id = r.task_id
+         WHERE r.config_id = configs.id AND r.repeat_idx = 0 AND t.level = 'L3'
+           AND r.status NOT IN ('queued', 'running', 'interrupted', 'cancelled'))
+        >= (SELECT COUNT(*) FROM tasks WHERE level = 'L3')";
+
 pub fn artifact_active_refcount(
     conn: &Connection,
     artifact_id: &str,
@@ -637,7 +647,8 @@ pub fn artifact_active_refcount(
         &format!(
             "SELECT COUNT(*) FROM configs
              WHERE artifact_id = ?1
-               AND status NOT IN ('completed','disqualified','pruned','skipped','dropped','error'){}",
+               AND status NOT IN ('completed','disqualified','pruned','skipped','dropped','error')
+               AND NOT ({SCREENED_WAITING}){}",
             device_filter(enabled, false)
         ),
         params![artifact_id],

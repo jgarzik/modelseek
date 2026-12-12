@@ -397,6 +397,32 @@ impl Db {
         .await
     }
 
+    /// Move a config from `from` (status, stage) to `to`, only if it is still at `from`.
+    /// Returns whether it moved; a concurrent change (pause, drop) wins.
+    pub async fn move_config_if(
+        &self,
+        config_id: String,
+        from: (ConfigStatus, u32),
+        to: (ConfigStatus, u32),
+    ) -> Result<bool> {
+        self.write(move |conn| {
+            let n = conn.execute(
+                "UPDATE configs SET status = ?1, stage = ?2, updated_at = ?3
+                 WHERE id = ?4 AND status = ?5 AND stage = ?6",
+                params![
+                    to.0.as_str(),
+                    to.1 as i64,
+                    Utc::now().to_rfc3339(),
+                    config_id,
+                    from.0.as_str(),
+                    from.1 as i64
+                ],
+            )?;
+            Ok(n > 0)
+        })
+        .await
+    }
+
     pub async fn set_model_configs_status(
         &self,
         model_id: String,

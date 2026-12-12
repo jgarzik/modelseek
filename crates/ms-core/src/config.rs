@@ -66,8 +66,12 @@ pub struct MsConfig {
     // Staged progressive elimination knobs
     pub l1_fail_fast_failures: u32,
     pub l1_min_pass_rate: f64,
+    /// L3 finals: configs ranked in the top K by L3 screen score run the remaining repeats.
+    /// (The name predates the L3 screen; Stage 2 is now a margin gate only.)
     pub stage2_top_k: usize,
+    /// Margin to the leader: the Stage-2 gate (L1+L2 score) and the finals cut (L3 screen).
     pub stage2_leader_margin: f64,
+    /// L3 repeats per task for finalists (the screen is repeat 0).
     pub stage3_repeats: u32,
     pub max_loop_repeats: u32,
     pub max_same_tool_repeats: u32,

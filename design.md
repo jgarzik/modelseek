@@ -90,7 +90,8 @@ A naive full factorial sweep (`5 models × 4 quants × 3 devices × 28 tasks × 
 - **Stage 0 (Static Feasibility Filter — 0s)**: Reject impossible combinations (estimated weight + KV cache > VRAM/RAM budget, unsupported backend/device/quant pair) and record explicit `skipped:<reason>`.
 - **Stage 1 (L1 Agent Smoke Gate — ~2–5 min/config)**: Run the 8 trivial tool/edit/shell tests. **Fail-fast early abort**: if a config fails >1 L1 task (making the >=95% gate mathematically unreachable, or configurable `fail_fast_threshold`), immediately abort remaining L1 tasks and mark `DISQUALIFIED`.
 - **Stage 2 (L2 Engineering Screen)**: Run 12 self-contained deterministic programming tasks on Stage 1 survivors. Prune configs falling below configurable margin (e.g., outside top-`K` or >20 weighted points behind live leader).
-- **Stage 3 (L3 Real-Repo Challenge + Repeats)**: Run top-`K` finalists on difficult repository engineering tasks with `N` repetitions (default `N=3`) to measure reproducibility and establish the champion.
+- **Stage 3 (L3 screen)**: Every config that clears the Stage-2 gate runs each L3 task once, so models are compared side by side on the hard tasks before any is measured in depth.
+- **Stage 4 (L3 finals)**: Once no config has L1, L2 or screen work left, finals are decided in one pass over every screened config: the top-`K` by L3 screen score (or within the margin of the best) run the remaining `N-1` repetitions (default `N=3`) to measure reproducibility and establish the champion; the rest complete with their screen result. Screened configs waiting for that decision do not pin their weights (they are re-fetched if they make the finals).
 
 ---
 
@@ -309,8 +310,9 @@ The serial loop selects the next work unit using a deterministic priority tuple:
 3. **Stage 2 before Stage 3**: Finish Stage 2 screening across all surviving configs before committing to expensive Stage 3 (`N=3` repeats) on the top-`K` finalists.
 4. **Promotion & Pruning Rules (Staged Mode)**:
    - **Stage 1 (L1, 8 tasks)**: Fail-fast aborts immediately upon reaching `2` L1 failures (`fail_fast_failures = 2`, saving up to 6 runs per broken config) and marks the config `disqualified`. A config with `0` failures advances directly to Stage 2; a config with `1` failure (`7/8 = 87.5%`) triggers a single confirmation repeat of the failed task (or advances only if the overall L1 pass rate across repeats reaches `l1_min_pass_rate = 0.95`, configurable).
-   - **Stage 2 (L2, 12 tasks)**: After all L2 tasks complete for a config, promote to Stage 3 if it ranks within the **Top `K=3`** (configurable) by `weighted_score_norm` OR within `15%` of the current Stage 2 leader. If a later hopper model pushes a former top-3 model out, remaining queued Stage 3 runs for the demoted model are automatically marked `pruned`.
-   - **Stage 3 (L3, user repo tasks × `R=3` repeats)**: Run top-`K` finalists; compute confidence intervals and final leaderboard.
+   - **Stage 2 (L2, 12 tasks)**: After all L2 tasks complete for a config, promote it to the Stage-3 L3 screen if its L1+L2 weighted score is within `15%` of the current Stage 2 leader. L1+L2 are a gate, not a ranking: the top models all score 100% there.
+   - **Stage 3 (L3 screen, each task once)**: A config that finished its screen waits. When no config has L1, L2 or screen work left, all waiting configs are ranked together by L3 screen score (with configs already in or through finals, excluding dropped/errored/held ones): the top `K=3` (configurable) or within the margin of the best go to Stage 4; the rest complete.
+   - **Stage 4 (L3 finals, `R=3` repeats in all)**: Run the remaining repeats; compute confidence intervals and final leaderboard.
 5. **`--brute-force` Mode**: Disables Stage 1 early-abort and Stage 2 pruning; runs every feasible `(config, task, repeat)` in the requested suite.
 
 #### Serial Execution & Clean Teardown Contract
