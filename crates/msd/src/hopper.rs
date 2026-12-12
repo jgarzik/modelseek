@@ -6,7 +6,7 @@ use crate::hw::{
     Feasibility, evaluate_feasibility, evaluate_hybrid_feasibility, recommended_cpu_threads,
 };
 use crate::logs::{RunLogWriter, compress_run_dir};
-use crate::proxy::{LoopLimits, RunProxyHandle, SamplingOverrides};
+use crate::proxy::{LoopLimits, RunProxyHandle, RunSettings};
 use crate::sandbox::run_sandbox;
 use crate::state::DaemonState;
 use crate::suites::load_active_fixture;
@@ -2214,6 +2214,14 @@ async fn load_work_records(
         .await
 }
 
+/// The model-card settings for a config's model (by model id or the artifact's repo).
+pub fn config_model_settings(
+    model_id: &str,
+    artifact_repo: &str,
+) -> Option<ms_core::model_settings::ModelSettings> {
+    ms_core::model_settings::for_model([model_id, artifact_repo]).cloned()
+}
+
 async fn execute_single_run(
     st: &Arc<DaemonState>,
     docker: &DockerCtl,
@@ -2236,6 +2244,24 @@ async fn execute_single_run(
         st.cfg.max_log_bytes,
         st.log_hub.clone(),
     )?;
+
+    let aid = cfg_rec.artifact_id.clone();
+    let artifact_repo = st
+        .db
+        .read(move |conn| Ok(db_ro::get_artifact(conn, &aid)?.map(|a| a.hf_repo)))
+        .await?
+        .unwrap_or_default();
+    let settings = RunSettings {
+        model: config_model_settings(&cfg_rec.model_id, &artifact_repo),
+        seed: ms_core::model_settings::run_seed(&cfg_rec.id, &task_rec.id, repeat_idx),
+    };
+    if settings.model.is_none() {
+        warn!(
+            model_id = %cfg_rec.model_id,
+            "no model-card settings for this model (add it to model-settings.toml); \
+             running with backend defaults"
+        );
+    }
 
     let inf_log_start = inf.current_log_offset();
     inf.attach_run_log(Some(log_writer.clone()));
@@ -2297,6 +2323,8 @@ async fn execute_single_run(
         artifact_dir: Some(run_dir.to_string_lossy().to_string()),
         budget_policy: None,
         charged_secs: None,
+        settings_stamp: Some(settings.stamp()),
+        settings_json: serde_json::to_string(&settings).ok(),
     };
     st.db.upsert_run(run_rec.clone()).await?;
     st.emit_event(DaemonEvent::RunStarted {
@@ -2375,11 +2403,7 @@ async fn execute_single_run(
         proxy_sock,
         inf.endpoint.clone(),
         run_dir.join("proxy_trace.jsonl"),
-        SamplingOverrides {
-            temperature: Some(cfg_rec.runtime_params.temperature),
-            top_p: Some(cfg_rec.runtime_params.top_p),
-            seed: Some(cfg_rec.runtime_params.seed),
-        },
+        settings.clone(),
         LoopLimits {
             max_identical_repeats: st.cfg.max_loop_repeats,
             max_same_tool_repeats: st.cfg.max_same_tool_repeats,

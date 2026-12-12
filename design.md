@@ -389,7 +389,7 @@ When the user supplies a model identifier (`msc add <input>`), the resolver supp
 OpenCode does not reliably expose backend-internal timings (TTFT, prompt prefill tok/s vs. decode tok/s, malformed tool-call JSON before OpenCode retries). Therefore, **`msd` embeds a lightweight HTTP reverse proxy (`axum`/`hyper`) between OpenCode and the inference container**:
 
 - Listens on a per-run Unix domain socket `<data_root>/work/<run_id>/proxy.sock` (`chmod 0600`), bind-mounted into the `--network none` sandbox container at `/run/ms/proxy.sock` (bridged to `http://127.0.0.1:18080/v1` inside the sandbox by `ms-bridge`). Forwards upstream requests to the inference container's loopback-bound port (`127.0.0.1:<inf_port>`).
-- Injects fixed scientific-control sampling overrides (`temperature`, `top_p`, `seed`) if configured, while preserving all tool definitions and messages untouched.
+- Injects each model's manufacturer-recommended settings from its Hugging Face card (`crates/ms-core/model-settings.toml`: temperature, top_p, top_k, min_p, presence/repetition penalties, chat-template kwargs) plus a per-run seed (distinct per repeat), while preserving all tool definitions and messages untouched. Each run records the settings (`settings_json`) and their stamp; at startup, runs measured under other settings are archived and run again.
 - Intercepts SSE (`text/event-stream`) chunks in pass-through mode (zero buffering latency):
   - `t_req_start`: request received by proxy
   - `t_first_token`: timestamp of first non-empty `delta.content` / `delta.reasoning_content` / `delta.tool_calls` chunk -> **`TTFT = t_first_token - t_req_start`**

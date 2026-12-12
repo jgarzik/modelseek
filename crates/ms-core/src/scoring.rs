@@ -641,6 +641,8 @@ mod tests {
             artifact_dir: None,
             budget_policy: None,
             charged_secs: None,
+            settings_stamp: None,
+            settings_json: None,
         }
     }
 

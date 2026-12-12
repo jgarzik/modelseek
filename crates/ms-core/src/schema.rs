@@ -14,10 +14,11 @@ use std::path::{Path, PathBuf};
 
 /// Schema changes after the version-1 baseline: (version, SQL). Versions are consecutive,
 /// starting at 2. Never edit a released entry; add a new one.
-pub const MIGRATIONS: &[(u32, &str)] = &[(
-    2,
-    // Run time budget (normalized clock) and an archive for runs that are re-run.
-    "ALTER TABLE runs ADD COLUMN budget_policy TEXT;
+pub const MIGRATIONS: &[(u32, &str)] = &[
+    (
+        2,
+        // Run time budget (normalized clock) and an archive for runs that are re-run.
+        "ALTER TABLE runs ADD COLUMN budget_policy TEXT;
      ALTER TABLE runs ADD COLUMN charged_secs REAL;
      CREATE TABLE superseded_runs (
          run_id            TEXT NOT NULL,
@@ -29,7 +30,14 @@ pub const MIGRATIONS: &[(u32, &str)] = &[(
          run_json          TEXT NOT NULL,
          llm_requests_json TEXT NOT NULL
      );",
-)];
+    ),
+    (
+        3,
+        // The inference settings a run was measured under (model-card sampling, seed).
+        "ALTER TABLE runs ADD COLUMN settings_stamp TEXT;
+         ALTER TABLE runs ADD COLUMN settings_json TEXT;",
+    ),
+];
 
 /// The schema version this build reads and writes.
 pub const SCHEMA_VERSION: u32 = latest_version(MIGRATIONS);

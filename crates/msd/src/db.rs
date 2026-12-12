@@ -479,7 +479,8 @@ impl Db {
                     patch_apply_ok, compiled, fail_to_pass_ok, fail_to_pass_total,
                     pass_to_pass_ok, pass_to_pass_total, unrelated_files, passed,
                     inf_log_start_offset, inf_log_end_offset, logs_compressed,
-                    artifact_bytes, artifact_dir, budget_policy, charged_secs
+                    artifact_bytes, artifact_dir, budget_policy, charged_secs,
+                    settings_stamp, settings_json
                  ) VALUES (
                     ?1, ?2, ?3, ?4, ?5, ?6,
                     ?7, ?8, ?9, ?10, ?11, ?12,
@@ -490,7 +491,7 @@ impl Db {
                     ?31, ?32, ?33, ?34,
                     ?35, ?36, ?37, ?38,
                     ?39, ?40, ?41,
-                    ?42, ?43, ?44, ?45
+                    ?42, ?43, ?44, ?45, ?46, ?47
                  )
                  ON CONFLICT(config_id, task_id, repeat_idx) DO UPDATE SET
                     id = excluded.id,
@@ -532,7 +533,9 @@ impl Db {
                     artifact_bytes = excluded.artifact_bytes,
                     artifact_dir = excluded.artifact_dir,
                     budget_policy = excluded.budget_policy,
-                    charged_secs = excluded.charged_secs",
+                    charged_secs = excluded.charged_secs,
+                    settings_stamp = excluded.settings_stamp,
+                    settings_json = excluded.settings_json",
                 params![
                     run.id,
                     run.config_id,
@@ -579,6 +582,8 @@ impl Db {
                     run.artifact_dir,
                     run.budget_policy,
                     run.charged_secs,
+                    run.settings_stamp,
+                    run.settings_json,
                 ],
             )?;
             tx.commit()?;
@@ -815,6 +820,8 @@ mod tests {
             artifact_dir: None,
             budget_policy: None,
             charged_secs: None,
+            settings_stamp: None,
+            settings_json: None,
         }
     }
 
