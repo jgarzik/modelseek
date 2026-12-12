@@ -16,6 +16,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::Notify;
 
+/// Where the sandbox mounts [`AGENT_CMD_ENV`].
+const AGENT_CMD_ENV_PATH: &str = "/run/ms/agent-cmd-env.sh";
+/// Sourced by each shell opencode starts for an agent command: makes it, and so the command and
+/// its children, the out-of-memory killer's first choice (see `run_sandbox`). Silent if `/proc`
+/// refuses the write.
+const AGENT_CMD_ENV: &str = "{ echo 1000 > /proc/self/oom_score_adj; } 2>/dev/null\n";
+
 #[derive(Debug, Clone)]
 pub struct SandboxOutcome {
     pub status: RunStatus,
@@ -101,6 +108,17 @@ pub async fn run_sandbox(
     fs::write(&oc_cfg_path, serde_json::to_string_pretty(&opencode_json)?)?;
     fs::set_permissions(&oc_cfg_path, fs::Permissions::from_mode(0o644))?;
 
+    // The agent's commands run as the out-of-memory killer's first choice. Code under test that
+    // exhausts the sandbox's memory is then killed, not opencode or ms-bridge: with all at the
+    // default score the kernel took opencode in a second OOM pass while the first victim's
+    // memory was still being freed, ending the session mid-task. The shells opencode starts for
+    // the agent's commands source this (bash: BASH_ENV, sh: ENV), so the command and its children
+    // inherit 1000. Raising one's own score needs no privilege; opencode and ms-bridge, started
+    // before any such shell, keep the default.
+    let cmd_env_path = cfg_dir.join("agent-cmd-env.sh");
+    fs::write(&cmd_env_path, AGENT_CMD_ENV)?;
+    fs::set_permissions(&cmd_env_path, fs::Permissions::from_mode(0o644))?;
+
     let prompt_path = cfg_dir.join("prompt.md");
     fs::write(&prompt_path, prompt_text)?;
     fs::set_permissions(&prompt_path, fs::Permissions::from_mode(0o644))?;
@@ -136,6 +154,7 @@ pub async fn run_sandbox(
             oc_cfg_path.display()
         ),
         format!("{}:/run/ms/prompt.md:ro", prompt_path.display()),
+        format!("{}:{AGENT_CMD_ENV_PATH}:ro", cmd_env_path.display()),
         format!("{}:/run/ms/sock:rw", proxy_sock_dir.display()),
     ];
     let tc_dir = cfg.toolchains_cache_dir();
@@ -168,6 +187,8 @@ pub async fn run_sandbox(
             "HOME=/home/agent".to_string(),
             "TMPDIR=/tmp".to_string(),
             "BUN_RUNTIME_TRANSPILER_CACHE_PATH=0".to_string(),
+            format!("BASH_ENV={AGENT_CMD_ENV_PATH}"),
+            format!("ENV={AGENT_CMD_ENV_PATH}"),
         ],
         working_dir: Some("/workspace".to_string()),
         binds,
@@ -624,7 +645,13 @@ mod tests {
                     let resp: Response = if should_call_tool {
                         let bash_tool = bash_tool.unwrap();
                         let cmd_args = serde_json::json!({
-                            "command": "if [ -e /hidden/evaluate.sh ]; then echo LEAK_HIDDEN >&2; exit 9; fi; sed -i 's/a - b/a + b/' /workspace/src/lib.rs",
+                            // The command must run as the out-of-memory killer's first choice, and the agent
+                            // (opencode) must not: a command that exhausts the sandbox's memory is
+                            // killed instead of the agent. The fix is applied only if both hold.
+                            "command": "if [ -e /hidden/evaluate.sh ]; then echo LEAK_HIDDEN >&2; exit 9; fi; \
+                                        [ \"$(cat /proc/self/oom_score_adj)\" = 1000 ] || { echo CMD_NOT_OOM_FIRST >&2; exit 7; }; \
+                                        for p in $(pgrep -x opencode); do [ \"$(cat /proc/$p/oom_score_adj)\" != 1000 ] || { echo AGENT_OOM_FIRST >&2; exit 6; }; done; \
+                                        sed -i 's/a - b/a + b/' /workspace/src/lib.rs",
                             "description": "fix add function"
                         })
                         .to_string();
