@@ -121,6 +121,9 @@ pub struct TurnNotification {
     pub loop_triggered: bool,
     /// This turn reached the turn cap.
     pub turn_limit_reached: bool,
+    /// The turn's whole output was reasoning: no text and no parsed tool call (see
+    /// [`ended_in_reasoning`]).
+    pub ended_in_reasoning: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -719,6 +722,7 @@ async fn handle_chat_completion(
                     None,
                     &[],
                     "",
+                    "",
                     &known_tools,
                     serde_json::Map::new(),
                 )
@@ -815,6 +819,7 @@ async fn handle_chat_completion(
                 decode_tok_s,
                 &calls,
                 &parser.content,
+                &parser.reasoning,
                 &known_tools,
                 turn_end_fields(
                     parser.finish_reason.as_deref(),
@@ -923,6 +928,7 @@ async fn handle_chat_completion(
         decode_tok_s,
         &calls,
         &content,
+        &reasoning,
         &known_tools,
         turn_end_fields(finish_reason.as_deref(), &content, &reasoning, &calls),
     )
@@ -940,6 +946,19 @@ async fn handle_chat_completion(
 /// How many trailing characters of a cut-off response the trace keeps.
 const CUT_OFF_TAIL_CHARS: usize = 4000;
 
+/// Raw tool-call markup (Qwen XML or Hermes JSON style) in text the server did not parse.
+fn has_tool_call_markup(s: &str) -> bool {
+    s.contains("<tool_call>") || s.contains("<function=") || s.contains("\"tool_call\"")
+}
+
+/// The turn produced reasoning and nothing else: no text, no parsed tool call. The agent
+/// never shows reasoning, so to it the turn is empty and the session ends. This happens
+/// when a model whose template opens the think block (Qwen4) never closes it: everything
+/// it writes, a tool call included, comes back as `reasoning_content` (llama.cpp #20809).
+fn ended_in_reasoning(content: &str, reasoning: &str, tool_calls: &[(String, String)]) -> bool {
+    tool_calls.is_empty() && content.trim().is_empty() && !reasoning.trim().is_empty()
+}
+
 fn tail_chars(s: &str, n: usize) -> String {
     let skip = s.chars().count().saturating_sub(n);
     s.chars().skip(skip).collect()
@@ -947,7 +966,9 @@ fn tail_chars(s: &str, n: usize) -> String {
 
 /// Trace fields describing how a response ended: always its `finish_reason`, and for a
 /// response cut off at the output limit (`length`) the tail of its text, its reasoning and its
-/// last tool call's arguments, so runaway repetition can be told from real work.
+/// last tool call's arguments, so runaway repetition can be told from real work. A response
+/// that [ended in its reasoning](ended_in_reasoning) is marked and keeps its reasoning's
+/// tail too, whatever its finish reason, since nothing else records what the model wrote.
 fn turn_end_fields(
     finish_reason: Option<&str>,
     content: &str,
@@ -978,6 +999,13 @@ fn turn_end_fields(
             );
         }
     }
+    if ended_in_reasoning(content, reasoning, tool_calls) {
+        m.insert("ended_in_reasoning".into(), true.into());
+        m.insert(
+            "reasoning_tail".into(),
+            tail_chars(reasoning, CUT_OFF_TAIL_CHARS).into(),
+        );
+    }
     m
 }
 
@@ -996,6 +1024,7 @@ async fn record_turn(
     decode_tok_s: Option<f64>,
     tool_calls: &[(String, String)],
     content: &str,
+    reasoning: &str,
     known_tools: &HashSet<String>,
     end_fields: serde_json::Map<String, serde_json::Value>,
 ) {
@@ -1013,11 +1042,13 @@ async fn record_turn(
         }
     }
 
-    // Detect leaked raw tool-call syntax inside plain text when tool_calls is empty
+    // Detect leaked raw tool-call syntax when tool_calls is empty: in the text, or stranded
+    // in the reasoning of a turn that produced nothing else (markup the model merely mentions
+    // while thinking, next to a real answer, is not a call).
+    let reasoning_only = ended_in_reasoning(content, reasoning, tool_calls);
     if tool_calls.is_empty() && !known_tools.is_empty() {
-        let leaked = content.contains("<tool_call>")
-            || content.contains("<function=")
-            || content.contains("\"tool_call\"");
+        let leaked =
+            has_tool_call_markup(content) || (reasoning_only && has_tool_call_markup(reasoning));
         if leaked {
             malformed_count += 1;
         }
@@ -1188,6 +1219,7 @@ async fn record_turn(
             http_status,
             loop_triggered,
             turn_limit_reached,
+            ended_in_reasoning: reasoning_only,
         });
     }
 }
@@ -1303,6 +1335,21 @@ mod tests {
                 "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20},\"timings\":{\"prompt_per_second\":1500.0,\"predicted_per_second\":90.0}}\n\n",
                 "data: [DONE]\n\n"
             ),
+            // The live C05 failure (Qwen4, think block opened by the template, never closed):
+            // the whole turn, tool call included, streamed as reasoning_content, then "stop".
+            "reasoning_tool" => concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"I will write the VM now.\\n\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"<tool_call>\\n<function=bash>\\n<parameter=cmd>\\nls\\n</parameter>\\n</function>\\n</tool_call>\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":28215},\"timings\":{\"prompt_per_second\":1500.0,\"predicted_per_second\":55.0}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            "reasoning_plain" => concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Let me think about the design some more.\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":15274},\"timings\":{\"prompt_per_second\":1500.0,\"predicted_per_second\":55.0}}\n\n",
+                "data: [DONE]\n\n"
+            ),
             _ => concat!(
                 "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]}}]}\n\n",
                 "data: {\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":30},\"timings\":{\"prompt_per_second\":2000.0,\"predicted_per_second\":120.0}}\n\n",
@@ -1399,6 +1446,73 @@ mod tests {
         assert!(summary.decode_tok_s.unwrap() >= 90.0);
         assert!(summary.ttft_p50_ms.is_some());
         assert!(!sock.exists(), "proxy socket should be removed on stop");
+    }
+
+    /// A turn whose whole output came back as reasoning (no text, no parsed call) ends the
+    /// agent's session without a trace of what the model wrote. Live: Qwen4's C01/C05 runs
+    /// produced 15-28K tokens that way and were scored as plain fails with an empty patch.
+    /// The trace must say so and keep the reasoning's tail; a tool call stranded in that
+    /// reasoning is a malformed call.
+    #[tokio::test]
+    async fn proxy_flags_a_turn_that_ends_inside_its_reasoning() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let mock_app = Router::new().route("/v1/chat/completions", post(mock_sse_handler));
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, mock_app).await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("proxy.sock");
+        let trace = dir.path().join("proxy_trace.jsonl");
+        let proxy = RunProxyHandle::start(
+            "run-test".into(),
+            sock.clone(),
+            format!("http://{upstream_addr}"),
+            trace.clone(),
+            RunSettings {
+                model: None,
+                seed: 42,
+                sampling: None,
+            },
+            LoopLimits {
+                max_identical_repeats: 4,
+                max_same_tool_repeats: 8,
+                max_turns: 0,
+            },
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        send_uds_chat(&sock, "ok").await;
+        send_uds_chat(&sock, "reasoning_tool").await;
+        send_uds_chat(&sock, "reasoning_plain").await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let summary = proxy.stop_and_summarize().await;
+        assert_eq!(summary.malformed_tool_calls, 1, "only the stranded call");
+
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0].get("ended_in_reasoning"), None);
+        assert_eq!(lines[0].get("reasoning_tail"), None);
+        for (line, needle, malformed) in [
+            (&lines[1], "<function=bash>", true),
+            (&lines[2], "design some more", false),
+        ] {
+            assert_eq!(line["ended_in_reasoning"], true, "{line}");
+            assert_eq!(line["finish_reason"], "stop");
+            assert!(
+                line["reasoning_tail"].as_str().unwrap().contains(needle),
+                "{line}"
+            );
+            assert_eq!(line["malformed_tool_call"], malformed, "{line}");
+        }
     }
 
     #[tokio::test]
