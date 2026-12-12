@@ -563,7 +563,7 @@ pub struct RunRecord {
     pub logs_compressed: bool,
     pub artifact_bytes: Option<u64>,
     pub artifact_dir: Option<String>,
-    /// How the run's time limit was measured (e.g. "normalized-v2"); None = the old plain wall
+    /// How the run's time limit was measured (e.g. "normalized-v3"); None = the old plain wall
     /// clock (runs from before schema version 2).
     #[serde(default)]
     pub budget_policy: Option<String>,

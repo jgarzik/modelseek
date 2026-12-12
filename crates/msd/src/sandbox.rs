@@ -279,9 +279,14 @@ pub async fn run_sandbox(
                 1.0
             };
             let charged = charged_now();
-            if let Some(why) =
-                crate::budget::clock_verdict(charged, sand_t0.elapsed().as_secs_f64(), budget, cap)
-            {
+            let speed = clock.as_ref().map_or(1.0, |c| c.speed_factor());
+            if let Some(why) = crate::budget::clock_verdict(
+                charged,
+                sand_t0.elapsed().as_secs_f64(),
+                budget,
+                cap,
+                speed,
+            ) {
                 return (why, charged);
             }
         }

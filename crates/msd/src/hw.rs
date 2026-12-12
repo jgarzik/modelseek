@@ -603,10 +603,11 @@ pub fn parse_render_gid(profile: &HardwareProfile, target: HardwareTarget) -> Op
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    fn reference_profile() -> HardwareProfile {
+    /// 24 cores, 64 GiB RAM, a 32 GiB NVIDIA GPU, an Intel iGPU.
+    pub(crate) fn reference_profile() -> HardwareProfile {
         HardwareProfile {
             id: "ref".into(),
             hostname: "workstation".into(),

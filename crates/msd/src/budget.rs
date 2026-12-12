@@ -5,7 +5,8 @@
 //! charged as if the model ran at the reference prefill/decode speed, or its real time if that
 //! is shorter. So a slower model gets the same amount of work as a fast one, and no model gets
 //! less time than the plain wall clock would give it. A hard real-time cap (a multiple of the
-//! budget) still stops hangs and runaway loops.
+//! real time the model needs for the budget at its own speed) still stops hangs and runaway
+//! loops, without cutting a slow model short: speed never decides a result.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -13,8 +14,9 @@ use std::time::Instant;
 
 /// Recorded on each run (`runs.budget_policy`) so results measured under a different rule can
 /// be told apart. v1: time to first token as prompt time (overcharged calls queued behind a
-/// concurrent request). v2: llama.cpp service times; open calls estimated once.
-pub const POLICY: &str = "normalized-v2";
+/// concurrent request). v2: llama.cpp service times; open calls estimated once. v3: the hard
+/// real-time cap scales with the model's speed (v2's fixed 4x cap cut slow models short).
+pub const POLICY: &str = "normalized-v3";
 
 /// Share of real time charged for work done at `measured` tok/s: `min(1, measured /
 /// reference)`, or 1 (real time) if either speed is unknown.
@@ -97,17 +99,25 @@ pub fn charge_call_ms(t: &CallTiming, ref_prefill_tok_s: f64, ref_decode_tok_s: 
     }
 }
 
+/// Floor of a run's speed factor for the real-time cap: a model at 1/20 of the reference speed
+/// (or a stalled server) gets at most 20x more real time, not unbounded time.
+pub const MIN_SPEED_FACTOR: f64 = 0.05;
+
 /// Why a run must stop, if it must: budget used up on the normalized clock, or the hard
-/// real-time cap reached.
+/// real-time cap reached. The cap is `wall_cap_factor` times the real time the budget takes at
+/// the model's own speed (`speed_factor`: charged over served LLM time, see
+/// [`RunClock::speed_factor`]), so a slow model always gets its full budget.
 pub fn clock_verdict(
     charged_secs: f64,
     wall_secs: f64,
     budget_secs: f64,
     wall_cap_factor: f64,
+    speed_factor: f64,
 ) -> Option<&'static str> {
+    let speed = speed_factor.clamp(MIN_SPEED_FACTOR, 1.0);
     if charged_secs >= budget_secs {
         Some("time budget used up (normalized clock)")
-    } else if wall_secs >= budget_secs * wall_cap_factor.max(1.0) {
+    } else if wall_secs >= budget_secs * wall_cap_factor.max(1.0) / speed {
         Some("hard real-time cap reached")
     } else {
         None
@@ -136,6 +146,8 @@ struct ClockInner {
     in_flight: HashMap<u32, Instant>,
     /// Normalized seconds charged for finished calls.
     llm_charged: f64,
+    /// Server seconds spent on finished calls (their service time).
+    llm_served: f64,
     /// Charge factor of the last finished call (charged / service time), applied to calls
     /// still in flight so a long slow generation is not counted at full real time meanwhile.
     last_factor: f64,
@@ -155,6 +167,7 @@ impl RunClock {
                 busy_since: None,
                 in_flight: HashMap::new(),
                 llm_charged: 0.0,
+                llm_served: 0.0,
                 last_factor: 1.0,
                 last_end: None,
             }),
@@ -200,8 +213,20 @@ impl RunClock {
             .unwrap_or_else(|| now.saturating_duration_since(start).as_secs_f64());
         let charged = (charged_ms / 1000.0).max(0.0);
         g.llm_charged += charged;
+        g.llm_served += served;
         if served > 0.0 {
             g.last_factor = (charged / served).clamp(0.0, 1.0);
+        }
+    }
+
+    /// The model's speed against the reference over the run's finished calls: charged over
+    /// served LLM time, at least [`MIN_SPEED_FACTOR`]; 1 before any call finished.
+    pub fn speed_factor(&self) -> f64 {
+        let g = self.inner.lock().unwrap();
+        if g.llm_served > 0.0 {
+            (g.llm_charged / g.llm_served).clamp(MIN_SPEED_FACTOR, 1.0)
+        } else {
+            1.0
         }
     }
 
@@ -220,10 +245,14 @@ impl RunClock {
         // Open calls are served one at a time: the one being served started no earlier than its
         // send and no earlier than the end of the last finished call (time before that was the
         // finished call's service, already charged).
+        // Before any call has finished, the factor is unknown: the first call is charged when
+        // it ends (a slow config's first prefill would otherwise count at real time), and the
+        // real-time cap bounds a hang meanwhile.
         let in_flight = g
             .in_flight
             .values()
             .min()
+            .filter(|_| g.last_end.is_some())
             .map(|oldest| {
                 let from = g.last_end.map_or(*oldest, |e| e.max(*oldest));
                 now.saturating_duration_since(from).as_secs_f64()
@@ -307,19 +336,72 @@ mod tests {
 
     #[test]
     fn verdicts() {
-        assert_eq!(clock_verdict(100.0, 100.0, 1200.0, 4.0), None);
+        assert_eq!(clock_verdict(100.0, 100.0, 1200.0, 4.0, 1.0), None);
         assert!(
-            clock_verdict(1200.0, 1300.0, 1200.0, 4.0)
+            clock_verdict(1200.0, 1300.0, 1200.0, 4.0, 1.0)
                 .unwrap()
                 .contains("budget")
         );
         assert!(
-            clock_verdict(900.0, 4800.0, 1200.0, 4.0)
+            clock_verdict(900.0, 4800.0, 1200.0, 4.0, 1.0)
                 .unwrap()
                 .contains("cap")
         );
         // A cap factor below 1 never cuts the budget short.
-        assert_eq!(clock_verdict(1000.0, 1100.0, 1200.0, 0.5), None);
+        assert_eq!(clock_verdict(1000.0, 1100.0, 1200.0, 0.5, 1.0), None);
+    }
+
+    #[test]
+    fn a_slow_model_gets_its_full_budget_before_the_real_time_cap() {
+        // User: don't filter out potential winners for being slow. A model at 48 t/s against
+        // the 250 t/s reference (speed factor ~0.19) needs ~5x real time to spend its budget;
+        // a fixed 4x cap stopped it at ~77% of it. The cap scales with the model's speed.
+        let speed = 48.0 / 250.0;
+        assert_eq!(clock_verdict(1000.0, 4800.0, 1200.0, 4.0, speed), None);
+        assert!(
+            clock_verdict(1000.0, 1200.0 * 4.0 / speed + 1.0, 1200.0, 4.0, speed)
+                .unwrap()
+                .contains("cap")
+        );
+        // The budget itself still ends the run on time.
+        assert!(
+            clock_verdict(1200.0, 5000.0, 1200.0, 4.0, speed)
+                .unwrap()
+                .contains("budget")
+        );
+    }
+
+    #[test]
+    fn a_slow_first_call_does_not_use_up_the_budget_before_it_is_charged() {
+        // Review finding: with no call finished yet, the first call in flight was charged at
+        // real time (factor 1), so a slow config's long first prefill could end a 300 s run
+        // before its normalized charge (maybe 30 s) was known. It is charged when it ends;
+        // the real-time cap still bounds a hang.
+        let clock = RunClock::new(2000.0, 250.0);
+        clock.begin_at(0, at(&clock, 10));
+        let charged = clock.charged_secs_at(at(&clock, 400));
+        assert!((charged - 10.0).abs() < 1e-3, "{charged}");
+        clock.end_at(0, at(&clock, 400), 30_000.0, None);
+        let charged = clock.charged_secs_at(at(&clock, 400));
+        assert!((charged - 40.0).abs() < 1e-3, "{charged}");
+    }
+
+    #[test]
+    fn the_runs_speed_factor_is_charged_over_served_llm_time() {
+        let clock = RunClock::new(2000.0, 250.0);
+        // No call finished yet: reference speed assumed.
+        assert_eq!(clock.speed_factor(), 1.0);
+        // 10 s served, charged 2 s; then 10 s served charged 3 s: 5 / 20.
+        clock.begin_at(0, at(&clock, 0));
+        clock.end_at(0, at(&clock, 10), 2_000.0, Some(10_000.0));
+        clock.begin_at(1, at(&clock, 12));
+        clock.end_at(1, at(&clock, 22), 3_000.0, None);
+        assert!((clock.speed_factor() - 0.25).abs() < 1e-9);
+        // Never below the floor (a stalled server must not lift the cap without bound).
+        let slow = RunClock::new(2000.0, 250.0);
+        slow.begin_at(0, at(&slow, 0));
+        slow.end_at(0, at(&slow, 100), 1.0, None);
+        assert_eq!(slow.speed_factor(), MIN_SPEED_FACTOR);
     }
 
     #[test]

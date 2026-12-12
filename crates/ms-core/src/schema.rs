@@ -42,6 +42,14 @@ pub const MIGRATIONS: &[(u32, &str)] = &[
         // When an artifact's files were last compared with its Hugging Face repo's `main`.
         "ALTER TABLE model_artifacts ADD COLUMN upstream_checked_at TEXT;",
     ),
+    (
+        5,
+        // Whether a model was checked for a config on its most precise fitting quant (the
+        // user's one-time decision for models already added; models added later chose their
+        // quants themselves, so they start checked).
+        "ALTER TABLE models ADD COLUMN precise_checked INTEGER NOT NULL DEFAULT 1;
+         UPDATE models SET precise_checked = 0;",
+    ),
 ];
 
 /// The schema version this build reads and writes.
@@ -186,6 +194,35 @@ mod tests {
         assert_eq!(user_version(&conn).unwrap(), SCHEMA_VERSION);
         assert!(tables(&conn).contains(&"runs".to_string()));
         check_readable(&conn).unwrap();
+    }
+
+    #[test]
+    fn only_models_present_at_migration_await_the_precise_quant_check() {
+        // Review finding: the precise-config pass must touch only the models the user
+        // approved it for (those already added), never later ones added with an explicit
+        // `--quant`.
+        let mut conn = Connection::open_in_memory().unwrap();
+        migrate_with(&mut conn, &MIGRATIONS[..3], None).unwrap();
+        let add = |c: &Connection, id: &str| {
+            c.execute(
+                "INSERT INTO models (id, display_name, source_spec, status, added_at)
+                 VALUES (?1, ?1, 'org/m', 'active', 'now')",
+                [id],
+            )
+            .unwrap();
+        };
+        add(&conn, "old");
+        migrate(&mut conn, None).unwrap();
+        add(&conn, "new");
+        let flag = |id: &str| -> i64 {
+            conn.query_row(
+                "SELECT precise_checked FROM models WHERE id = ?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!((flag("old"), flag("new")), (0, 1));
     }
 
     #[test]

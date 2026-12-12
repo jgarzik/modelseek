@@ -146,100 +146,37 @@ async fn resolve_and_expand_model(
 
     if best_mode {
         for &target in &targets {
-            let image_name = match target {
-                HardwareTarget::Cpu => st.cfg.llama_cpu_image.clone(),
-                HardwareTarget::GpuNvidia => st.cfg.llama_cuda_image.clone(),
-                HardwareTarget::GpuIntel => st.cfg.llama_vulkan_image.clone(),
-                HardwareTarget::NpuIntel => "openvino".to_string(),
-            };
-            let kv_cache_type = explicit_kv.clone().unwrap_or_else(|| {
-                if target == HardwareTarget::GpuIntel {
-                    "f16".to_string()
-                } else {
-                    st.cfg.default_kv_cache_type.clone()
-                }
-            });
-            let flash_attn = if target == HardwareTarget::GpuIntel {
-                false
+            let status = if no_start {
+                ConfigStatus::Paused
             } else {
-                st.cfg.default_flash_attn
+                ConfigStatus::Queued
             };
-
-            if let Some((art, context_size, hybrid)) = select_best_artifact_for_device(
-                &artifacts,
-                &hw_profile,
-                target,
+            let spec = ConfigSpec {
+                model_id: &model_id,
                 explicit_ctx,
-                &st.cfg,
-                &kv_cache_type,
-            ) {
+                explicit_kv: explicit_kv.as_deref(),
+                priority,
+                exec_mode,
+                status,
+                now: &now,
+            };
+            if let Some((art, cfg_rec)) =
+                best_config_for(&artifacts, &hw_profile, target, &st.cfg, &spec)
+            {
                 if let Err(e) = st.db.upsert_artifact(art.clone()).await {
                     error!(artifact_id = %art.id, error = %e, "failed to persist artifact");
                     continue;
                 }
                 feasible_count += 1;
-                let init_status = if no_start {
-                    ConfigStatus::Paused
-                } else {
-                    ConfigStatus::Queued
-                };
-                let (ngl, threads) = if target == HardwareTarget::Cpu || hybrid {
-                    (0, Some(recommended_cpu_threads(hw_profile.cpu_cores)))
-                } else {
-                    (999, None)
-                };
-                let runtime_params = RuntimeParams {
-                    kv_cache_type: kv_cache_type.clone(),
-                    flash_attn,
-                    threads,
-                    ngl,
-                    hybrid_offload: hybrid,
-                    temperature: st.cfg.default_temperature,
-                    top_p: st.cfg.default_top_p,
-                    seed: st.cfg.default_seed,
-                };
-                let cfg_id = compute_config_id(
-                    &hw_profile.id,
-                    &art.id,
-                    target,
-                    "llama.cpp",
-                    &image_name,
-                    context_size,
-                    &runtime_params,
-                );
                 info!(
                     model_id = %model_id,
                     target = %target,
                     quant = %art.quantization,
                     size_gib = format!("{:.1}", art.size_bytes as f64 / (1024.0 * 1024.0 * 1024.0)),
-                    ctx = context_size,
-                    hybrid,
-                    "selected highest-resolution fitting artifact"
+                    ctx = cfg_rec.context_size,
+                    hybrid = cfg_rec.runtime_params.hybrid_offload,
+                    "selected the most precise fitting artifact"
                 );
-                let cfg_rec = ConfigRecord {
-                    id: cfg_id,
-                    hardware_profile_id: hw_profile.id.clone(),
-                    model_id: model_id.clone(),
-                    artifact_id: art.id.clone(),
-                    device: target,
-                    backend: "llama.cpp".to_string(),
-                    backend_image_digest: image_name,
-                    context_size,
-                    runtime_params,
-                    chat_template_hash: art
-                        .gguf_meta
-                        .as_ref()
-                        .and_then(|m| m.chat_template_hash.clone()),
-                    exec_mode,
-                    stage: 1,
-                    status: init_status,
-                    skip_or_fail_reason: None,
-                    priority,
-                    created_at: now.clone(),
-                    updated_at: now.clone(),
-                    model_display_name: None,
-                    quantization: Some(art.quantization.clone()),
-                };
                 let _ = st.db.upsert_config(cfg_rec).await;
             } else {
                 skipped_count += 1;
@@ -427,16 +364,267 @@ async fn resolve_and_expand_model(
     st.schedule_notify.notify_waiters();
 }
 
-/// Select the single highest-resolution artifact that fits `target` (for `--quant best`),
-/// prioritizing full-device GPU acceleration at maximum context window (up to `cfg.default_ctx`,
-/// default 256K) before falling back to hybrid GPU+CPU offload.
+/// What a `--quant best` config is created with (besides the artifact and device).
+pub struct ConfigSpec<'a> {
+    pub model_id: &'a str,
+    pub explicit_ctx: Option<u32>,
+    pub explicit_kv: Option<&'a str>,
+    pub priority: i32,
+    pub exec_mode: ExecMode,
+    pub status: ConfigStatus,
+    pub now: &'a str,
+}
+
+/// The `--quant best` config of a model on `target`: its most precise fitting artifact (see
+/// [`select_best_artifact_for_device`]) with the device's default runtime settings. None if no
+/// artifact fits.
+pub fn best_config_for<'a>(
+    artifacts: &'a [ArtifactRecord],
+    hw_profile: &ms_core::types::HardwareProfile,
+    target: HardwareTarget,
+    cfg: &ms_core::config::MsConfig,
+    spec: &ConfigSpec,
+) -> Option<(&'a ArtifactRecord, ConfigRecord)> {
+    let image_name = match target {
+        HardwareTarget::Cpu => cfg.llama_cpu_image.clone(),
+        HardwareTarget::GpuNvidia => cfg.llama_cuda_image.clone(),
+        HardwareTarget::GpuIntel => cfg.llama_vulkan_image.clone(),
+        HardwareTarget::NpuIntel => "openvino".to_string(),
+    };
+    // Vulkan (gpu:intel): f16 KV and no flash attention (Intel ANV quantized-KV corruption).
+    let kv_cache_type = spec.explicit_kv.map(str::to_string).unwrap_or_else(|| {
+        if target == HardwareTarget::GpuIntel {
+            "f16".to_string()
+        } else {
+            cfg.default_kv_cache_type.clone()
+        }
+    });
+    let flash_attn = target != HardwareTarget::GpuIntel && cfg.default_flash_attn;
+    let (art, context_size, hybrid) = select_best_artifact_for_device(
+        artifacts,
+        hw_profile,
+        target,
+        spec.explicit_ctx,
+        cfg,
+        &kv_cache_type,
+    )?;
+    let (ngl, threads) = if target == HardwareTarget::Cpu || hybrid {
+        (0, Some(recommended_cpu_threads(hw_profile.cpu_cores)))
+    } else {
+        (999, None)
+    };
+    let runtime_params = RuntimeParams {
+        kv_cache_type,
+        flash_attn,
+        threads,
+        ngl,
+        hybrid_offload: hybrid,
+        temperature: cfg.default_temperature,
+        top_p: cfg.default_top_p,
+        seed: cfg.default_seed,
+    };
+    let id = compute_config_id(
+        &hw_profile.id,
+        &art.id,
+        target,
+        "llama.cpp",
+        &image_name,
+        context_size,
+        &runtime_params,
+    );
+    Some((
+        art,
+        ConfigRecord {
+            id,
+            hardware_profile_id: hw_profile.id.clone(),
+            model_id: spec.model_id.to_string(),
+            artifact_id: art.id.clone(),
+            device: target,
+            backend: "llama.cpp".to_string(),
+            backend_image_digest: image_name,
+            context_size,
+            runtime_params,
+            chat_template_hash: art
+                .gguf_meta
+                .as_ref()
+                .and_then(|m| m.chat_template_hash.clone()),
+            exec_mode: spec.exec_mode,
+            stage: 1,
+            status: spec.status,
+            skip_or_fail_reason: None,
+            priority: spec.priority,
+            created_at: spec.now.to_string(),
+            updated_at: spec.now.to_string(),
+            model_display_name: None,
+            quantization: Some(art.quantization.clone()),
+        },
+    ))
+}
+
+/// The 8-bit quants span ranks 80 (UD-Q8_K_L) to 88 (FP8). Above that (16/32-bit) a file is no
+/// more accurate than 8-bit for inference, at twice the size: such files rank just below
+/// 8-bit, and above everything smaller.
+const MIN_8BIT_RANK: u32 = 80;
+const MAX_8BIT_RANK: u32 = 88;
+
+/// Precision order for `--quant best`: 8-bit first, then 16-bit (then 32-bit), then 6-bit and
+/// below, larger files first within a quant.
+fn precision_key(a: &ArtifactRecord) -> (std::cmp::Reverse<u32>, u32, std::cmp::Reverse<u64>) {
+    let (key, rank) = quant_precision(&a.quantization);
+    (key, rank, std::cmp::Reverse(a.size_bytes))
+}
+
+/// A quant's place in the precision order (smaller is more precise; see [`precision_key`]).
+fn quant_precision(quant: &str) -> (std::cmp::Reverse<u32>, u32) {
+    let rank = ms_core::scoring::quant_rank(quant);
+    let key = if rank > MAX_8BIT_RANK {
+        MIN_8BIT_RANK - 1
+    } else {
+        rank
+    };
+    (std::cmp::Reverse(key), rank)
+}
+
+/// Whether a model whose configs on one device are `existing` should get a config on `best`,
+/// its most precise fitting artifact there: only if it has a config there still taking part
+/// (not dropped, errored or skipped), `best` is more precise than every such config, and no
+/// config there is on `best`'s quant already (so one the user
+/// dropped is not added back).
+pub fn needs_precise_config(existing: &[&ConfigRecord], best: &ArtifactRecord) -> bool {
+    // 8-bit and above are one class: as precise as each other for inference.
+    let class = |q: &str| ms_core::scoring::quant_rank(q).min(MIN_8BIT_RANK);
+    let best_class = class(&best.quantization);
+    let same_quant = |c: &ConfigRecord| {
+        c.artifact_id == best.id
+            || c.quantization
+                .as_deref()
+                .is_some_and(|q| q.eq_ignore_ascii_case(&best.quantization))
+    };
+    let live: Vec<&ConfigRecord> = existing
+        .iter()
+        .copied()
+        .filter(|c| {
+            !matches!(
+                c.status,
+                ConfigStatus::Dropped | ConfigStatus::Error | ConfigStatus::Skipped
+            )
+        })
+        .collect();
+    !live.is_empty()
+        && !existing.iter().any(|c| same_quant(c))
+        && live.iter().all(|c| {
+            c.quantization
+                .as_deref()
+                .is_none_or(|q| best_class > class(q))
+        })
+}
+
+/// Give every model tested on a less precise quant than the most precise one that fits a
+/// config on that quant (see [`needs_precise_config`]), queued at stage 1 alongside its
+/// existing configs, whose results stand. A one-time pass (the user's decision for the models
+/// already added): only models awaiting it (schema migration 5) are looked at, and each is
+/// marked done once its quants were listed. Models added later chose their quants and are
+/// left alone. Run in the background after startup (one Hugging Face listing per model).
+/// Held models (paused, dropped, ...) wait for a later start; disabled devices are skipped.
+pub async fn add_precise_configs(st: &Arc<DaemonState>) -> Result<usize> {
+    let (models, all_cfgs) = st
+        .db
+        .read(|conn| Ok((db_ro::list_models(conn)?, db_ro::list_configs(conn)?)))
+        .await?;
+    let awaiting = st.db.models_awaiting_precise_check().await?;
+    let hw_profile = st.hw_profile.read().await.clone();
+    let enabled = &st.cfg.enabled_devices;
+    let mut added = 0;
+    for m in models.iter().filter(|m| {
+        awaiting.contains(&m.id) && matches!(m.status, ModelStatus::Active | ModelStatus::Completed)
+    }) {
+        let mine: Vec<&ConfigRecord> = all_cfgs.iter().filter(|c| c.model_id == m.id).collect();
+        let mut devices: Vec<HardwareTarget> = mine
+            .iter()
+            .filter(|c| c.status != ConfigStatus::Skipped)
+            .map(|c| c.device)
+            .filter(|d| enabled.is_empty() || enabled.contains(d))
+            .collect();
+        devices.sort_by_key(|d| d.as_str());
+        devices.dedup();
+        if devices.is_empty() {
+            st.db.set_model_precise_checked(m.id.clone()).await?;
+            continue;
+        }
+        let artifacts = match artifacts::resolve_model_artifacts(
+            &st.cfg,
+            &m.id,
+            &m.source_spec,
+            &["best".to_string()],
+        )
+        .await
+        {
+            Ok(a) => a,
+            Err(e) => {
+                warn!(model_id = %m.id, error = %e, "could not list quants; precise config not checked");
+                continue;
+            }
+        };
+        let now = Utc::now().to_rfc3339();
+        for device in devices {
+            let existing: Vec<&ConfigRecord> = mine
+                .iter()
+                .copied()
+                .filter(|c| c.device == device)
+                .collect();
+            let spec = ConfigSpec {
+                model_id: &m.id,
+                explicit_ctx: None,
+                explicit_kv: None,
+                priority: m.priority,
+                exec_mode: existing[0].exec_mode,
+                status: ConfigStatus::Queued,
+                now: &now,
+            };
+            let Some((art, rec)) = best_config_for(&artifacts, &hw_profile, device, &st.cfg, &spec)
+            else {
+                continue;
+            };
+            if !needs_precise_config(&existing, art) {
+                continue;
+            }
+            // Config ids name the file, not the model: two models resolving to one file (e.g.
+            // Inkling via its maker's repo and via ggml-org) share one, tested once. The add
+            // re-checks the model (not paused or dropped since the snapshot) and the id.
+            let (quant, ctx, hybrid) = (
+                art.quantization.clone(),
+                rec.context_size,
+                rec.runtime_params.hybrid_offload,
+            );
+            if st.db.add_precise_config(art.clone(), rec).await? {
+                info!(
+                    model_id = %m.id,
+                    device = %device,
+                    quant = %quant,
+                    ctx,
+                    hybrid,
+                    "added a config on the most precise quant that fits"
+                );
+                added += 1;
+            }
+        }
+        st.db.set_model_precise_checked(m.id.clone()).await?;
+    }
+    if added > 0 {
+        st.schedule_notify.notify_waiters();
+    }
+    Ok(added)
+}
+
+/// Select the artifact to test on `target` (for `--quant best`): the most precise quant (see
+/// [`precision_key`]) that fits, whether on the device alone or, on `gpu:nvidia`, split across
+/// VRAM and system RAM (`--fit on`). Accuracy decides, not speed: a slower Q8_0 split across
+/// GPU and CPU beats a Q4 that fits the GPU alone, since the run clock gives slow models the
+/// same budget of work.
 ///
-/// Tiered selection:
-/// 1. Full-device fit (highest precision >= Q5 then >= Q4 at full native max context up to 256K,
-///    then stepping down the context ladder: 192K -> 128K -> 96K -> 64K).
-/// 2. Hybrid GPU+CPU auto-fit (`--fit on`) on `gpu:nvidia` ONLY when no >= Q4 quant fits full
-///    VRAM at >= 64K (e.g. 70B-122B+ MoE models): full native max -> 128K -> 64K -> `min_ctx`.
-/// 3. Fallback down to `cfg.min_ctx` (full-device first, then hybrid on `gpu:nvidia`).
+/// Context first: the full native context (up to `cfg.default_ctx`, 256K), else the largest
+/// rung of 192K -> 128K -> 96K -> 64K at which a >= Q4 quant fits; within a context, the most
+/// precise quant. Last resort: any recognized quant at `cfg.min_ctx`.
 pub fn select_best_artifact_for_device<'a>(
     artifacts: &'a [ArtifactRecord],
     hw_profile: &ms_core::types::HardwareProfile,
@@ -445,16 +633,10 @@ pub fn select_best_artifact_for_device<'a>(
     cfg: &ms_core::config::MsConfig,
     kv_cache_type: &str,
 ) -> Option<(&'a ArtifactRecord, u32, bool)> {
-    const MIN_Q5_RANK: u32 = 54;
     const MIN_Q4_RANK: u32 = 40;
 
     let mut ranked: Vec<&ArtifactRecord> = artifacts.iter().collect();
-    ranked.sort_by_key(|a| {
-        (
-            std::cmp::Reverse(ms_core::scoring::quant_rank(&a.quantization)),
-            std::cmp::Reverse(a.size_bytes),
-        )
-    });
+    ranked.sort_by_key(|a| precision_key(a));
 
     let target_cap_for = |art: &ArtifactRecord| -> u32 {
         let model_max = art.gguf_meta.as_ref().and_then(|m| m.context_length);
@@ -462,21 +644,22 @@ pub fn select_best_artifact_for_device<'a>(
         model_max.map_or(base, |m| base.min(m))
     };
 
-    let try_full = |min_rank: u32,
-                    min_ctx_fn: &dyn Fn(&ArtifactRecord) -> u32|
+    // The most precise quant of at least `min_rank` that fits at `min_ctx_fn` or more: on the
+    // device alone if it fits there, else split across GPU and RAM (gpu:nvidia only).
+    let try_fit = |min_rank: u32,
+                   min_ctx_fn: &dyn Fn(&ArtifactRecord) -> u32|
      -> Option<(&'a ArtifactRecord, u32, bool)> {
         for art in &ranked {
-            if target == HardwareTarget::GpuNvidia
-                && ms_core::scoring::quant_rank(&art.quantization) < min_rank
-            {
+            if ms_core::scoring::quant_rank(&art.quantization) < min_rank {
                 continue;
             }
             let min_req = min_ctx_fn(art);
+            let meta = art.gguf_meta.as_ref();
             if let Feasibility::Feasible { context_size, .. } = evaluate_feasibility(
                 hw_profile,
                 target,
                 art.size_bytes,
-                art.gguf_meta.as_ref(),
+                meta,
                 explicit_ctx,
                 cfg,
                 kv_cache_type,
@@ -484,30 +667,17 @@ pub fn select_best_artifact_for_device<'a>(
             {
                 return Some((art, context_size, false));
             }
-        }
-        None
-    };
-
-    let try_hybrid = |min_rank: u32,
-                      min_ctx_fn: &dyn Fn(&ArtifactRecord) -> u32|
-     -> Option<(&'a ArtifactRecord, u32, bool)> {
-        if target != HardwareTarget::GpuNvidia {
-            return None;
-        }
-        for art in &ranked {
-            if ms_core::scoring::quant_rank(&art.quantization) < min_rank {
-                continue;
-            }
-            let min_req = min_ctx_fn(art);
-            if let Feasibility::Feasible { context_size, .. } = evaluate_hybrid_feasibility(
-                hw_profile,
-                target,
-                art.size_bytes,
-                art.gguf_meta.as_ref(),
-                explicit_ctx,
-                cfg,
-                kv_cache_type,
-            ) && context_size >= min_req
+            if target == HardwareTarget::GpuNvidia
+                && let Feasibility::Feasible { context_size, .. } = evaluate_hybrid_feasibility(
+                    hw_profile,
+                    target,
+                    art.size_bytes,
+                    meta,
+                    explicit_ctx,
+                    cfg,
+                    kv_cache_type,
+                )
+                && context_size >= min_req
             {
                 return Some((art, context_size, true));
             }
@@ -515,37 +685,15 @@ pub fn select_best_artifact_for_device<'a>(
         None
     };
 
-    // Tier 1: Exhaust full-device fits from native max context down to 64K before hybrid offload
-    if let Some(hit) = try_full(MIN_Q5_RANK, &|a| target_cap_for(a)) {
-        return Some(hit);
-    }
-    if let Some(hit) = try_full(MIN_Q4_RANK, &|a| target_cap_for(a)) {
+    if let Some(hit) = try_fit(MIN_Q4_RANK, &|a| target_cap_for(a)) {
         return Some(hit);
     }
     for floor in [196_608, 131_072, 98_304, 65_536] {
-        if let Some(hit) = try_full(MIN_Q5_RANK, &|a| target_cap_for(a).min(floor)) {
-            return Some(hit);
-        }
-        if let Some(hit) = try_full(MIN_Q4_RANK, &|a| target_cap_for(a).min(floor)) {
+        if let Some(hit) = try_fit(MIN_Q4_RANK, &|a| target_cap_for(a).min(floor)) {
             return Some(hit);
         }
     }
-
-    // Tier 2: Hybrid GPU+CPU auto-fit (`--fit on`) for large models (> VRAM at >= Q4)
-    if let Some(hit) = try_hybrid(MIN_Q4_RANK, &|a| target_cap_for(a)) {
-        return Some(hit);
-    }
-    for floor in [131_072, 65_536] {
-        if let Some(hit) = try_hybrid(MIN_Q4_RANK, &|a| target_cap_for(a).min(floor)) {
-            return Some(hit);
-        }
-    }
-
-    // Tier 3: Fallback down to cfg.min_ctx (any recognized quant, full-device first)
-    if let Some(hit) = try_full(0, &|_| cfg.min_ctx) {
-        return Some(hit);
-    }
-    try_hybrid(0, &|_| cfg.min_ctx)
+    try_fit(0, &|_| cfg.min_ctx)
 }
 
 /// Resume a paused model. Its configs that finished Stage 2 while it was paused (or before)
@@ -4126,6 +4274,172 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((w, s), (0, 1));
+    }
+
+    fn quant_art(quant: &str, gib: f64) -> ArtifactRecord {
+        ArtifactRecord {
+            id: quant.into(),
+            quantization: quant.into(),
+            size_bytes: (gib * (1u64 << 30) as f64) as u64,
+            // Qwen3.5/4-style hybrid attention: 40 layers, 10 with a KV cache, 256K context.
+            gguf_meta: Some(ms_core::types::GgufMeta {
+                architecture: Some("qwen3_5_moe".into()),
+                n_layers: Some(40),
+                kv_layers: Some(10),
+                n_kv_heads: Some(2),
+                head_dim: Some(256),
+                context_length: Some(262_144),
+                ..Default::default()
+            }),
+            ..upgraded("x")
+        }
+    }
+
+    fn pick(arts: &[ArtifactRecord]) -> (String, u32, bool) {
+        let cfg = ms_core::config::MsConfig::default();
+        let (a, ctx, hybrid) = select_best_artifact_for_device(
+            arts,
+            &crate::hw::tests::reference_profile(),
+            HardwareTarget::GpuNvidia,
+            None,
+            &cfg,
+            "q8_0",
+        )
+        .unwrap();
+        (a.quantization.clone(), ctx, hybrid)
+    }
+
+    #[tokio::test]
+    async fn a_precise_config_is_not_added_to_a_model_paused_or_dropped_meanwhile() {
+        // Review finding: the pass decides from a snapshot taken minutes earlier (one HF
+        // listing per model); the add re-checks the model in the same transaction.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let model = |id: &str, status| ModelRecord {
+            id: id.into(),
+            display_name: id.into(),
+            source_spec: id.into(),
+            priority: 100,
+            status,
+            error_message: None,
+            added_at: "now".into(),
+        };
+        let cfg_for = |m: &str| ConfigRecord {
+            id: format!("{m}-q8"),
+            model_id: m.into(),
+            artifact_id: format!("{m}-art"),
+            ..mk_cfg(
+                "x",
+                "x",
+                HardwareTarget::GpuNvidia,
+                1,
+                ConfigStatus::Queued,
+                100,
+            )
+        };
+        let art_for = |m: &str| ArtifactRecord {
+            id: format!("{m}-art"),
+            model_id: m.into(),
+            ..quant_art("Q8_0", 30.0)
+        };
+        // The "hw" profile the configs point at ("m" is an unrelated model).
+        seed_model_and_artifact(&st.db, ModelStatus::Active).await;
+        for (m, status) in [
+            ("done", ModelStatus::Completed),
+            ("paused", ModelStatus::Paused),
+            ("dropped", ModelStatus::Dropped),
+        ] {
+            st.db.upsert_model(model(m, status)).await.unwrap();
+        }
+        for m in ["done", "paused", "dropped"] {
+            let added = st
+                .db
+                .add_precise_config(art_for(m), cfg_for(m))
+                .await
+                .unwrap();
+            assert_eq!(added, m == "done", "{m}");
+        }
+        let (models, cfgs) = st
+            .db
+            .read(|c| Ok((db_ro::list_models(c)?, db_ro::list_configs(c)?)))
+            .await
+            .unwrap();
+        let status = |id: &str| models.iter().find(|m| m.id == id).unwrap().status;
+        assert_eq!(status("done"), ModelStatus::Active);
+        assert_eq!(status("paused"), ModelStatus::Paused);
+        assert!(cfgs.iter().any(|c| c.id == "done-q8"));
+        assert!(
+            !cfgs
+                .iter()
+                .any(|c| c.id == "paused-q8" || c.id == "dropped-q8")
+        );
+        // Adding it again (another model resolving to the same file) changes nothing.
+        assert!(
+            !st.db
+                .add_precise_config(art_for("done"), cfg_for("done"))
+                .await
+                .unwrap()
+        );
+    }
+
+    #[test]
+    fn a_model_tested_on_a_less_precise_quant_gets_a_precise_config() {
+        // User: models already tested on a fast lower-precision quant (e.g. Qwen3.6 on
+        // Q4_K_M) keep their results and get a config on the most precise quant that fits.
+        let with_quant = |id: &str, q: &str, status| ConfigRecord {
+            quantization: Some(q.into()),
+            ..mk_cfg(id, q, HardwareTarget::GpuNvidia, 2, status, 100)
+        };
+        let q4 = with_quant("a", "Q4_K_M", ConfigStatus::Completed);
+        let q8 = quant_art("Q8_0", 34.5);
+        assert!(needs_precise_config(&[&q4], &q8));
+        // Already tested on 8-bit, or on 16-bit (as precise): nothing added.
+        let has_q8 = with_quant("b", "UD-Q8_K_XL", ConfigStatus::Queued);
+        assert!(!needs_precise_config(&[&q4, &has_q8], &q8));
+        let bf16 = with_quant("c", "BF16", ConfigStatus::Completed);
+        assert!(!needs_precise_config(&[&bf16], &q8));
+        // A precise config the user dropped is not added back.
+        let dropped = with_quant("d", "Q8_0", ConfigStatus::Dropped);
+        assert!(!needs_precise_config(&[&q4, &dropped], &q8));
+        // But a dropped or errored BF16 (too big, failed to load) does not stand in for a Q8_0
+        // that was never tested (live copy: Qwen3.8-27B, gemma-4-26B got nothing).
+        let bf16_dropped = with_quant("e", "BF16", ConfigStatus::Dropped);
+        let bf16_error = with_quant("f", "BF16", ConfigStatus::Error);
+        assert!(needs_precise_config(&[&q4, &bf16_dropped], &q8));
+        assert!(needs_precise_config(&[&q4, &bf16_error], &q8));
+        // A device where every config was dropped or errored: no live testing to extend.
+        assert!(!needs_precise_config(&[&bf16_dropped, &bf16_error], &q8));
+        // The model was never on this device: no config is added there.
+        assert!(!needs_precise_config(&[], &q8));
+        // Nothing more precise fits: nothing added.
+        assert!(!needs_precise_config(&[&q4], &quant_art("Q4_K_M", 19.7)));
+    }
+
+    #[test]
+    fn the_most_precise_quant_that_fits_vram_plus_ram_is_tested() {
+        // User: stop pre-optimizing for speed before the best model is found. A Q8_0 that
+        // only fits split across GPU and CPU beats a Q6_K or Q4_K_M that fits the GPU alone.
+        let menu = [
+            quant_art("BF16", 65.0),
+            quant_art("Q8_0", 34.5),
+            quant_art("Q6_K", 26.6),
+            quant_art("Q4_K_M", 19.7),
+            quant_art("UD-IQ3_XXS", 13.0),
+        ];
+        assert_eq!(pick(&menu), ("Q8_0".into(), 262_144, true));
+        // 8-bit is preferred to 16-bit (as good, half the size) ...
+        let small = [quant_art("BF16", 8.0), quant_art("Q8_0", 4.3)];
+        assert_eq!(pick(&small), ("Q8_0".into(), 262_144, false));
+        // ... but 16-bit to anything below 8-bit.
+        let no_q8 = [quant_art("BF16", 60.0), quant_art("Q4_K_M", 19.7)];
+        assert_eq!(pick(&no_q8), ("BF16".into(), 262_144, true));
+        // Too big at 8-bit even across GPU and RAM: the most precise that does fit.
+        let huge = [
+            quant_art("Q8_0", 120.0),
+            quant_art("Q5_K_M", 68.0),
+            quant_art("Q4_K_M", 62.0),
+        ];
+        assert_eq!(pick(&huge).0, "Q5_K_M");
     }
 
     fn upgraded(old: &str) -> ArtifactRecord {

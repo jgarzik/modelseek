@@ -237,6 +237,20 @@ async fn run_daemon(cfg: MsConfig, start_paused: bool) -> Result<()> {
         });
     }
 
+    // Models tested on a less precise quant than the most precise one that fits get a config
+    // on it (one Hugging Face listing per model, so in the background).
+    let st_precise = st.clone();
+    tokio::spawn(async move {
+        match hopper::add_precise_configs(&st_precise).await {
+            Ok(0) => {}
+            Ok(n) => info!(
+                configs = n,
+                "added configs on the most precise quant that fits"
+            ),
+            Err(e) => warn!(error = %e, "failed to add configs on the most precise quants"),
+        }
+    });
+
     // Reap any orphaned Docker containers/networks from prior crashed instances
     if let Ok(docker_ctl) = docker::DockerCtl::connect(st.boot_id.clone(), &st.cfg.data_root)
         && let Ok((rc, rn)) = docker_ctl.reap_orphans().await

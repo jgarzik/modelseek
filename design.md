@@ -272,7 +272,7 @@ Before enqueueing a `(model_artifact, hardware, backend, context_size, kv_quant)
 - `mem_kv = 2 * n_layers * n_kv_heads * head_dim * context_size * bytes_per_kv_elem` (parsed directly from GGUF header metadata or HF `config.json`!)
 - `mem_total = mem_weights + mem_kv + 1.5 GiB` (compute scratch/activations)
 - **Rules**:
-  - `gpu:nvidia` full-offload (`ngl=999`): feasible iff `mem_total <= 0.92 * vram_bytes`. If exceeded, optionally generate a **hybrid CPU+GPU offload** config (`ngl=auto` fitting within VRAM + RAM) only if hybrid mode is enabled, or mark full-GPU config `skipped:vram_oom`.
+  - `gpu:nvidia` full-offload (`ngl=999`): feasible iff `mem_total <= 0.92 * vram_bytes`. If exceeded, a **hybrid CPU+GPU offload** config (`--fit on`, fitting within VRAM + RAM) is generated instead. `--quant best` picks the most precise quant that fits either way (8-bit, then 16-bit, then smaller): speed never decides which quant is tested.
   - `cpu` / `gpu:intel` (unified RAM): feasible iff `mem_total <= 0.80 * host_ram_bytes`; else `skipped:ram_oom`.
   - Backend-device-format mismatch (e.g., GGUF on `openvino`, or `npu:intel` before `OpenVinoAdapter` is enabled): `skipped:unsupported_backend_device`.
 
@@ -421,7 +421,7 @@ OpenCode does not reliably expose backend-internal timings (TTFT, prompt prefill
    - Read-only bind-mounts: pinned `opencode` binary (`/usr/local/bin/opencode:ro`), `ms-bridge` (`/usr/local/bin/ms-bridge:ro`), prompt file (`:ro`), `opencode.json` (`:ro`), offline toolchain cache (`<data_root>/cache/toolchains:ro` with `CARGO_NET_OFFLINE=true`).
    - Read-write bind-mounts (all under `<data_root>` on `/home`): `/workspace` (`<data_root>/work/<run_id>/repo`), `/tmp` (`<data_root>/work/<run_id>/tmp`), `/home/agent` (`<data_root>/work/<run_id>/home`), `/run/ms/proxy.sock`.
    - Resource limits: `--pids-limit 512`, `--memory` cap (preventing runaway agent compiles from OOM-killing the inference server or host).
-   - Hard timeout (`task.timeout_secs`, default 300s for L1, 900s for L2, 1800s for L3) with `SIGTERM` -> 15s grace -> `SIGKILL` + container removal.
+   - Time budget (`task.timeout_secs`, default 300s for L1, 900s for L2, 1800s for L3) on a normalized clock: tool time counts in real time, LLM time as if the model ran at the reference speed (`llm_ref_*_tok_s`), so a slow model gets the same amount of work as a fast one. A hard real-time cap (`run_wall_cap_factor` times the real time the budget takes at the model's own speed, floored at 1/20 of the reference) stops hangs without cutting slow models short. On expiry: `SIGTERM` -> 15s grace -> `SIGKILL` + container removal.
 5. Stream container stdout (`events.jsonl`) and stderr (`sandbox_stderr.log`) live line-by-line via `bollard::container::logs(follow=true)` into `<data_root>/runs/<run_id>/stream.jsonl` and the run's live broadcast channel (see [Section 4.12](#412-qualification-log-streaming--persistence-live--historical)).
 6. Extract candidate patch from `/workspace`: `git add -N .` (for new non-ignored files) + `git diff HEAD` -> saved to `<data_root>/runs/<run_id>/patch.diff`. Check diff stats (`files_changed`, `lines_added`, `lines_deleted`, `unrelated_files_touched`).
 7. Destroy sandbox container and remove `<data_root>/work/<run_id>/repo`.

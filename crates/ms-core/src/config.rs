@@ -83,7 +83,8 @@ pub struct MsConfig {
     /// the same amount of work.
     pub llm_ref_prefill_tok_s: f64,
     pub llm_ref_decode_tok_s: f64,
-    /// Hard real-time cap on a run, as a multiple of the task's timeout_secs.
+    /// Hard real-time cap on a run, as a multiple of the real time its timeout_secs takes at
+    /// the model's own speed (see `budget::clock_verdict`).
     pub run_wall_cap_factor: f64,
 
     // Artifact discovery & auth
