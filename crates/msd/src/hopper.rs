@@ -567,6 +567,38 @@ async fn resume_model(
     Ok(())
 }
 
+/// Whether the worker's current download, load or run belongs to `model_id`.
+async fn active_work_is_model(st: &Arc<DaemonState>, model_id: &str) -> bool {
+    let Some(aid) = st.active_artifact_id.read().await.clone() else {
+        return false;
+    };
+    st.db
+        .read(move |conn| db_ro::get_artifact(conn, &aid))
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|a| a.model_id == model_id)
+}
+
+/// After a run: set a config that is still Running back to its stage's runnable status, so
+/// stage evaluation sees clean state. Returns false, changing nothing, if it was paused or
+/// dropped meanwhile.
+async fn restore_after_run(st: &Arc<DaemonState>, config_id: &str, stage: u32) -> Result<bool> {
+    let restore_status = match stage {
+        1 => ConfigStatus::Queued,
+        2 => ConfigStatus::PassedL1,
+        _ => ConfigStatus::PassedL2,
+    };
+    st.db
+        .set_config_status_if(
+            config_id.to_string(),
+            vec![ConfigStatus::Running],
+            restore_status,
+            Some(stage),
+        )
+        .await
+}
+
 pub async fn patch_model(
     st: &Arc<DaemonState>,
     model_id: &str,
@@ -577,17 +609,25 @@ pub async fn patch_model(
             st.db
                 .update_model_status(model_id.to_string(), ModelStatus::Paused, None)
                 .await?;
+            // The config mid-run (or mid-download) too: the worker's status reset after the
+            // run only applies to a config still Running, so the pause sticks.
             st.db
                 .set_model_configs_status(
                     model_id.to_string(),
                     vec![
                         ConfigStatus::Queued,
+                        ConfigStatus::Fetching,
+                        ConfigStatus::Running,
                         ConfigStatus::PassedL1,
                         ConfigStatus::PassedL2,
                     ],
                     ConfigStatus::Paused,
                 )
                 .await?;
+            // Stop its in-flight run (re-run on resume), not anyone else's.
+            if active_work_is_model(st, model_id).await {
+                st.active_cancel.notify_waiters();
+            }
         }
         "resume" => {
             resume_model(&st.db, &st.cfg, model_id).await?;
@@ -603,6 +643,7 @@ pub async fn patch_model(
                     vec![
                         ConfigStatus::Queued,
                         ConfigStatus::Fetching,
+                        ConfigStatus::Running,
                         ConfigStatus::Paused,
                         ConfigStatus::PassedL1,
                         ConfigStatus::PassedL2,
@@ -610,7 +651,9 @@ pub async fn patch_model(
                     ConfigStatus::Dropped,
                 )
                 .await?;
-            st.active_cancel.notify_waiters();
+            if active_work_is_model(st, model_id).await {
+                st.active_cancel.notify_waiters();
+            }
             if st
                 .current_snapshot()
                 .prefetch
@@ -2169,11 +2212,21 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
                 let _ = artifacts::reap_unreferenced_models(&st, Some(&cfg_rec.artifact_id)).await;
             }
 
-            // Dedicated non-timed between-run download window
-            let _ = st
+            // Dedicated non-timed between-run download window. Only from the status it was
+            // selected in: a pause or drop since then wins.
+            if !st
                 .db
-                .update_config_status(cfg_rec.id.clone(), ConfigStatus::Fetching, None, None)
-                .await;
+                .set_config_status_if(
+                    cfg_rec.id.clone(),
+                    vec![cfg_rec.status],
+                    ConfigStatus::Fetching,
+                    None,
+                )
+                .await
+                .unwrap_or(false)
+            {
+                continue;
+            }
             let model_path = match artifacts::ensure_artifact_cached(&st, &art_rec, None).await {
                 Ok(p) => p,
                 Err(e) => {
@@ -2199,10 +2252,19 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
                 }
             };
 
-            let _ = st
+            if !st
                 .db
-                .update_config_status(cfg_rec.id.clone(), ConfigStatus::Running, None, None)
-                .await;
+                .set_config_status_if(
+                    cfg_rec.id.clone(),
+                    vec![ConfigStatus::Fetching],
+                    ConfigStatus::Running,
+                    None,
+                )
+                .await
+                .unwrap_or(false)
+            {
+                continue; // paused or dropped during the download
+            }
             st.set_phase(ActivePhase::LoadingModel {
                 config_id: cfg_rec.id.clone(),
                 model_id: cfg_rec.model_id.clone(),
@@ -2246,10 +2308,19 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
             }
         } else {
             warm_stage = Some(next_wu.stage);
-            let _ = st
+            if !st
                 .db
-                .update_config_status(cfg_rec.id.clone(), ConfigStatus::Running, None, None)
-                .await;
+                .set_config_status_if(
+                    cfg_rec.id.clone(),
+                    vec![cfg_rec.status],
+                    ConfigStatus::Running,
+                    None,
+                )
+                .await
+                .unwrap_or(false)
+            {
+                continue; // paused or dropped since it was selected
+            }
         }
 
         // Execute the single atomic (config, task, repeat) run
@@ -2283,26 +2354,17 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
 
         st.run_in_progress.store(false, Ordering::SeqCst);
 
-        // Restore runnable status before stage evaluation so evaluate_stage_transitions sees clean state
-        let restore_status = match next_wu.stage {
-            1 => ConfigStatus::Queued,
-            2 => ConfigStatus::PassedL1,
-            _ => ConfigStatus::PassedL2,
-        };
-        let _ = st
-            .db
-            .update_config_status(
-                cfg_rec.id.clone(),
-                restore_status,
-                Some(next_wu.stage),
-                None,
-            )
-            .await;
-
-        let became_terminal = settle_stage_transitions(&st, &cfg_rec.id)
+        // Restore runnable status before stage evaluation so evaluate_stage_transitions sees
+        // clean state; a config paused or dropped during the run stays so and is not evaluated.
+        let still_ours = restore_after_run(&st, &cfg_rec.id, next_wu.stage)
             .await
             .unwrap_or(false);
-        if became_terminal {
+        let became_terminal = still_ours
+            && settle_stage_transitions(&st, &cfg_rec.id)
+                .await
+                .unwrap_or(false);
+        // Finished, or taken out of the campaign mid-run (paused or dropped): unload it.
+        if became_terminal || !still_ours {
             warm_stage = None;
             *st.active_artifact_id.write().await = None;
             if let Some(inf) = warm_inf.take() {
@@ -2312,7 +2374,9 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
                 });
                 inf.stop(&docker, true).await;
             }
-            update_parent_model_completion(&st, &cfg_rec.model_id).await;
+            if became_terminal {
+                update_parent_model_completion(&st, &cfg_rec.model_id).await;
+            }
             let _ = artifacts::reap_unreferenced_models(&st, None).await;
         }
 
@@ -3919,6 +3983,81 @@ mod tests {
             .await
             .unwrap();
         assert_eq!((w, s), (0, 1));
+    }
+
+    #[tokio::test]
+    async fn pausing_or_dropping_a_model_stops_its_running_config() {
+        // Bug (seen live): pause and drop skipped the config that was mid-run, and the worker
+        // set it back to runnable after the run, so the model kept running.
+        for (action, want) in [
+            ("pause", ConfigStatus::Paused),
+            ("drop", ConfigStatus::Dropped),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let st = crate::state::tests::test_state(dir.path());
+            let c = mk_cfg(
+                "c",
+                "art",
+                HardwareTarget::GpuNvidia,
+                2,
+                ConfigStatus::Running,
+                100,
+            );
+            seed(&st.db, ModelStatus::Active, vec![c], vec![]).await;
+            patch_model(
+                &st,
+                "m",
+                PatchModelRequest {
+                    action: action.into(),
+                    priority: None,
+                },
+            )
+            .await
+            .unwrap();
+            assert_eq!(config(&st, "c").await.status, want, "{action}");
+            // The worker's status reset after the run must not undo it.
+            assert!(!restore_after_run(&st, "c", 2).await.unwrap(), "{action}");
+            assert_eq!(config(&st, "c").await.status, want, "{action}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_run_that_was_not_interrupted_restores_its_runnable_status() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let c = mk_cfg(
+            "c",
+            "art",
+            HardwareTarget::GpuNvidia,
+            2,
+            ConfigStatus::Running,
+            100,
+        );
+        seed(&st.db, ModelStatus::Active, vec![c], vec![]).await;
+        assert!(restore_after_run(&st, "c", 2).await.unwrap());
+        let c = config(&st, "c").await;
+        assert_eq!((c.status, c.stage), (ConfigStatus::PassedL1, 2));
+    }
+
+    #[tokio::test]
+    async fn pausing_one_model_does_not_cancel_another_models_run() {
+        // drop used to cancel whatever run was in flight, whoever's it was.
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let c = mk_cfg(
+            "c",
+            "art",
+            HardwareTarget::GpuNvidia,
+            2,
+            ConfigStatus::Running,
+            100,
+        );
+        seed(&st.db, ModelStatus::Active, vec![c], vec![]).await;
+        *st.active_artifact_id.write().await = Some("art".into());
+        assert!(active_work_is_model(&st, "m").await);
+        assert!(!active_work_is_model(&st, "other").await);
+        *st.active_artifact_id.write().await = None;
+        assert!(!active_work_is_model(&st, "m").await);
     }
 
     #[test]

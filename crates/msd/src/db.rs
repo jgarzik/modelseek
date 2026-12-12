@@ -397,6 +397,39 @@ impl Db {
         .await
     }
 
+    /// Set a config's status (and stage, if given) only if its status is one of `from`.
+    /// Returns whether it changed; a concurrent change (pause, drop) wins.
+    pub async fn set_config_status_if(
+        &self,
+        config_id: String,
+        from: Vec<ConfigStatus>,
+        to: ConfigStatus,
+        stage: Option<u32>,
+    ) -> Result<bool> {
+        self.write(move |conn| {
+            let now = Utc::now().to_rfc3339();
+            let mut n = 0;
+            for f in from {
+                n += conn.execute(
+                    "UPDATE configs SET status = ?1, stage = COALESCE(?2, stage), updated_at = ?3
+                     WHERE id = ?4 AND status = ?5",
+                    params![
+                        to.as_str(),
+                        stage.map(i64::from),
+                        now,
+                        config_id,
+                        f.as_str()
+                    ],
+                )?;
+                if n > 0 {
+                    break;
+                }
+            }
+            Ok(n > 0)
+        })
+        .await
+    }
+
     /// Move a config from `from` (status, stage) to `to`, only if it is still at `from`.
     /// Returns whether it moved; a concurrent change (pause, drop) wins.
     pub async fn move_config_if(
