@@ -40,6 +40,10 @@ pub struct ModelSettings {
     /// Passed to the chat template (e.g. enable_thinking, preserve_thinking, reasoning_effort).
     #[serde(default)]
     pub chat_template_kwargs: Map<String, Value>,
+    /// Token IDs banned via `-inf` logit bias on every request (e.g. a spurious EOG token such
+    /// as Qwen4's `<|endoftext|>` 248044, while preserving the real chat stop token `<|im_end|>`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ban_tokens: Vec<u32>,
 }
 
 #[derive(Deserialize)]
@@ -157,6 +161,14 @@ impl ModelSettings {
             repetition_penalty: self.repetition_penalty,
         }
     }
+
+    /// Sorted, deduplicated token IDs banned via `-inf` logit bias.
+    pub fn normalized_ban_tokens(&self) -> Vec<u32> {
+        let mut ids = self.ban_tokens.clone();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    }
 }
 
 fn layered(
@@ -250,16 +262,30 @@ impl RunSettings {
     }
 
     /// Identifies the settings a config's runs are measured under: the policy, every sampling
-    /// value and the chat-template kwargs, not the per-run seed (seeds differ between runs by
-    /// design). Recorded on each run; a run whose stamp differs from its config's current
-    /// stamp is re-run.
+    /// value, the chat-template kwargs and any banned tokens, not the per-run seed (seeds differ
+    /// between runs by design). Recorded on each run; a run whose stamp differs from its
+    /// config's current stamp is re-run.
     pub fn stamp(&self) -> String {
         let Some(s) = &self.sampling else {
             return stamp_of(self.model.as_ref());
         };
         let kwargs = self.model.as_ref().map(|m| &m.chat_template_kwargs);
-        let canonical =
-            serde_json::json!({ "policy": SETTINGS_POLICY, "values": s.values, "kwargs": kwargs });
+        let ban_tokens = self
+            .model
+            .as_ref()
+            .map(ModelSettings::normalized_ban_tokens)
+            .unwrap_or_default();
+        // Omit `ban_tokens` when empty so existing stamps for models without bans stay identical.
+        let canonical = if ban_tokens.is_empty() {
+            serde_json::json!({ "policy": SETTINGS_POLICY, "values": s.values, "kwargs": kwargs })
+        } else {
+            serde_json::json!({
+                "policy": SETTINGS_POLICY,
+                "values": s.values,
+                "kwargs": kwargs,
+                "ban_tokens": ban_tokens,
+            })
+        };
         let h = Sha256::digest(canonical.to_string().as_bytes());
         let hex: String = h[..6].iter().map(|b| format!("{b:02x}")).collect();
         format!("{SETTINGS_POLICY}:{hex}")
@@ -272,6 +298,14 @@ impl RunSettings {
         let Some(now) = &self.sampling else {
             return false;
         };
+        // card-v1 never sent per-request logit_bias bans.
+        if self
+            .model
+            .as_ref()
+            .is_some_and(|m| !m.ban_tokens.is_empty())
+        {
+            return false;
+        }
         let card = self
             .model
             .as_ref()
@@ -285,7 +319,7 @@ impl RunSettings {
 /// A card-v1 stamp: the policy and the card's overrides. See [`RunSettings::stamp`].
 pub fn stamp_of(model: Option<&ModelSettings>) -> String {
     let values = model.map(|m| {
-        serde_json::json!({
+        let mut obj = serde_json::json!({
             "temperature": m.temperature,
             "top_p": m.top_p,
             "top_k": m.top_k,
@@ -293,7 +327,12 @@ pub fn stamp_of(model: Option<&ModelSettings>) -> String {
             "presence_penalty": m.presence_penalty,
             "repetition_penalty": m.repetition_penalty,
             "chat_template_kwargs": m.chat_template_kwargs,
-        })
+        });
+        let ban_tokens = m.normalized_ban_tokens();
+        if !ban_tokens.is_empty() {
+            obj["ban_tokens"] = serde_json::json!(ban_tokens);
+        }
+        obj
     });
     let canonical = serde_json::json!({ "policy": CARD_V1, "model": values });
     let h = Sha256::digest(canonical.to_string().as_bytes());
@@ -426,5 +465,64 @@ mod tests {
         assert_ne!(a.stamp(), stamp_of(Some(&changed)));
         assert_ne!(a.stamp(), stamp_of(None));
         assert!(a.stamp().starts_with("card-v1:"));
+    }
+
+    #[test]
+    fn qwen4_bans_spurious_endoftext_and_invalidates_only_qwen4_stamps() {
+        // Reproduces the Qwen4 early-EOS bug: Qwen4 GGUFs mark both <|im_end|> (248046) and
+        // <|endoftext|> (248044) as EOG, causing mid-reasoning stops on 248044. The fix must
+        // ban token 248044 on Qwen4 (both official and Uncensored repos), change Qwen4's stamp
+        // so pre-fix Qwen4 runs are archived/re-run, and leave non-Qwen4 stamps bit-for-bit
+        // unchanged so unrelated models are not invalidated.
+        let gguf = samp(Some(1.0), Some(0.95), Some(20), None);
+
+        for id in [
+            "Qwen/Qwen4-35B-A3B",
+            "unsloth/Qwen4-35B-A3B-GGUF",
+            "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF",
+        ] {
+            let q4 = for_model([id]).unwrap();
+            assert_eq!(q4.ban_tokens, vec![248_044], "missing ban for {id}");
+            assert_eq!(q4.normalized_ban_tokens(), vec![248_044]);
+            let now = RunSettings::resolved(Some(q4), &gguf, None, 1);
+            assert!(now.stamp().starts_with("card-v2:"));
+            assert_ne!(
+                now.stamp(),
+                "card-v2:44a0eb8f7124",
+                "Qwen4 stamp must change from pre-fix card-v2 stamp"
+            );
+            assert_ne!(
+                stamp_of(Some(q4)),
+                "card-v1:bd0a9a63d551",
+                "Qwen4 card-v1 stamp must change from pre-fix stamp"
+            );
+            assert!(
+                !now.same_as_card_v1("card-v1:bd0a9a63d551", &gguf),
+                "pre-fix card-v1 Qwen4 runs did not ban 248044 and must re-run"
+            );
+            assert!(
+                !now.same_as_card_v1(&stamp_of(Some(q4)), &gguf),
+                "no card-v1 run ever sent ban_tokens / logit_bias"
+            );
+        }
+
+        // Non-Qwen4 models (empty ban_tokens) keep bit-for-bit identical stamps.
+        let q36 = for_model(["Qwen/Qwen3.6-35B-A3B"]).unwrap();
+        assert!(q36.ban_tokens.is_empty());
+        let q36_now = RunSettings::resolved(Some(q36), &gguf, None, 1);
+        assert_eq!(q36_now.stamp(), "card-v2:da471bcc1d55");
+        assert_eq!(stamp_of(Some(q36)), "card-v1:5f8d86a4dd31");
+        assert!(q36_now.same_as_card_v1("card-v1:5f8d86a4dd31", &gguf));
+
+        // Duplicate or unsorted ban_tokens normalize identically in stamp() and stamp_of().
+        let mut a = q36.clone();
+        a.ban_tokens = vec![248_044, 100, 248_044];
+        let mut b = q36.clone();
+        b.ban_tokens = vec![100, 248_044];
+        assert_eq!(
+            RunSettings::resolved(Some(&a), &gguf, None, 1).stamp(),
+            RunSettings::resolved(Some(&b), &gguf, None, 2).stamp()
+        );
+        assert_eq!(stamp_of(Some(&a)), stamp_of(Some(&b)));
     }
 }
