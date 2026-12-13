@@ -669,9 +669,10 @@ mod tests {
                             // (opencode) must not: a command that exhausts the sandbox's memory is
                             // killed instead of the agent. The fix is applied only if both hold.
                             // The proxy socket's name, visible in the sandbox's /proc/net/unix while
-                            // the bridge is connected, must not be its host path (…/sock/proxy.sock).
+                            // the bridge is connected, must not be its host path: any proxy.sock
+                            // name other than the neutral /proc/self/fd/N/proxy.sock is a leak.
                             "command": "if [ -e /hidden/evaluate.sh ]; then echo LEAK_HIDDEN >&2; exit 9; fi; \
-                                        if grep -q 'sock/proxy.sock' /proc/net/unix; then echo HOST_PATH_LEAK >&2; exit 5; fi; \
+                                        if grep 'proxy.sock' /proc/net/unix | grep -qv ' /proc/self/fd/[0-9]*/proxy.sock$'; then echo HOST_PATH_LEAK >&2; exit 5; fi; \
                                         [ \"$(cat /proc/self/oom_score_adj)\" = 1000 ] || { echo CMD_NOT_OOM_FIRST >&2; exit 7; }; \
                                         for p in $(pgrep -x opencode); do [ \"$(cat /proc/$p/oom_score_adj)\" != 1000 ] || { echo AGENT_OOM_FIRST >&2; exit 6; }; done; \
                                         sed -i 's/a - b/a + b/' /workspace/src/lib.rs",
