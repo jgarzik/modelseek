@@ -269,7 +269,12 @@ async fn resolve_and_expand_model(
                             _ => {
                                 skipped_count += 1;
                                 (
-                                    explicit_ctx.unwrap_or(st.cfg.default_ctx),
+                                    explicit_ctx.unwrap_or_else(|| {
+                                        ms_core::config::target_context_cap(
+                                            st.cfg.default_ctx,
+                                            art.gguf_meta.as_ref().and_then(|m| m.context_length),
+                                        )
+                                    }),
                                     ConfigStatus::Skipped,
                                     Some(reason),
                                     false,
@@ -622,8 +627,8 @@ pub async fn add_precise_configs(st: &Arc<DaemonState>) -> Result<usize> {
 /// GPU and CPU beats a Q4 that fits the GPU alone, since the run clock gives slow models the
 /// same budget of work.
 ///
-/// Context first: the full native context (up to `cfg.default_ctx`, 256K), else the largest
-/// rung of 192K -> 128K -> 96K -> 64K at which a >= Q4 quant fits; within a context, the most
+/// Context first: the full native context (or `cfg.default_ctx` when non-zero), else the
+/// largest descending rung down to 64K at which a >= Q4 quant fits; within a context, the most
 /// precise quant. Last resort: any recognized quant at `cfg.min_ctx`.
 pub fn select_best_artifact_for_device<'a>(
     artifacts: &'a [ArtifactRecord],
@@ -634,14 +639,17 @@ pub fn select_best_artifact_for_device<'a>(
     kv_cache_type: &str,
 ) -> Option<(&'a ArtifactRecord, u32, bool)> {
     const MIN_Q4_RANK: u32 = 40;
+    const STEP_DOWN_FLOOR: u32 = 65_536;
 
     let mut ranked: Vec<&ArtifactRecord> = artifacts.iter().collect();
     ranked.sort_by_key(|a| precision_key(a));
 
     let target_cap_for = |art: &ArtifactRecord| -> u32 {
         let model_max = art.gguf_meta.as_ref().and_then(|m| m.context_length);
-        let base = explicit_ctx.unwrap_or(cfg.default_ctx);
-        model_max.map_or(base, |m| base.min(m))
+        match explicit_ctx {
+            Some(c) => model_max.map_or(c, |m| c.min(m)),
+            None => ms_core::config::target_context_cap(cfg.default_ctx, model_max),
+        }
     };
 
     // The most precise quant of at least `min_rank` that fits at `min_ctx_fn` or more: on the
@@ -688,7 +696,15 @@ pub fn select_best_artifact_for_device<'a>(
     if let Some(hit) = try_fit(MIN_Q4_RANK, &|a| target_cap_for(a)) {
         return Some(hit);
     }
-    for floor in [196_608, 131_072, 98_304, 65_536] {
+    let max_cap = ranked
+        .iter()
+        .map(|a| target_cap_for(a))
+        .max()
+        .unwrap_or(ms_core::config::FALLBACK_CTX);
+    for floor in ms_core::config::context_rungs(max_cap, STEP_DOWN_FLOOR)
+        .into_iter()
+        .skip(1)
+    {
         if let Some(hit) = try_fit(MIN_Q4_RANK, &|a| target_cap_for(a).min(floor)) {
             return Some(hit);
         }

@@ -9,10 +9,53 @@ pub const DEFAULT_LLAMA_CPU_IMAGE: &str = "ghcr.io/ggml-org/llama.cpp:server";
 pub const DEFAULT_LLAMA_CUDA_IMAGE: &str = "ghcr.io/ggml-org/llama.cpp:server-cuda";
 pub const DEFAULT_LLAMA_VULKAN_IMAGE: &str = "ghcr.io/ggml-org/llama.cpp:server-vulkan";
 
-/// Context-size candidates (descending) when auto-fitting maximum context to device memory.
-pub const CTX_LADDER: &[u32] = &[
-    262_144, 196_608, 131_072, 98_304, 65_536, 49_152, 32_768, 16_384,
-];
+/// Fallback target context when a model's metadata (GGUF / config.json) reports no
+/// `context_length` and `default_ctx` is uncapped (`0`).
+pub const FALLBACK_CTX: u32 = 262_144;
+
+/// Resolve the upper bound on context size for auto-fitting:
+/// - `default_ctx == 0` (the default) means no artificial ceiling: use the model's full native
+///   `context_length` (falling back to [`FALLBACK_CTX`] only when metadata omits it).
+/// - A non-zero `default_ctx` acts as an explicit cap, clamped to `model_max_ctx` when known.
+pub fn target_context_cap(default_ctx: u32, model_max_ctx: Option<u32>) -> u32 {
+    if default_ctx == 0 {
+        model_max_ctx.unwrap_or(FALLBACK_CTX)
+    } else {
+        model_max_ctx.map_or(default_ctx, |m| default_ctx.min(m))
+    }
+}
+
+/// Generate descending context-window candidates from `top` down to `floor` with no hardcoded
+/// upper bound: starts at `top`, then walks descending powers of two and their 1.5x midpoints
+/// (`..., 2M, 1.5M, 1M, 768K, 512K, 384K, 256K, 192K, 128K, 96K, 64K, 48K, 32K, 16K, ...`)
+/// until `floor`.
+pub fn context_rungs(top: u32, floor: u32) -> Vec<u32> {
+    if top == 0 || top < floor {
+        return Vec::new();
+    }
+    let mut out = vec![top];
+    let mut pow2 = 1_u32 << (31 - top.leading_zeros());
+    loop {
+        if let Some(mid) = pow2.checked_add(pow2 / 2)
+            && mid < top
+            && mid >= floor
+            && out.last().copied() != Some(mid)
+        {
+            out.push(mid);
+        }
+        if pow2 < top && pow2 >= floor && out.last().copied() != Some(pow2) {
+            out.push(pow2);
+        }
+        if pow2 <= floor || pow2 <= 1 {
+            break;
+        }
+        pow2 /= 2;
+    }
+    if out.last().copied() != Some(floor) {
+        out.push(floor);
+    }
+    out
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -48,8 +91,8 @@ pub struct MsConfig {
 
     // Qualification defaults
     pub default_quants: Vec<String>,
-    /// Target upper bound for context window; with `ctx_auto_fit = true`, msd picks
-    /// the largest context <= min(default_ctx, model_max_ctx) that fits in VRAM/RAM.
+    /// Optional upper bound for context window; `0` (the default) means no artificial ceiling
+    /// (target the model's full native `context_length`, auto-fitting to VRAM/RAM >= `min_ctx`).
     pub default_ctx: u32,
     pub min_ctx: u32,
     pub ctx_auto_fit: bool,
@@ -128,9 +171,9 @@ impl Default for MsConfig {
             keep_top_n_models: 1,
 
             default_quants: vec!["Q4_K_M".to_string(), "Q8_0".to_string()],
-            // Always maximize coding context window: target full native context up to 256K
-            // (auto-clamped to model max and largest VRAM/RAM fit >= min_ctx) with q8_0 KV cache.
-            default_ctx: 262_144,
+            // Always maximize coding context window: 0 = uncapped (target full native context
+            // clamped only by VRAM/RAM fit >= min_ctx) with q8_0 KV cache.
+            default_ctx: 0,
             min_ctx: 16_384,
             ctx_auto_fit: true,
             default_kv_cache_type: "q8_0".to_string(),
@@ -381,5 +424,33 @@ mod enabled_devices_tests {
         assert_eq!(cfg.enabled_devices, vec![HardwareTarget::Cpu]);
         apply_enabled_devices_override(&mut cfg, None).unwrap();
         assert_eq!(cfg.enabled_devices, vec![HardwareTarget::Cpu]);
+    }
+
+    #[test]
+    fn context_rungs_scale_without_hardcoded_ceiling() {
+        assert_eq!(
+            context_rungs(262_144, 16_384),
+            vec![
+                262_144, 196_608, 131_072, 98_304, 65_536, 49_152, 32_768, 24_576, 16_384
+            ]
+        );
+        assert_eq!(
+            context_rungs(1_048_576, 262_144),
+            vec![1_048_576, 786_432, 524_288, 393_216, 262_144]
+        );
+        // Arbitrary multi-million context works with no upper bound
+        let r4m = context_rungs(4_194_304, 524_288);
+        assert_eq!(r4m.first(), Some(&4_194_304));
+        assert!(r4m.contains(&2_097_152));
+        assert!(r4m.contains(&1_048_576));
+        assert_eq!(r4m.last(), Some(&524_288));
+        assert!(r4m.windows(2).all(|w| w[0] > w[1]));
+
+        // target_context_cap: 0 = uncapped native context, non-zero = explicit cap
+        assert_eq!(target_context_cap(0, Some(1_048_576)), 1_048_576);
+        assert_eq!(target_context_cap(0, Some(4_194_304)), 4_194_304);
+        assert_eq!(target_context_cap(0, None), FALLBACK_CTX);
+        assert_eq!(target_context_cap(262_144, Some(1_048_576)), 262_144);
+        assert_eq!(target_context_cap(262_144, Some(131_072)), 131_072);
     }
 }

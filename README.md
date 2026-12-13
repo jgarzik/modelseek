@@ -38,7 +38,7 @@ RANK  PARETO  CONFIG                                 CTX   L1   L2     L3   W-SC
 ## Why ModelSeek?
 
 - **Real coding agents, not prompt trivia**: Runs candidate models inside [OpenCode](https://github.com/anomalyco/opencode) on multi-file repositories with real compilers and test suites, then grades only the resulting `git diff` patch.
-- **Automatic highest-resolution & max-context fitting (`--quant best`)**: Parses Hugging Face `config.json` (including multimodal `text_config`, hybrid linear/full attention, and MLA KV geometries) and GGUF headers before downloading. Automatically selects the most precise quantization (8-bit first, then 16-bit, then 6-bit and below) that fits at maximum coding context (up to 256K), on the device alone or, on NVIDIA, split across VRAM and system RAM (`--fit on`). Accuracy decides, not speed: a Q8_0 split across GPU and CPU beats a Q4 that fits the GPU alone, and the run clock gives slower configs the same budget of work.
+- **Automatic highest-resolution & max-context fitting (`--quant best`)**: Parses Hugging Face `config.json` (including multimodal `text_config`, hybrid linear/full attention, and MLA KV geometries) and GGUF headers before downloading. Automatically selects the most precise quantization (8-bit first, then 16-bit, then 6-bit and below) that fits at the model's full native context (e.g. 256K, 384K, 1M+, with no artificial cap), on the device alone or, on NVIDIA, split across VRAM and system RAM (`--fit on`). Accuracy decides, not speed: a Q8_0 split across GPU and CPU beats a Q4 that fits the GPU alone, and the run clock gives slower configs the same budget of work.
 - **Zero-`sudo` 3-container isolation**:
   1. **Inference Container**: `llama-server` (`cpu`, `gpu:nvidia` CUDA, or `gpu:intel` Vulkan) with read-only weight mounts and `--read-only` rootfs.
   2. **Agent Sandbox Container**: ephemeral `--network none --read-only` container running OpenCode against a clean repo copy; its only egress is a Unix socket bridged by `ms-bridge` to `msd`'s OpenAI telemetry proxy.
@@ -176,7 +176,7 @@ re-opened automatically to run them.
 | --- | --- |
 | `--quant best \| Q4_K_M,Q6_K,...` | `best` auto-selects the most precise quant that fits (VRAM + RAM on NVIDIA) at max context; or pass explicit quants / `repo:quant` / `file:///path.gguf`. |
 | `--hw gpu:nvidia,gpu:intel,cpu` | Target specific accelerators (defaults to all available detected targets). |
-| `--ctx <tokens>` | Force a fixed context window (omit to auto-fit maximum native context up to 256K). |
+| `--ctx <tokens>` | Force a fixed context window (omit to auto-fit the model's full native context to available memory). |
 | `--kv f16\|q8_0\|q4_0` | Override KV-cache quantization (defaults to `q8_0` on CUDA/CPU, `f16` with `--flash-attn off` on Vulkan iGPU). |
 | `--priority low\|normal\|high\|<n>` | Adjust hopper scheduling priority. |
 | `--brute-force` | Disable Stage-1 fail-fast and Stage-2 pruning to run every task exhaustively. |

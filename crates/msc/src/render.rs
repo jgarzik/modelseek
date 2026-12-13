@@ -9,6 +9,18 @@ use serde::Serialize;
 
 const GIB: f64 = (1024 * 1024 * 1024) as f64;
 
+/// Format a context window size compactly (`1M`, `2M`, `384K`, `256K`, etc.).
+pub fn format_ctx(tokens: u32) -> String {
+    const MIB: u32 = 1024 * 1024;
+    if tokens >= MIB && tokens.is_multiple_of(MIB) {
+        format!("{}M", tokens / MIB)
+    } else if tokens >= 1024 {
+        format!("{}K", tokens / 1024)
+    } else {
+        tokens.to_string()
+    }
+}
+
 /// Write `s` to `w`, returning `false` if the write fails (e.g. `BrokenPipe` when a
 /// downstream reader like `head` closes stdout).
 fn write_text_to(w: &mut impl std::io::Write, s: &str) -> bool {
@@ -219,12 +231,12 @@ pub fn print_status(st: &StatusResponse, winner: Option<&WinnerSummary>) {
     }
     if let Some(ref c) = st.champion {
         outln!(
-            "champion: {} {} {} | id={} | ctx={}K | w-score={:.1}% | dec={:.1} t/s | pts/hr={:.1}",
+            "champion: {} {} {} | id={} | ctx={} | w-score={:.1}% | dec={:.1} t/s | pts/hr={:.1}",
             c.display_name,
             c.quantization,
             c.device,
             c.config_id,
-            c.context_size / 1024,
+            format_ctx(c.context_size),
             c.weighted_score_norm * 100.0,
             c.decode_tok_s,
             c.weighted_pts_per_hr
@@ -278,11 +290,11 @@ pub fn print_winner(w: &WinnerSummary, format: &str) {
         stages.push(format!("L3 {}/{}", c.l3_passed, c.l3_total));
     }
     outln!(
-        "Winner (#1 ★): {} {} @ {} ({}K ctx)",
+        "Winner (#1 ★): {} {} @ {} ({} ctx)",
         c.display_name,
         c.quantization,
         c.device,
-        c.context_size / 1024
+        format_ctx(c.context_size)
     );
     outln!("  config: {}", c.config_id);
     outln!(
@@ -309,11 +321,11 @@ pub fn print_winner(w: &WinnerSummary, format: &str) {
         outln!("Pareto frontier (also optimal):");
         for p in &w.pareto_other {
             outln!(
-                "  ★ {} {} @ {} ({}K ctx) | {:.1}% | {:.1} t/s | id={}",
+                "  ★ {} {} @ {} ({} ctx) | {:.1}% | {:.1} t/s | id={}",
                 p.display_name,
                 p.quantization,
                 p.device,
-                p.context_size / 1024,
+                format_ctx(p.context_size),
                 p.weighted_score_norm * 100.0,
                 p.decode_tok_s,
                 p.config_id
@@ -385,7 +397,7 @@ pub fn print_queue(q: &QueueResponse, show_all: bool) {
                 .unwrap_or_else(|| c.model_id.clone()),
             c.quantization.clone().unwrap_or_else(|| "-".into()),
             c.device.to_string(),
-            format!("{}K", c.context_size / 1024),
+            format_ctx(c.context_size),
             c.exec_mode.as_str().to_string(),
             c.stage.to_string(),
             c.status.as_str().to_string(),
@@ -472,13 +484,13 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool)
                     .map(|v| format!("{v:.1} GiB"))
                     .unwrap_or_else(|| "-".into());
                 outln!(
-                    "| {} | {} | {} {} {} | {}K | {}/{} | {} | {} | {:.1}%{} | {:.1} | {:.0} | {:.1} | {} |",
+                    "| {} | {} | {} {} {} | {} | {}/{} | {} | {} | {:.1}%{} | {:.1} | {:.0} | {:.1} | {} |",
                     idx + 1,
                     star,
                     s.display_name,
                     s.quantization,
                     s.device,
-                    s.context_size / 1024,
+                    format_ctx(s.context_size),
                     s.l1_passed,
                     s.l1_total,
                     if s.l2_attempted > 0 {
@@ -536,7 +548,7 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool)
         }
         row.extend([
             format!("{} {} {}", s.display_name, s.quantization, s.device),
-            format!("{}K", s.context_size / 1024),
+            format_ctx(s.context_size),
             format!("{}/{}", s.l1_passed, s.l1_total),
             if s.l2_attempted > 0 {
                 format!("{}/{}", s.l2_passed, s.l2_total)
@@ -1300,5 +1312,14 @@ mod tests {
         let mut buf = Vec::new();
         assert!(write_text_to(&mut buf, "hello\n"));
         assert_eq!(buf, b"hello\n");
+    }
+
+    #[test]
+    fn format_ctx_renders_k_and_m_cleanly() {
+        assert_eq!(format_ctx(262_144), "256K");
+        assert_eq!(format_ctx(393_216), "384K");
+        assert_eq!(format_ctx(1_048_576), "1M");
+        assert_eq!(format_ctx(2_097_152), "2M");
+        assert_eq!(format_ctx(1_572_864), "1536K");
     }
 }
