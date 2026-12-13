@@ -1436,6 +1436,29 @@ pub fn plan_finals(
     if earlier_work {
         return None;
     }
+    Some(classify_stage3_finalists(
+        all_cfgs,
+        tasks,
+        runs,
+        held_models,
+        top_k,
+        margin,
+        stage3_repeats,
+    ))
+}
+
+/// Partition Stage-3 waiting configs into finalists and screened-only according to `top_k`,
+/// `margin`, `stage3_repeats`, and `ExecMode::BruteForce`. Used both by [`plan_finals`] once
+/// all screening is finished and by cache retention to pin in-contention finalists beforehand.
+fn classify_stage3_finalists(
+    all_cfgs: &[ConfigRecord],
+    tasks: &[TaskRecord],
+    runs: &[RunRecord],
+    held_models: &HashSet<String>,
+    top_k: usize,
+    margin: f64,
+    stage3_repeats: u32,
+) -> FinalsPlan {
     let eligible: Vec<ConfigRecord> = all_cfgs
         .iter()
         .filter(|c| {
@@ -1473,7 +1496,33 @@ pub fn plan_finals(
             plan.screened_only.push(c.id.clone());
         }
     }
-    Some(plan)
+    plan
+}
+
+/// Config IDs currently waiting at Stage 3 that would qualify for Stage-4 finals under the
+/// current L3 screen standings. Used by cache retention so finalists do not have their weights
+/// evicted before finals run.
+pub(crate) fn finalist_candidate_config_ids(
+    all_cfgs: &[ConfigRecord],
+    tasks: &[TaskRecord],
+    runs: &[RunRecord],
+    held_models: &HashSet<String>,
+    top_k: usize,
+    margin: f64,
+    stage3_repeats: u32,
+) -> HashSet<String> {
+    classify_stage3_finalists(
+        all_cfgs,
+        tasks,
+        runs,
+        held_models,
+        top_k,
+        margin,
+        stage3_repeats,
+    )
+    .finalists
+    .into_iter()
+    .collect()
 }
 
 /// Apply [`plan_finals`] (called by the serial worker between runs). Returns how many configs

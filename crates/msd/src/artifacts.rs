@@ -10,7 +10,8 @@ use ms_core::db_ro;
 use ms_core::ipc::{GcRequest, GcResponse, RunsQuery};
 use ms_core::scoring::{SortMode, score_configs};
 use ms_core::types::{
-    ActivePhase, ArtifactFormat, ArtifactRecord, GgufMeta, PrefetchStatus, compute_artifact_id,
+    ActivePhase, ArtifactFormat, ArtifactRecord, GgufMeta, ModelStatus, PrefetchStatus,
+    compute_artifact_id,
 };
 use nix::fcntl::{PosixFadviseAdvice, posix_fadvise};
 use serde::Deserialize;
@@ -2332,38 +2333,411 @@ async fn download_file_single_stream(
     Ok(final_file_len)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum EvictTier {
+    /// Incomplete `.part` directory on disk with refcount == 0.
+    OrphanPartial = 0,
+    /// Unreferenced (`refcount == 0`) completed model that is disqualified, pruned, dropped,
+    /// errored, skipped, or unranked.
+    UnreferencedLowValue = 1,
+    /// Unreferenced (`refcount == 0`) qualified completed model, not pinned.
+    UnreferencedQualified = 2,
+    /// Unreferenced (`refcount == 0`) pinned model (top-N, finalist-eligible, or Pareto).
+    /// Protected from prefetch eviction and normal `msc gc --models`; foreground downloads only
+    /// evict it when disk/cache budget strictly requires space.
+    PinnedUnreferenced = 3,
+    /// Referenced (`refcount > 0`, inactive) queued model.
+    /// Evicted only in Foreground mode when disk/cache budget strictly requires space.
+    InactiveReferenced = 4,
+}
+
+#[derive(Debug, Clone)]
+struct CacheCandidate {
+    artifact_id: String,
+    tier: EvictTier,
+    on_disk_bytes: u64,
+    best_rank: usize,
+    score_millipoints: i64,
+    max_priority: i32,
+    last_used_at: String,
+}
+
+fn cmp_eviction_order(a: &CacheCandidate, b: &CacheCandidate) -> std::cmp::Ordering {
+    a.tier.cmp(&b.tier).then_with(|| match a.tier {
+        EvictTier::OrphanPartial | EvictTier::UnreferencedLowValue => a
+            .last_used_at
+            .cmp(&b.last_used_at)
+            .then_with(|| a.artifact_id.cmp(&b.artifact_id)),
+        EvictTier::UnreferencedQualified => a
+            .score_millipoints
+            .cmp(&b.score_millipoints)
+            .then_with(|| a.last_used_at.cmp(&b.last_used_at))
+            .then_with(|| a.artifact_id.cmp(&b.artifact_id)),
+        EvictTier::PinnedUnreferenced => b
+            .best_rank
+            .cmp(&a.best_rank)
+            .then_with(|| a.score_millipoints.cmp(&b.score_millipoints))
+            .then_with(|| a.last_used_at.cmp(&b.last_used_at))
+            .then_with(|| a.artifact_id.cmp(&b.artifact_id)),
+        EvictTier::InactiveReferenced => a
+            .max_priority
+            .cmp(&b.max_priority)
+            .then_with(|| a.last_used_at.cmp(&b.last_used_at))
+            .then_with(|| a.artifact_id.cmp(&b.artifact_id)),
+    })
+}
+
+/// Collect all evictable cached artifacts on disk in priority/LRU eviction order.
+/// Always excludes `hf_repo == "local"`, `active_artifact_id`, `protected_artifact_id`,
+/// and any currently `in_flight_downloads`.
+async fn collect_cache_candidates(
+    st: &Arc<DaemonState>,
+    protected_artifact_id: Option<&str>,
+) -> Result<Vec<CacheCandidate>> {
+    let keep_top = st.cfg.keep_top_n_models;
+    let l1_min = st.cfg.l1_min_pass_rate;
+    let top_k = st.cfg.stage2_top_k;
+    let margin = st.cfg.stage2_leader_margin;
+    let s3_repeats = st.cfg.stage3_repeats;
+    let devices = st.cfg.enabled_devices.clone();
+    let cache_dir = st.cfg.models_cache_dir();
+
+    let mut candidates = st
+        .db
+        .read(move |conn| {
+            let models = db_ro::list_models(conn)?;
+            let arts = db_ro::list_artifacts(conn)?;
+            let cfgs = db_ro::list_configs(conn)?;
+            let tasks = db_ro::list_tasks(conn)?;
+            let runs = db_ro::list_runs(
+                conn,
+                &RunsQuery {
+                    model_id: None,
+                    config_id: None,
+                    status: None,
+                    level: None,
+                    limit: None,
+                },
+            )?;
+
+            let model_priority: HashMap<String, i32> =
+                models.iter().map(|m| (m.id.clone(), m.priority)).collect();
+            let held_models: HashSet<String> = models
+                .iter()
+                .filter(|m| !matches!(m.status, ModelStatus::Completed | ModelStatus::Active))
+                .map(|m| m.id.clone())
+                .collect();
+
+            let (_, qualified, _) = score_configs(&cfgs, &tasks, &runs, l1_min, SortMode::Accuracy);
+            let cfg_to_art: HashMap<String, String> = cfgs
+                .iter()
+                .map(|c| (c.id.clone(), c.artifact_id.clone()))
+                .collect();
+
+            let mut pinned = HashSet::new();
+            let mut best_rank_by_art: HashMap<String, usize> = HashMap::new();
+            let mut best_score_by_art: HashMap<String, i64> = HashMap::new();
+            let mut qualified_arts: HashSet<String> = HashSet::new();
+
+            for (rank, s) in qualified.iter().enumerate() {
+                if let Some(aid) = cfg_to_art.get(&s.config_id) {
+                    qualified_arts.insert(aid.clone());
+                    best_rank_by_art
+                        .entry(aid.clone())
+                        .and_modify(|r| *r = (*r).min(rank))
+                        .or_insert(rank);
+                    let score_mp = (s.weighted_score_norm * 1_000_000.0).round() as i64;
+                    best_score_by_art
+                        .entry(aid.clone())
+                        .and_modify(|sc| *sc = (*sc).max(score_mp))
+                        .or_insert(score_mp);
+                    if keep_top > 0 && (rank < keep_top || s.is_pareto) {
+                        pinned.insert(aid.clone());
+                    }
+                }
+            }
+
+            if keep_top > 0 {
+                let enabled_cfgs: Vec<_> = cfgs
+                    .iter()
+                    .filter(|c| devices.is_empty() || devices.contains(&c.device))
+                    .cloned()
+                    .collect();
+                let finalists = crate::hopper::finalist_candidate_config_ids(
+                    &enabled_cfgs,
+                    &tasks,
+                    &runs,
+                    &held_models,
+                    top_k,
+                    margin,
+                    s3_repeats,
+                );
+                for cid in finalists {
+                    if let Some(aid) = cfg_to_art.get(&cid) {
+                        pinned.insert(aid.clone());
+                    }
+                }
+            }
+
+            // Most recent run timestamp per artifact (for true LRU eviction).
+            let mut last_used_by_art: HashMap<String, String> = HashMap::new();
+            for r in &runs {
+                if let Some(aid) = cfg_to_art.get(&r.config_id)
+                    && let Some(ts) = r.finished_at.as_deref().or(r.started_at.as_deref())
+                {
+                    last_used_by_art
+                        .entry(aid.clone())
+                        .and_modify(|cur| {
+                            if ts > cur.as_str() {
+                                *cur = ts.to_string();
+                            }
+                        })
+                        .or_insert_with(|| ts.to_string());
+                }
+            }
+
+            // Highest model/config priority among non-terminal configs on enabled devices.
+            let mut max_prio_by_art: HashMap<String, i32> = HashMap::new();
+            for c in &cfgs {
+                if c.status.is_terminal() {
+                    continue;
+                }
+                if !devices.is_empty() && !devices.contains(&c.device) {
+                    continue;
+                }
+                let p = model_priority
+                    .get(&c.model_id)
+                    .copied()
+                    .unwrap_or(c.priority)
+                    .max(c.priority);
+                max_prio_by_art
+                    .entry(c.artifact_id.clone())
+                    .and_modify(|cur| *cur = (*cur).max(p))
+                    .or_insert(p);
+            }
+
+            let mut list = Vec::new();
+            for a in arts {
+                if a.hf_repo == "local" {
+                    continue;
+                }
+                let dir = cache_dir.join(&a.id);
+                let on_disk = a
+                    .local_path
+                    .as_deref()
+                    .is_some_and(|lp| Path::new(lp).exists())
+                    || dir.exists();
+                if !on_disk {
+                    continue;
+                }
+                let rc = db_ro::artifact_active_refcount(conn, &a.id, &devices)?;
+                let is_partial = a.local_path.is_none();
+                let tier = if rc > 0 {
+                    EvictTier::InactiveReferenced
+                } else if is_partial {
+                    EvictTier::OrphanPartial
+                } else if pinned.contains(&a.id) {
+                    EvictTier::PinnedUnreferenced
+                } else if qualified_arts.contains(&a.id) {
+                    EvictTier::UnreferencedQualified
+                } else {
+                    EvictTier::UnreferencedLowValue
+                };
+
+                let fetched = a.fetched_at.unwrap_or_default();
+                let last_used_at = match last_used_by_art.get(&a.id) {
+                    Some(ts) if ts.as_str() > fetched.as_str() => ts.clone(),
+                    _ => fetched,
+                };
+
+                let on_disk_bytes = if dir.exists() {
+                    dir_size_bytes(&dir)
+                } else {
+                    0
+                };
+
+                list.push(CacheCandidate {
+                    artifact_id: a.id.clone(),
+                    tier,
+                    on_disk_bytes,
+                    best_rank: best_rank_by_art.get(&a.id).copied().unwrap_or(usize::MAX),
+                    score_millipoints: best_score_by_art.get(&a.id).copied().unwrap_or(-1),
+                    max_priority: max_prio_by_art.get(&a.id).copied().unwrap_or(i32::MIN),
+                    last_used_at,
+                });
+            }
+            Ok(list)
+        })
+        .await?;
+
+    let active_art = st.active_artifact_id.read().await.clone();
+    let in_flight: HashSet<String> = st
+        .in_flight_downloads
+        .lock()
+        .await
+        .keys()
+        .cloned()
+        .collect();
+
+    candidates.retain(|c| {
+        !in_flight.contains(&c.artifact_id)
+            && protected_artifact_id != Some(c.artifact_id.as_str())
+            && active_art.as_deref() != Some(c.artifact_id.as_str())
+    });
+    candidates.sort_by(cmp_eviction_order);
+    Ok(candidates)
+}
+
 async fn ensure_disk_budget_for_download(
     st: &Arc<DaemonState>,
     next_bytes: u64,
     protected_artifact_id: Option<&str>,
     mode: DownloadMode,
 ) -> Result<hw::StorageBudget> {
-    let mut cache_used = dir_size_bytes(&st.cfg.models_cache_dir());
-    let (fs_total, mut free_disk) =
+    let (fs_total, free_disk) =
         hw::fs_space_bytes(&st.cfg.data_root).unwrap_or((u64::MAX, u64::MAX));
-    let mut budget = hw::compute_storage_budget(fs_total, free_disk, cache_used, &st.cfg);
+    evict_for_download_with_budget(
+        st,
+        next_bytes,
+        protected_artifact_id,
+        mode,
+        free_disk,
+        true,
+        |cache_used, free| hw::compute_storage_budget(fs_total, free, cache_used, &st.cfg),
+    )
+    .await
+}
 
-    if cache_used + next_bytes <= budget.max_cache_bytes
+async fn evict_for_download_with_budget<F>(
+    st: &Arc<DaemonState>,
+    next_bytes: u64,
+    protected_artifact_id: Option<&str>,
+    mode: DownloadMode,
+    initial_free_disk: u64,
+    refresh_free_from_fs: bool,
+    mut compute_budget: F,
+) -> Result<hw::StorageBudget>
+where
+    F: FnMut(u64, u64) -> hw::StorageBudget,
+{
+    let mut cache_used = dir_size_bytes(&st.cfg.models_cache_dir());
+    let mut free_disk = initial_free_disk;
+    let mut budget = compute_budget(cache_used, free_disk);
+
+    if cache_used.saturating_add(next_bytes) <= budget.max_cache_bytes
         && free_disk.saturating_sub(next_bytes) >= budget.min_free_bytes
     {
         return Ok(budget);
     }
 
-    // First always reap any refcount=0 unreferenced finished models (keeping #1 champion).
-    let active_art = st.active_artifact_id.read().await.clone();
-    let _ = reap_unreferenced_models(st, protected_artifact_id.or(active_art.as_deref())).await;
-    cache_used = dir_size_bytes(&st.cfg.models_cache_dir());
-    free_disk = hw::fs_free_bytes(&st.cfg.data_root).unwrap_or(u64::MAX);
-    budget = hw::compute_storage_budget(fs_total, free_disk, cache_used, &st.cfg);
+    let candidates = collect_cache_candidates(st, protected_artifact_id).await?;
 
-    if cache_used + next_bytes <= budget.max_cache_bytes
+    // 1. Always clean up orphaned incomplete partial downloads first (safe in both modes).
+    for cand in candidates
+        .iter()
+        .filter(|c| c.tier == EvictTier::OrphanPartial)
+    {
+        if cache_used.saturating_add(next_bytes) <= budget.max_cache_bytes
+            && free_disk.saturating_sub(next_bytes) >= budget.min_free_bytes
+        {
+            return Ok(budget);
+        }
+        let freed = delete_cached_artifact(&st.cfg, &st.db, &cand.artifact_id).await?;
+        info!(
+            artifact_id = %cand.artifact_id,
+            tier = ?cand.tier,
+            freed_mb = freed / (1024 * 1024),
+            "evicted orphaned partial download to satisfy disk budget"
+        );
+        cache_used = dir_size_bytes(&st.cfg.models_cache_dir());
+        free_disk = if refresh_free_from_fs {
+            hw::fs_free_bytes(&st.cfg.data_root).unwrap_or(u64::MAX)
+        } else {
+            free_disk.saturating_add(freed)
+        };
+        budget = compute_budget(cache_used, free_disk);
+    }
+
+    if cache_used.saturating_add(next_bytes) <= budget.max_cache_bytes
         && free_disk.saturating_sub(next_bytes) >= budget.min_free_bytes
     {
         return Ok(budget);
     }
 
-    // In Prefetch mode, NEVER evict active models or the #1 champion — simply defer prefetch!
+    // 2. Feasibility pre-check: never evict useful completed cached models if evicting every
+    //    eligible candidate still would not let this download proceed.
+    let completed_candidates: Vec<&CacheCandidate> = candidates
+        .iter()
+        .filter(|c| c.tier > EvictTier::OrphanPartial)
+        .collect();
     if mode == DownloadMode::Prefetch {
+        let reclaimable: u64 = completed_candidates
+            .iter()
+            .filter(|c| c.tier < EvictTier::PinnedUnreferenced)
+            .map(|c| c.on_disk_bytes)
+            .sum();
+        let proj_cache = cache_used.saturating_sub(reclaimable);
+        let proj_free = free_disk.saturating_add(reclaimable);
+        let proj_budget = compute_budget(proj_cache, proj_free);
+        if proj_cache.saturating_add(next_bytes) > proj_budget.max_cache_bytes
+            || proj_free.saturating_sub(next_bytes) < proj_budget.min_free_bytes
+        {
+            bail!(
+                "prefetch deferred: storage budget full (cache {:.1} + {:.1} > {:.1} GiB, or free {:.1} - {:.1} < {:.1} GiB reserve)",
+                cache_used as f64 / GIB as f64,
+                next_bytes as f64 / GIB as f64,
+                budget.max_cache_bytes as f64 / GIB as f64,
+                free_disk as f64 / GIB as f64,
+                next_bytes as f64 / GIB as f64,
+                budget.min_free_bytes as f64 / GIB as f64,
+            );
+        }
+    } else {
+        let max_reclaimable: u64 = completed_candidates.iter().map(|c| c.on_disk_bytes).sum();
+        let proj_cache = cache_used.saturating_sub(max_reclaimable);
+        let proj_free = free_disk.saturating_add(max_reclaimable);
+        let proj_budget = compute_budget(proj_cache, proj_free);
+        if proj_free.saturating_sub(next_bytes) < proj_budget.min_free_bytes {
+            bail!(
+                "skipped:insufficient_disk (need {:.1} GiB + {:.1} GiB reserve, have {:.1} GiB free even after cache eviction)",
+                next_bytes as f64 / GIB as f64,
+                proj_budget.min_free_bytes as f64 / GIB as f64,
+                proj_free as f64 / GIB as f64
+            );
+        }
+    }
+
+    // 3. Incrementally evict completed models in strict tier/priority/LRU order until satisfied.
+    for cand in completed_candidates {
+        if cache_used.saturating_add(next_bytes) <= budget.max_cache_bytes
+            && free_disk.saturating_sub(next_bytes) >= budget.min_free_bytes
+        {
+            break;
+        }
+        // In Prefetch mode, NEVER evict pinned finalists/Pareto/top-N or referenced queued models.
+        if mode == DownloadMode::Prefetch && cand.tier >= EvictTier::PinnedUnreferenced {
+            break;
+        }
+        let freed = delete_cached_artifact(&st.cfg, &st.db, &cand.artifact_id).await?;
+        info!(
+            artifact_id = %cand.artifact_id,
+            tier = ?cand.tier,
+            freed_mb = freed / (1024 * 1024),
+            "evicted cached model artifact to satisfy disk budget"
+        );
+        cache_used = dir_size_bytes(&st.cfg.models_cache_dir());
+        free_disk = if refresh_free_from_fs {
+            hw::fs_free_bytes(&st.cfg.data_root).unwrap_or(u64::MAX)
+        } else {
+            free_disk.saturating_add(freed)
+        };
+        budget = compute_budget(cache_used, free_disk);
+    }
+
+    if mode == DownloadMode::Prefetch
+        && (cache_used.saturating_add(next_bytes) > budget.max_cache_bytes
+            || free_disk.saturating_sub(next_bytes) < budget.min_free_bytes)
+    {
         bail!(
             "prefetch deferred: storage budget full (cache {:.1} + {:.1} > {:.1} GiB, or free {:.1} - {:.1} < {:.1} GiB reserve)",
             cache_used as f64 / GIB as f64,
@@ -2373,48 +2747,6 @@ async fn ensure_disk_budget_for_download(
             next_bytes as f64 / GIB as f64,
             budget.min_free_bytes as f64 / GIB as f64,
         );
-    }
-
-    // Foreground mode: evict inactive cached artifacts (unreferenced first, oldest first)
-    let devices = st.cfg.enabled_devices.clone();
-    let candidates = st
-        .db
-        .read(move |conn| {
-            let arts = db_ro::list_artifacts(conn)?;
-            let mut list = Vec::new();
-            for a in arts {
-                if let Some(ref lp) = a.local_path
-                    && a.hf_repo != "local"
-                    && Path::new(lp).exists()
-                {
-                    let rc = db_ro::artifact_active_refcount(conn, &a.id, &devices)?;
-                    list.push((rc, a));
-                }
-            }
-            Ok(list)
-        })
-        .await?;
-
-    let mut evictable: Vec<(usize, ArtifactRecord)> = candidates
-        .into_iter()
-        .filter(|(_, a)| {
-            protected_artifact_id != Some(a.id.as_str())
-                && active_art.as_deref() != Some(a.id.as_str())
-        })
-        .collect();
-    evictable.sort_by_key(|(rc, a)| (*rc, a.fetched_at.clone().unwrap_or_default()));
-
-    for (_rc, art) in evictable {
-        if cache_used + next_bytes <= budget.max_cache_bytes
-            && free_disk.saturating_sub(next_bytes) >= budget.min_free_bytes
-        {
-            break;
-        }
-        let freed = delete_cached_artifact(&st.cfg, &st.db, &art.id).await?;
-        info!(artifact_id = %art.id, freed_mb = freed / (1024 * 1024), "evicted cached model artifact to satisfy disk budget");
-        cache_used = dir_size_bytes(&st.cfg.models_cache_dir());
-        free_disk = hw::fs_free_bytes(&st.cfg.data_root).unwrap_or(u64::MAX);
-        budget = hw::compute_storage_budget(fs_total, free_disk, cache_used, &st.cfg);
     }
 
     if free_disk.saturating_sub(next_bytes) < budget.min_free_bytes {
@@ -2442,88 +2774,127 @@ pub async fn delete_cached_artifact(cfg: &MsConfig, db: &Db, artifact_id: &str) 
     Ok(freed)
 }
 
-/// Reference-counted automatic model deletion respecting `delete_models_on_complete`
-/// and `keep_top_n_models`.
+/// Maintain model cache hygiene after run/teardown transitions:
+/// - Always removes orphaned `.part` downloads with `refcount == 0`.
+/// - When `delete_models_on_complete = true`, eagerly deletes unreferenced non-pinned weights
+///   (preserving top-N, Pareto frontier, and Stage-3 waiting finalists when `keep_top_n_models > 0`).
+/// - When `delete_models_on_complete = false` (default), retains completed weights up to the
+///   storage budget and trims incrementally only if the cache already exceeds budget or free
+///   space has dipped below `min_free_bytes`.
 pub async fn reap_unreferenced_models(
     st: &Arc<DaemonState>,
     protected_artifact_id: Option<&str>,
 ) -> Result<(usize, u64)> {
-    if !st.cfg.delete_models_on_complete {
-        return Ok((0, 0));
-    }
-    let keep_top = st.cfg.keep_top_n_models;
-    let l1_min = st.cfg.l1_min_pass_rate;
-    let devices = st.cfg.enabled_devices.clone();
-    let cache_dir = st.cfg.models_cache_dir();
+    let (fs_total, free_disk) =
+        hw::fs_space_bytes(&st.cfg.data_root).unwrap_or((u64::MAX, u64::MAX));
+    reap_unreferenced_models_with_budget(
+        st,
+        protected_artifact_id,
+        free_disk,
+        true,
+        |cache_used, free| hw::compute_storage_budget(fs_total, free, cache_used, &st.cfg),
+    )
+    .await
+}
 
-    let (unreferenced, pinned) = st
-        .db
-        .read(move |conn| {
-            let arts = db_ro::list_artifacts(conn)?;
-            let cfgs = db_ro::list_configs(conn)?;
-            let tasks = db_ro::list_tasks(conn)?;
-            let runs = db_ro::list_runs(
-                conn,
-                &RunsQuery {
-                    model_id: None,
-                    config_id: None,
-                    status: None,
-                    level: None,
-                    limit: None,
-                },
-            )?;
-            let (_, qualified, _) = score_configs(&cfgs, &tasks, &runs, l1_min, SortMode::Accuracy);
-            let cfg_to_art: HashMap<String, String> = cfgs
-                .iter()
-                .map(|c| (c.id.clone(), c.artifact_id.clone()))
-                .collect();
-            let mut pinned = HashSet::new();
-            for s in qualified.iter().take(keep_top) {
-                if let Some(aid) = cfg_to_art.get(&s.config_id) {
-                    pinned.insert(aid.clone());
-                }
-            }
-
-            let mut unref = Vec::new();
-            for a in arts {
-                // Finished weights, or a partial download kept across a restart or cancel.
-                let on_disk = a.local_path.is_some() || cache_dir.join(&a.id).exists();
-                if a.hf_repo == "local" || !on_disk {
-                    continue;
-                }
-                if db_ro::artifact_active_refcount(conn, &a.id, &devices)? == 0 {
-                    unref.push(a.id);
-                }
-            }
-            Ok((unref, pinned))
-        })
-        .await?;
-
-    let active_art = st.active_artifact_id.read().await.clone();
-    let in_flight: HashSet<String> = st
-        .in_flight_downloads
-        .lock()
-        .await
-        .keys()
-        .cloned()
-        .collect();
+async fn reap_unreferenced_models_with_budget<F>(
+    st: &Arc<DaemonState>,
+    protected_artifact_id: Option<&str>,
+    initial_free_disk: u64,
+    refresh_free_from_fs: bool,
+    mut compute_budget: F,
+) -> Result<(usize, u64)>
+where
+    F: FnMut(u64, u64) -> hw::StorageBudget,
+{
+    let candidates = collect_cache_candidates(st, protected_artifact_id).await?;
     let mut deleted = 0;
     let mut freed_total = 0;
-    for aid in unreferenced {
-        if in_flight.contains(&aid)
-            || pinned.contains(&aid)
-            || protected_artifact_id == Some(aid.as_str())
-            || active_art.as_deref() == Some(aid.as_str())
-        {
-            continue;
-        }
-        let freed = delete_cached_artifact(&st.cfg, &st.db, &aid).await?;
+    let mut free_disk = initial_free_disk;
+
+    // 1. Always clean up orphaned incomplete partial downloads nothing references anymore.
+    for cand in candidates
+        .iter()
+        .filter(|c| c.tier == EvictTier::OrphanPartial)
+    {
+        let freed = delete_cached_artifact(&st.cfg, &st.db, &cand.artifact_id).await?;
         if freed > 0 {
             deleted += 1;
             freed_total += freed;
-            info!(artifact_id = %aid, freed_mb = freed / (1024 * 1024), "auto-deleted unreferenced model weights (refcount=0)");
+            free_disk = if refresh_free_from_fs {
+                hw::fs_free_bytes(&st.cfg.data_root).unwrap_or(u64::MAX)
+            } else {
+                free_disk.saturating_add(freed)
+            };
+            info!(
+                artifact_id = %cand.artifact_id,
+                freed_mb = freed / (1024 * 1024),
+                "auto-deleted orphaned partial download (refcount=0)"
+            );
         }
     }
+
+    if st.cfg.delete_models_on_complete {
+        for cand in candidates.iter().filter(|c| {
+            matches!(
+                c.tier,
+                EvictTier::UnreferencedLowValue | EvictTier::UnreferencedQualified
+            )
+        }) {
+            let freed = delete_cached_artifact(&st.cfg, &st.db, &cand.artifact_id).await?;
+            if freed > 0 {
+                deleted += 1;
+                freed_total += freed;
+                info!(
+                    artifact_id = %cand.artifact_id,
+                    freed_mb = freed / (1024 * 1024),
+                    "auto-deleted unreferenced model weights (delete_models_on_complete=true)"
+                );
+            }
+        }
+        return Ok((deleted, freed_total));
+    }
+
+    // Default budget-bounded cache mode: keep completed weights while within storage budget
+    // and free-disk headroom; trim incrementally only if already over budget or below reserve.
+    let mut cache_used = dir_size_bytes(&st.cfg.models_cache_dir());
+    let mut budget = compute_budget(cache_used, free_disk);
+
+    if cache_used <= budget.max_cache_bytes && free_disk >= budget.min_free_bytes {
+        return Ok((deleted, freed_total));
+    }
+
+    for cand in candidates {
+        if cache_used <= budget.max_cache_bytes && free_disk >= budget.min_free_bytes {
+            break;
+        }
+        match cand.tier {
+            EvictTier::UnreferencedLowValue | EvictTier::UnreferencedQualified => {}
+            // Only trim pinned unreferenced weights in background reap if free disk itself is
+            // below the reserve floor (not merely over max_cache_bytes).
+            EvictTier::PinnedUnreferenced if free_disk < budget.min_free_bytes => {}
+            _ => continue,
+        }
+        let freed = delete_cached_artifact(&st.cfg, &st.db, &cand.artifact_id).await?;
+        if freed > 0 {
+            deleted += 1;
+            freed_total += freed;
+            info!(
+                artifact_id = %cand.artifact_id,
+                tier = ?cand.tier,
+                freed_mb = freed / (1024 * 1024),
+                "trimmed cached model weights to stay within storage budget"
+            );
+        }
+        cache_used = dir_size_bytes(&st.cfg.models_cache_dir());
+        free_disk = if refresh_free_from_fs {
+            hw::fs_free_bytes(&st.cfg.data_root).unwrap_or(u64::MAX)
+        } else {
+            free_disk.saturating_add(freed)
+        };
+        budget = compute_budget(cache_used, free_disk);
+    }
+
     Ok((deleted, freed_total))
 }
 
@@ -2597,31 +2968,18 @@ pub async fn run_gc(st: &Arc<DaemonState>, req: &GcRequest) -> Result<GcResponse
     let mut bytes_freed = 0;
 
     if req.models {
-        if req.force_all_models {
-            let arts = st.db.read(db_ro::list_artifacts).await?;
-            for a in arts {
-                if a.hf_repo != "local" && a.local_path.is_some() {
-                    let rc = st
-                        .db
-                        .read({
-                            let id = a.id.clone();
-                            let devices = st.cfg.enabled_devices.clone();
-                            move |conn| db_ro::artifact_active_refcount(conn, &id, &devices)
-                        })
-                        .await?;
-                    if rc == 0 {
-                        let freed = delete_cached_artifact(&st.cfg, &st.db, &a.id).await?;
-                        if freed > 0 {
-                            deleted_models += 1;
-                            bytes_freed += freed;
-                        }
-                    }
-                }
-            }
+        let candidates = collect_cache_candidates(st, None).await?;
+        let max_tier = if req.force_all_models {
+            EvictTier::PinnedUnreferenced
         } else {
-            let (d, f) = reap_unreferenced_models(st, None).await?;
-            deleted_models += d;
-            bytes_freed += f;
+            EvictTier::UnreferencedQualified
+        };
+        for cand in candidates.into_iter().filter(|c| c.tier <= max_tier) {
+            let freed = delete_cached_artifact(&st.cfg, &st.db, &cand.artifact_id).await?;
+            if freed > 0 {
+                deleted_models += 1;
+                bytes_freed += freed;
+            }
         }
     }
 
@@ -3851,5 +4209,1061 @@ mod tests {
         assert_eq!(deleted_after_clear, 1);
         assert_eq!(freed, 4096);
         assert!(!weight_path.exists());
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn seed_scored_artifact(
+        st: &Arc<DaemonState>,
+        tag: &str,
+        status: ms_core::types::ConfigStatus,
+        stage: u32,
+        l3_passed: &[bool],
+        decode_tok_s: f64,
+        fetched_at: &str,
+        finished_at: &str,
+        size_bytes: usize,
+        priority: i32,
+    ) -> PathBuf {
+        let model_id = format!("org/{tag}");
+        let art_id = format!("art-{tag}");
+        let cfg_id = format!("cfg-{tag}");
+        let art_dir = st.cfg.models_cache_dir().join(&art_id);
+        fs::create_dir_all(&art_dir).unwrap();
+        let weight_path = art_dir.join("model.gguf");
+        fs::write(&weight_path, vec![7u8; size_bytes]).unwrap();
+
+        let model_status = if status.is_terminal() {
+            ms_core::types::ModelStatus::Completed
+        } else {
+            ms_core::types::ModelStatus::Active
+        };
+        st.db
+            .upsert_model(ms_core::types::ModelRecord {
+                id: model_id.clone(),
+                display_name: tag.into(),
+                source_spec: model_id.clone(),
+                priority,
+                status: model_status,
+                error_message: None,
+                added_at: fetched_at.into(),
+            })
+            .await
+            .unwrap();
+        st.db
+            .upsert_artifact(ArtifactRecord {
+                id: art_id.clone(),
+                model_id: model_id.clone(),
+                hf_repo: model_id.clone(),
+                hf_commit_sha: "abc".into(),
+                filename: "model.gguf".into(),
+                shard_files: vec![],
+                quantization: "Q8_0".into(),
+                format: ArtifactFormat::Gguf,
+                size_bytes: size_bytes as u64,
+                sha256: None,
+                local_path: Some(weight_path.to_string_lossy().into_owned()),
+                gguf_meta: None,
+                fetched_at: Some(fetched_at.into()),
+            })
+            .await
+            .unwrap();
+        st.db
+            .upsert_config(ms_core::types::ConfigRecord {
+                id: cfg_id.clone(),
+                hardware_profile_id: "hw-test".into(),
+                model_id: model_id.clone(),
+                model_display_name: Some(tag.into()),
+                artifact_id: art_id.clone(),
+                quantization: Some("Q8_0".into()),
+                device: ms_core::types::HardwareTarget::GpuNvidia,
+                backend: "llama.cpp".into(),
+                backend_image_digest: "img-test".into(),
+                context_size: 262_144,
+                runtime_params: ms_core::types::RuntimeParams {
+                    kv_cache_type: "q8_0".into(),
+                    flash_attn: true,
+                    threads: None,
+                    ngl: 99,
+                    hybrid_offload: false,
+                    temperature: 0.2,
+                    top_p: 0.95,
+                    seed: 42,
+                },
+                chat_template_hash: None,
+                exec_mode: ms_core::types::ExecMode::Staged,
+                status,
+                stage,
+                skip_or_fail_reason: None,
+                priority,
+                created_at: fetched_at.into(),
+                updated_at: finished_at.into(),
+            })
+            .await
+            .unwrap();
+        // Seed an L1 run so `score_configs` evaluates the L1 gate realistically.
+        let l1_pass = status != ms_core::types::ConfigStatus::Disqualified;
+        st.db
+            .upsert_run(ms_core::types::RunRecord {
+                id: format!("run-{tag}-l1"),
+                config_id: cfg_id.clone(),
+                task_id: "A01-task".into(),
+                repeat_idx: 0,
+                opencode_version: "test".into(),
+                opencode_sha256: "test".into(),
+                status: ms_core::types::RunStatus::Completed,
+                started_at: Some(finished_at.into()),
+                finished_at: Some(finished_at.into()),
+                wall_secs: Some(5.0),
+                model_load_secs: None,
+                npu_compile_secs: None,
+                ttft_p50_ms: None,
+                prefill_tok_s: Some(500.0),
+                decode_tok_s: Some(decode_tok_s),
+                total_input_tokens: None,
+                total_output_tokens: None,
+                total_reason_tokens: None,
+                total_requests: None,
+                total_tool_calls: None,
+                valid_tool_calls: None,
+                malformed_tool_calls: None,
+                failed_edits: None,
+                repeated_cmd_loops: None,
+                context_compactions: None,
+                peak_ram_gib: None,
+                peak_vram_gib: None,
+                peak_inf_rss_gib: None,
+                swap_delta_bytes: None,
+                energy_wh: None,
+                patch_apply_ok: None,
+                compiled: None,
+                fail_to_pass_ok: None,
+                fail_to_pass_total: None,
+                pass_to_pass_ok: None,
+                pass_to_pass_total: None,
+                unrelated_files: None,
+                passed: Some(l1_pass),
+                inf_log_start_offset: None,
+                inf_log_end_offset: None,
+                logs_compressed: false,
+                artifact_bytes: None,
+                artifact_dir: Some(
+                    st.cfg
+                        .runs_dir()
+                        .join(format!("run-{tag}-l1"))
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+                budget_policy: None,
+                charged_secs: None,
+                settings_stamp: None,
+                settings_json: None,
+            })
+            .await
+            .unwrap();
+        for (idx, &passed) in l3_passed.iter().enumerate() {
+            let task_id = format!("C0{}-task", idx + 1);
+            st.db
+                .upsert_run(ms_core::types::RunRecord {
+                    id: format!("run-{tag}-{idx}"),
+                    config_id: cfg_id.clone(),
+                    task_id,
+                    repeat_idx: 0,
+                    opencode_version: "test".into(),
+                    opencode_sha256: "test".into(),
+                    status: ms_core::types::RunStatus::Completed,
+                    started_at: Some(finished_at.into()),
+                    finished_at: Some(finished_at.into()),
+                    wall_secs: Some(10.0),
+                    model_load_secs: None,
+                    npu_compile_secs: None,
+                    ttft_p50_ms: None,
+                    prefill_tok_s: Some(500.0),
+                    decode_tok_s: Some(decode_tok_s),
+                    total_input_tokens: None,
+                    total_output_tokens: None,
+                    total_reason_tokens: None,
+                    total_requests: None,
+                    total_tool_calls: None,
+                    valid_tool_calls: None,
+                    malformed_tool_calls: None,
+                    failed_edits: None,
+                    repeated_cmd_loops: None,
+                    context_compactions: None,
+                    peak_ram_gib: None,
+                    peak_vram_gib: None,
+                    peak_inf_rss_gib: None,
+                    swap_delta_bytes: None,
+                    energy_wh: None,
+                    patch_apply_ok: None,
+                    compiled: None,
+                    fail_to_pass_ok: None,
+                    fail_to_pass_total: None,
+                    pass_to_pass_ok: None,
+                    pass_to_pass_total: None,
+                    unrelated_files: None,
+                    passed: Some(passed),
+                    inf_log_start_offset: None,
+                    inf_log_end_offset: None,
+                    logs_compressed: false,
+                    artifact_bytes: None,
+                    artifact_dir: Some(
+                        st.cfg
+                            .runs_dir()
+                            .join(format!("run-{tag}-{idx}"))
+                            .to_string_lossy()
+                            .into_owned(),
+                    ),
+                    budget_policy: None,
+                    charged_secs: None,
+                    settings_stamp: None,
+                    settings_json: None,
+                })
+                .await
+                .unwrap();
+        }
+        weight_path
+    }
+
+    async fn seed_l3_tasks(st: &Arc<DaemonState>, count: usize) {
+        let hw = st.hw_profile.read().await.clone();
+        st.db.upsert_hw_profile(hw).await.unwrap();
+        st.db
+            .upsert_task(ms_core::types::TaskRecord {
+                id: "A01-task".into(),
+                suite_name: "l1-core".into(),
+                level: ms_core::types::TaskLevel::L1,
+                category: "core".into(),
+                weight: 1,
+                timeout_secs: 300,
+                fixture_hash: "deadbeef".into(),
+                fixture_path: "/tmp".into(),
+            })
+            .await
+            .unwrap();
+        for idx in 0..count {
+            st.db
+                .upsert_task(ms_core::types::TaskRecord {
+                    id: format!("C0{}-task", idx + 1),
+                    suite_name: "l3-systems".into(),
+                    level: ms_core::types::TaskLevel::L3,
+                    category: "systems".into(),
+                    weight: 5,
+                    timeout_secs: 600,
+                    fixture_hash: "deadbeef".into(),
+                    fixture_path: "/tmp".into(),
+                })
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn reap_keeps_completed_models_within_budget_by_default() {
+        // Repro: a tied-#1 / rank-#2 L3-screened finalist (SCREENED_WAITING, refcount=0)
+        // must NOT be eagerly deleted after teardown when disk/cache has headroom,
+        // while orphaned .part files are still cleaned up.
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MsConfig {
+            data_root: dir.path().to_path_buf(),
+            runtime_dir: dir.path().join("run"),
+            ..Default::default()
+        };
+        let db = Db::open(cfg.db_path()).unwrap();
+        let hw = ms_core::types::HardwareProfile {
+            id: "hw-test".into(),
+            hostname: "localhost".into(),
+            detected_at: "2026-01-01T00:00:00Z".into(),
+            cpu_model: "test".into(),
+            cpu_cores: 8,
+            ram_bytes: 64 * GIB,
+            rapl_readable: false,
+            docker_root_dir: None,
+            docker_root_free_bytes: None,
+            docker_root_on_root_fs: false,
+            data_root_free_bytes: Some(500 * GIB),
+            devices: vec![],
+        };
+        let st = DaemonState::new(cfg, db, hw, vec![]);
+        seed_l3_tasks(&st, 2).await;
+
+        let champ = seed_scored_artifact(
+            &st,
+            "champ",
+            ms_core::types::ConfigStatus::PassedL2,
+            3,
+            &[true, true],
+            180.0,
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T01:00:00Z",
+            4096,
+            100,
+        )
+        .await;
+        let runner_up = seed_scored_artifact(
+            &st,
+            "uncensored-q8",
+            ms_core::types::ConfigStatus::PassedL2,
+            3,
+            &[true, true],
+            52.5,
+            "2026-01-01T02:00:00Z",
+            "2026-01-01T03:00:00Z",
+            4096,
+            100,
+        )
+        .await;
+
+        // Also seed an orphaned partial download nothing needs anymore.
+        let orphan_dir = st.cfg.models_cache_dir().join("art-orphan");
+        fs::create_dir_all(&orphan_dir).unwrap();
+        let orphan_part = orphan_dir.join("model.gguf.part");
+        fs::write(&orphan_part, vec![3u8; 4096]).unwrap();
+        st.db
+            .upsert_model(ms_core::types::ModelRecord {
+                id: "org/orphan".into(),
+                display_name: "orphan".into(),
+                source_spec: "org/orphan".into(),
+                priority: 50,
+                status: ms_core::types::ModelStatus::Dropped,
+                error_message: None,
+                added_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .await
+            .unwrap();
+        st.db
+            .upsert_artifact(ArtifactRecord {
+                id: "art-orphan".into(),
+                model_id: "org/orphan".into(),
+                hf_repo: "org/orphan".into(),
+                hf_commit_sha: "abc".into(),
+                filename: "model.gguf".into(),
+                shard_files: vec![],
+                quantization: "Q4_K_M".into(),
+                format: ArtifactFormat::Gguf,
+                size_bytes: 4096,
+                sha256: None,
+                local_path: None,
+                gguf_meta: None,
+                fetched_at: None,
+            })
+            .await
+            .unwrap();
+
+        let (deleted, _) = reap_unreferenced_models_with_budget(
+            &st,
+            None,
+            500 * GIB,
+            false,
+            |cache_used, free| hw::compute_storage_budget(1024 * GIB, free, cache_used, &st.cfg),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            deleted, 1,
+            "only the orphaned .part download should be reaped"
+        );
+        assert!(!orphan_part.exists(), "orphan partial should be removed");
+        assert!(champ.exists(), "champion weights must stay cached");
+        assert!(
+            runner_up.exists(),
+            "tied-#1 / rank-#2 runner-up weights must stay cached within budget"
+        );
+    }
+
+    #[tokio::test]
+    async fn reap_trims_over_budget_incrementally_preserving_pinned() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MsConfig {
+            data_root: dir.path().to_path_buf(),
+            runtime_dir: dir.path().join("run"),
+            keep_top_n_models: 1,
+            stage2_top_k: 1,
+            stage2_leader_margin: 0.05,
+            stage3_repeats: 3,
+            ..Default::default()
+        };
+        let db = Db::open(cfg.db_path()).unwrap();
+        let hw = ms_core::types::HardwareProfile {
+            id: "hw-test".into(),
+            hostname: "localhost".into(),
+            detected_at: "2026-01-01T00:00:00Z".into(),
+            cpu_model: "test".into(),
+            cpu_cores: 8,
+            ram_bytes: 64 * GIB,
+            rapl_readable: false,
+            docker_root_dir: None,
+            docker_root_free_bytes: None,
+            docker_root_on_root_fs: false,
+            data_root_free_bytes: Some(500 * GIB),
+            devices: vec![],
+        };
+        let st = DaemonState::new(cfg, db, hw, vec![]);
+        seed_l3_tasks(&st, 2).await;
+
+        let sz = 16_384;
+        let champ = seed_scored_artifact(
+            &st,
+            "champ",
+            ms_core::types::ConfigStatus::Completed,
+            4,
+            &[true, true],
+            200.0,
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T01:00:00Z",
+            sz,
+            100,
+        )
+        .await;
+        let mid = seed_scored_artifact(
+            &st,
+            "mid-qual",
+            ms_core::types::ConfigStatus::Completed,
+            3,
+            &[true, false],
+            100.0,
+            "2026-01-01T02:00:00Z",
+            "2026-01-01T03:00:00Z",
+            sz,
+            100,
+        )
+        .await;
+        let disq_old = seed_scored_artifact(
+            &st,
+            "disq-old",
+            ms_core::types::ConfigStatus::Disqualified,
+            1,
+            &[false, false],
+            80.0,
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:30:00Z",
+            sz,
+            100,
+        )
+        .await;
+        let disq_new = seed_scored_artifact(
+            &st,
+            "disq-new",
+            ms_core::types::ConfigStatus::Disqualified,
+            1,
+            &[false, false],
+            80.0,
+            "2026-01-01T04:00:00Z",
+            "2026-01-01T04:30:00Z",
+            sz,
+            100,
+        )
+        .await;
+
+        // Total on disk = 4 * sz (4 * 16 KiB = 64 KiB, allocated blocks on disk <= 4 * block_size).
+        // Set max_cache_bytes to exactly 3 * one_dir_size so ONLY the single oldest disqualified
+        // model needs to be trimmed, leaving disq_new, mid_qual, and champ intact!
+        let one_size = dir_size_bytes(&st.cfg.models_cache_dir().join("art-champ"));
+        let (deleted, _) =
+            reap_unreferenced_models_with_budget(&st, None, 100 * one_size, false, |_, _| {
+                hw::StorageBudget {
+                    min_free_bytes: 10 * one_size,
+                    max_cache_bytes: 3 * one_size,
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            deleted, 1,
+            "should trim only 1 artifact to get back within budget"
+        );
+        assert!(
+            !disq_old.exists(),
+            "oldest disqualified model should be trimmed first (LRU)"
+        );
+        assert!(
+            disq_new.exists(),
+            "newer disqualified model stays once under budget"
+        );
+        assert!(mid.exists(), "qualified model stays once under budget");
+        assert!(champ.exists(), "pinned champion stays");
+
+        // Now shrink max_cache_bytes below champ's size while free_disk stays >= min_free_bytes:
+        // non-pinned models are trimmed, but pinned champion is STILL preserved.
+        let (deleted2, _) =
+            reap_unreferenced_models_with_budget(&st, None, 100 * one_size, false, |_, _| {
+                hw::StorageBudget {
+                    min_free_bytes: 10 * one_size,
+                    max_cache_bytes: 0,
+                }
+            })
+            .await
+            .unwrap();
+        assert_eq!(deleted2, 2);
+        assert!(!disq_new.exists());
+        assert!(!mid.exists());
+        assert!(
+            champ.exists(),
+            "pinned champion must not be evicted merely for max_cache_bytes during background reap"
+        );
+    }
+
+    #[tokio::test]
+    async fn budget_eviction_is_incremental_and_priority_lru_ordered() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MsConfig {
+            data_root: dir.path().to_path_buf(),
+            runtime_dir: dir.path().join("run"),
+            keep_top_n_models: 2,
+            stage2_top_k: 2,
+            stage2_leader_margin: 0.05,
+            stage3_repeats: 3,
+            ..Default::default()
+        };
+        let db = Db::open(cfg.db_path()).unwrap();
+        let hw = ms_core::types::HardwareProfile {
+            id: "hw-test".into(),
+            hostname: "localhost".into(),
+            detected_at: "2026-01-01T00:00:00Z".into(),
+            cpu_model: "test".into(),
+            cpu_cores: 8,
+            ram_bytes: 64 * GIB,
+            rapl_readable: false,
+            docker_root_dir: None,
+            docker_root_free_bytes: None,
+            docker_root_on_root_fs: false,
+            data_root_free_bytes: Some(500 * GIB),
+            devices: vec![],
+        };
+        let st = DaemonState::new(cfg, db, hw, vec![]);
+        seed_l3_tasks(&st, 2).await;
+
+        let sz = 16_384;
+        // Tier 3 (PinnedUnreferenced): rank #1 (champ) and rank #2 (runner)
+        let champ = seed_scored_artifact(
+            &st,
+            "champ",
+            ms_core::types::ConfigStatus::Completed,
+            4,
+            &[true, true],
+            200.0,
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T01:00:00Z",
+            sz,
+            100,
+        )
+        .await;
+        let runner = seed_scored_artifact(
+            &st,
+            "runner",
+            ms_core::types::ConfigStatus::PassedL2,
+            3,
+            &[true, true],
+            120.0,
+            "2026-01-01T01:00:00Z",
+            "2026-01-01T02:00:00Z",
+            sz,
+            100,
+        )
+        .await;
+        // Tier 2 (UnreferencedQualified): higher score vs lower score
+        let qual_hi = seed_scored_artifact(
+            &st,
+            "qual-hi",
+            ms_core::types::ConfigStatus::Completed,
+            3,
+            &[true, false],
+            100.0,
+            "2026-01-01T02:00:00Z",
+            "2026-01-01T03:00:00Z",
+            sz,
+            100,
+        )
+        .await;
+        let qual_lo = seed_scored_artifact(
+            &st,
+            "qual-lo",
+            ms_core::types::ConfigStatus::Completed,
+            3,
+            &[false, false],
+            90.0,
+            "2026-01-01T03:00:00Z",
+            "2026-01-01T04:00:00Z",
+            sz,
+            100,
+        )
+        .await;
+        // Tier 1 (UnreferencedLowValue): disqualified
+        let disq = seed_scored_artifact(
+            &st,
+            "disq",
+            ms_core::types::ConfigStatus::Disqualified,
+            1,
+            &[false, false],
+            80.0,
+            "2026-01-01T04:00:00Z",
+            "2026-01-01T05:00:00Z",
+            sz,
+            100,
+        )
+        .await;
+        // Tier 4 (InactiveReferenced): queued low-priority vs high-priority
+        let queued_lo = seed_scored_artifact(
+            &st,
+            "queued-lo",
+            ms_core::types::ConfigStatus::Queued,
+            1,
+            &[],
+            0.0,
+            "2026-01-01T05:00:00Z",
+            "2026-01-01T05:00:00Z",
+            sz,
+            50,
+        )
+        .await;
+        let queued_hi = seed_scored_artifact(
+            &st,
+            "queued-hi",
+            ms_core::types::ConfigStatus::Queued,
+            1,
+            &[],
+            0.0,
+            "2026-01-01T06:00:00Z",
+            "2026-01-01T06:00:00Z",
+            sz,
+            400,
+        )
+        .await;
+        // In-flight download artifact: must NEVER be evicted even in Foreground mode!
+        let inflight = seed_scored_artifact(
+            &st,
+            "inflight",
+            ms_core::types::ConfigStatus::Disqualified,
+            1,
+            &[false, false],
+            10.0,
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T00:00:00Z",
+            sz,
+            10,
+        )
+        .await;
+        st.in_flight_downloads
+            .lock()
+            .await
+            .insert("art-inflight".into(), Arc::new(tokio::sync::Notify::new()));
+
+        let one = dir_size_bytes(&st.cfg.models_cache_dir().join("art-champ"));
+        // Currently 8 artifacts on disk = 8 * one.
+        // 1. Need room for 1 * one with max_cache = 7 * one -> must evict ONLY 2 artifacts:
+        //    `disq` (Tier 1) + `qual_lo` (lowest-scoring Tier 2). `qual_hi` stays!
+        evict_for_download_with_budget(
+            &st,
+            one,
+            None,
+            DownloadMode::Prefetch,
+            100 * one,
+            false,
+            |_, _| hw::StorageBudget {
+                min_free_bytes: 10 * one,
+                max_cache_bytes: 7 * one,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!disq.exists(), "Tier 1 disqualified evicted first");
+        assert!(!qual_lo.exists(), "lowest-scoring Tier 2 evicted second");
+        assert!(
+            qual_hi.exists(),
+            "higher-scoring Tier 2 preserved once budget met"
+        );
+        assert!(
+            champ.exists()
+                && runner.exists()
+                && queued_lo.exists()
+                && queued_hi.exists()
+                && inflight.exists()
+        );
+
+        // 2a. Prefetch needs room for 3 * one with max_cache = 6 * one (currently 6 * one on disk):
+        //     only `qual_hi` (1 * one) is below Tier 3, so even evicting it wouldn't fit. Prefetch
+        //     must defer WITHOUT deleting `qual_hi`, pinned finalists, or queued models!
+        let prefetch_err = evict_for_download_with_budget(
+            &st,
+            3 * one,
+            None,
+            DownloadMode::Prefetch,
+            100 * one,
+            false,
+            |_, _| hw::StorageBudget {
+                min_free_bytes: 10 * one,
+                max_cache_bytes: 6 * one,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(prefetch_err.to_string().starts_with("prefetch deferred"));
+        assert!(
+            qual_hi.exists(),
+            "deferring Prefetch must not needlessly evict cached models when it still cannot fit"
+        );
+        assert!(
+            runner.exists(),
+            "Prefetch must never evict pinned rank #2 finalist"
+        );
+        assert!(
+            champ.exists(),
+            "Prefetch must never evict pinned rank #1 champion"
+        );
+        assert!(queued_lo.exists() && queued_hi.exists() && inflight.exists());
+
+        // 2b. Prefetch that CAN fit by evicting `qual_hi` (1 * one needed, max_cache = 6 * one):
+        //     evicts `qual_hi` and succeeds while leaving pinned finalists untouched.
+        evict_for_download_with_budget(
+            &st,
+            one,
+            None,
+            DownloadMode::Prefetch,
+            100 * one,
+            false,
+            |_, _| hw::StorageBudget {
+                min_free_bytes: 10 * one,
+                max_cache_bytes: 6 * one,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !qual_hi.exists(),
+            "Prefetch evicts non-pinned Tier 2 when that suffices"
+        );
+        assert!(
+            runner.exists()
+                && champ.exists()
+                && queued_lo.exists()
+                && queued_hi.exists()
+                && inflight.exists()
+        );
+
+        // 3a. Foreground download needs 1 * one with max_cache = 5 * one (currently 5 * one on disk):
+        //     must evict ONLY rank #2 (`runner`) and keep rank #1 (`champ`)!
+        evict_for_download_with_budget(
+            &st,
+            one,
+            None,
+            DownloadMode::Foreground,
+            100 * one,
+            false,
+            |_, _| hw::StorageBudget {
+                min_free_bytes: 10 * one,
+                max_cache_bytes: 5 * one,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!runner.exists(), "Foreground evicts rank #2 before rank #1");
+        assert!(
+            champ.exists(),
+            "rank #1 champion must survive when evicting rank #2 suffices"
+        );
+        assert!(queued_lo.exists() && queued_hi.exists() && inflight.exists());
+
+        // 3b. Foreground download needs 1 * one with max_cache = 4 * one (currently 4 * one on disk):
+        //     now evicts rank #1 (`champ`) while leaving Tier 4 queued and `inflight` untouched!
+        evict_for_download_with_budget(
+            &st,
+            one,
+            None,
+            DownloadMode::Foreground,
+            100 * one,
+            false,
+            |_, _| hw::StorageBudget {
+                min_free_bytes: 10 * one,
+                max_cache_bytes: 4 * one,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!champ.exists(), "Foreground evicts rank #1 after rank #2");
+        assert!(
+            queued_lo.exists() && queued_hi.exists(),
+            "Tier 4 queued untouched once budget met"
+        );
+        assert!(
+            inflight.exists(),
+            "in-flight download must never be evicted"
+        );
+
+        // 4. Foreground needs 1 * one with max_cache = 3 * one (currently 3 * one: queued_lo, queued_hi, inflight):
+        //    must evict lowest-priority queued (`queued_lo`, prio 50) and preserve `queued_hi` (prio 400)!
+        evict_for_download_with_budget(
+            &st,
+            one,
+            None,
+            DownloadMode::Foreground,
+            100 * one,
+            false,
+            |_, _| hw::StorageBudget {
+                min_free_bytes: 10 * one,
+                max_cache_bytes: 3 * one,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !queued_lo.exists(),
+            "lowest-priority queued model evicted first"
+        );
+        assert!(queued_hi.exists(), "higher-priority queued model preserved");
+        assert!(inflight.exists(), "in-flight download still protected");
+
+        // 5a. Foreground download that cannot fit even after evicting everything fails with
+        //     `skipped:insufficient_disk` WITHOUT wiping remaining cached models (`queued_hi`).
+        let disk_err = evict_for_download_with_budget(
+            &st,
+            20 * one,
+            None,
+            DownloadMode::Foreground,
+            25 * one,
+            false,
+            |_, _| hw::StorageBudget {
+                min_free_bytes: 10 * one,
+                max_cache_bytes: 5 * one,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            disk_err
+                .to_string()
+                .starts_with("skipped:insufficient_disk")
+        );
+        assert!(
+            queued_hi.exists(),
+            "impossible foreground download must not trash cached models before failing"
+        );
+        assert!(inflight.exists());
+
+        // 5b. Single model larger than max_cache_bytes succeeds when free_disk - next >= min_free_bytes.
+        evict_for_download_with_budget(
+            &st,
+            20 * one,
+            None,
+            DownloadMode::Foreground,
+            50 * one,
+            false,
+            |_, _| hw::StorageBudget {
+                min_free_bytes: 10 * one,
+                max_cache_bytes: 5 * one,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !queued_hi.exists(),
+            "all evictable artifacts cleared for oversized foreground model"
+        );
+        assert!(
+            inflight.exists(),
+            "in-flight download still protected even for oversized model"
+        );
+    }
+
+    #[tokio::test]
+    async fn reap_pins_finalists_and_pareto_when_delete_on_complete_enabled() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MsConfig {
+            data_root: dir.path().to_path_buf(),
+            runtime_dir: dir.path().join("run"),
+            delete_models_on_complete: true,
+            keep_top_n_models: 1,
+            stage2_top_k: 3,
+            stage2_leader_margin: 0.15,
+            stage3_repeats: 3,
+            ..Default::default()
+        };
+        let db = Db::open(cfg.db_path()).unwrap();
+        let hw = ms_core::types::HardwareProfile {
+            id: "hw-test".into(),
+            hostname: "localhost".into(),
+            detected_at: "2026-01-01T00:00:00Z".into(),
+            cpu_model: "test".into(),
+            cpu_cores: 8,
+            ram_bytes: 64 * GIB,
+            rapl_readable: false,
+            docker_root_dir: None,
+            docker_root_free_bytes: None,
+            docker_root_on_root_fs: false,
+            data_root_free_bytes: Some(500 * GIB),
+            devices: vec![],
+        };
+        let st = DaemonState::new(cfg, db, hw, vec![]);
+        seed_l3_tasks(&st, 2).await;
+
+        let champ = seed_scored_artifact(
+            &st,
+            "champ",
+            ms_core::types::ConfigStatus::PassedL2,
+            3,
+            &[true, true],
+            150.0,
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T01:00:00Z",
+            4096,
+            100,
+        )
+        .await;
+        let finalist2 = seed_scored_artifact(
+            &st,
+            "finalist2",
+            ms_core::types::ConfigStatus::PassedL2,
+            3,
+            &[true, true],
+            60.0,
+            "2026-01-01T02:00:00Z",
+            "2026-01-01T03:00:00Z",
+            4096,
+            100,
+        )
+        .await;
+        // Faster than champ on decode speed -> Pareto frontier even though lower accuracy.
+        let pareto = seed_scored_artifact(
+            &st,
+            "pareto-fast",
+            ms_core::types::ConfigStatus::Completed,
+            3,
+            &[true, false],
+            300.0,
+            "2026-01-01T04:00:00Z",
+            "2026-01-01T05:00:00Z",
+            4096,
+            100,
+        )
+        .await;
+        let non_finalist = seed_scored_artifact(
+            &st,
+            "low-score",
+            ms_core::types::ConfigStatus::Completed,
+            3,
+            &[false, false],
+            40.0,
+            "2026-01-01T06:00:00Z",
+            "2026-01-01T07:00:00Z",
+            4096,
+            100,
+        )
+        .await;
+
+        let (deleted, _) = reap_unreferenced_models(&st, None).await.unwrap();
+        assert_eq!(
+            deleted, 1,
+            "only non-finalist non-pareto model should be deleted"
+        );
+        assert!(champ.exists(), "rank #1 champion must be pinned");
+        assert!(
+            finalist2.exists(),
+            "Stage-3 waiting finalist #2 must be pinned"
+        );
+        assert!(pareto.exists(), "Pareto-frontier model must be pinned");
+        assert!(
+            !non_finalist.exists(),
+            "non-finalist low-score model should be reaped"
+        );
+    }
+
+    #[tokio::test]
+    async fn explicit_gc_reclaims_unreferenced_non_pinned_with_default_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = MsConfig {
+            data_root: dir.path().to_path_buf(),
+            runtime_dir: dir.path().join("run"),
+            ..Default::default()
+        };
+        let db = Db::open(cfg.db_path()).unwrap();
+        let hw = ms_core::types::HardwareProfile {
+            id: "hw-test".into(),
+            hostname: "localhost".into(),
+            detected_at: "2026-01-01T00:00:00Z".into(),
+            cpu_model: "test".into(),
+            cpu_cores: 8,
+            ram_bytes: 64 * GIB,
+            rapl_readable: false,
+            docker_root_dir: None,
+            docker_root_free_bytes: None,
+            docker_root_on_root_fs: false,
+            data_root_free_bytes: Some(500 * GIB),
+            devices: vec![],
+        };
+        let st = DaemonState::new(cfg, db, hw, vec![]);
+        seed_l3_tasks(&st, 2).await;
+
+        let champ = seed_scored_artifact(
+            &st,
+            "champ",
+            ms_core::types::ConfigStatus::Completed,
+            4,
+            &[true, true],
+            150.0,
+            "2026-01-01T00:00:00Z",
+            "2026-01-01T01:00:00Z",
+            4096,
+            100,
+        )
+        .await;
+        let loser = seed_scored_artifact(
+            &st,
+            "loser",
+            ms_core::types::ConfigStatus::Disqualified,
+            1,
+            &[false, false],
+            40.0,
+            "2026-01-01T02:00:00Z",
+            "2026-01-01T03:00:00Z",
+            4096,
+            100,
+        )
+        .await;
+        let active = seed_scored_artifact(
+            &st,
+            "active-now",
+            ms_core::types::ConfigStatus::Completed,
+            3,
+            &[false, false],
+            30.0,
+            "2026-01-01T04:00:00Z",
+            "2026-01-01T05:00:00Z",
+            4096,
+            100,
+        )
+        .await;
+        *st.active_artifact_id.write().await = Some("art-active-now".into());
+
+        // `msc gc --models`: reclaims unreferenced non-pinned (loser), keeps pinned (champ) and active.
+        let resp = run_gc(
+            &st,
+            &GcRequest {
+                models: true,
+                force_all_models: false,
+                runs_older_than_days: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.deleted_models, 1);
+        assert!(!loser.exists());
+        assert!(champ.exists());
+        assert!(active.exists());
+
+        // `msc gc --force-all-models`: deletes pinned unreferenced (champ), still protects active!
+        let resp_force = run_gc(
+            &st,
+            &GcRequest {
+                models: true,
+                force_all_models: true,
+                runs_older_than_days: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp_force.deleted_models, 1);
+        assert!(!champ.exists());
+        assert!(
+            active.exists(),
+            "force_all_models must never delete active_artifact_id"
+        );
     }
 }

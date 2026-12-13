@@ -67,7 +67,7 @@ pub struct MsConfig {
     pub allow_root_fs: bool,
 
     // Storage caps & automatic disk hygiene
-    /// Maximum model cache size in GiB (`0` = adaptive: min(50% of headroom above reserve, 200 GiB)).
+    /// Maximum model cache size in GiB (`0` = adaptive: 50% of headroom above the free-disk reserve).
     pub max_model_cache_gb: u64,
     /// Minimum free disk reserve in GiB (combined with `min_free_disk_pct` via max(), floor 15 GiB).
     pub min_free_disk_gb: u64,
@@ -87,7 +87,12 @@ pub struct MsConfig {
     pub max_runs_storage_gb: u64,
     pub min_docker_free_gb: u64,
     pub max_log_bytes: u64,
+    /// Eagerly delete unreferenced non-pinned weights immediately when a model completes
+    /// (`false` by default: keep completed weights cached up to the storage budget and evict
+    /// incrementally by priority/LRU only when space is needed).
     pub delete_models_on_complete: bool,
+    /// Number of top-ranked qualified models to pin in cache (alongside Pareto-frontier models
+    /// and Stage-3 waiting finalists when `> 0`; `0` disables pinning).
     pub keep_top_n_models: usize,
 
     // Qualification defaults
@@ -168,8 +173,8 @@ impl Default for MsConfig {
             max_runs_storage_gb: 10,
             min_docker_free_gb: 3,
             max_log_bytes: 64 * 1024 * 1024,
-            delete_models_on_complete: true,
-            keep_top_n_models: 1,
+            delete_models_on_complete: false,
+            keep_top_n_models: 3,
 
             default_quants: vec!["Q4_K_M".to_string(), "Q8_0".to_string()],
             // Always maximize coding context window: 0 = uncapped (target full native context
