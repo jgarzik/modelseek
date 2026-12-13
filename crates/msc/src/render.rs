@@ -9,6 +9,41 @@ use serde::Serialize;
 
 const GIB: f64 = (1024 * 1024 * 1024) as f64;
 
+/// Write `s` to `w`, returning `false` if the downstream reader closed the pipe (`BrokenPipe`).
+fn write_text_to(w: &mut impl std::io::Write, s: &str) -> bool {
+    match w.write_all(s.as_bytes()) {
+        Ok(()) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => false,
+        Err(_) => false,
+    }
+}
+
+/// Write `s` to stdout without panicking if stdout is a closed pipe (e.g. `msc inspect ... | head`).
+/// Keeps Rust's `SIGPIPE = SIG_IGN` intact so a closed stderr pipe cannot kill daemon restarts.
+pub fn write_stdout(s: &str) -> bool {
+    let mut out = std::io::stdout().lock();
+    write_text_to(&mut out, s)
+}
+
+/// Write `s` followed by a newline to stdout, returning `false` on a closed pipe.
+pub fn writeln_stdout(s: &str) -> bool {
+    let mut out = std::io::stdout().lock();
+    write_text_to(&mut out, s) && write_text_to(&mut out, "\n")
+}
+
+macro_rules! outln {
+    () => {{
+        if !$crate::render::writeln_stdout("") {
+            return;
+        }
+    }};
+    ($($arg:tt)*) => {{
+        if !$crate::render::writeln_stdout(&format!($($arg)*)) {
+            return;
+        }
+    }};
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct WinnerSummary {
     pub champion: ConfigScore,
@@ -25,21 +60,25 @@ pub fn print_hw(resp: &HwResponse) {
         .data_root_free_bytes
         .map(|b| format!("{:.0} GiB free", b as f64 / GIB))
         .unwrap_or_else(|| "unknown".into());
-    println!(
+    outln!(
         "Host: {} | CPU: {} ({}c) | RAM: {:.0} GiB | Data: {}",
-        p.hostname, p.cpu_model, p.cpu_cores, ram_gib, data_free
+        p.hostname,
+        p.cpu_model,
+        p.cpu_cores,
+        ram_gib,
+        data_free
     );
     if let Some(ref droot) = p.docker_root_dir {
         let dfree = p
             .docker_root_free_bytes
             .map(|b| format!("{:.1} GiB free", b as f64 / GIB))
             .unwrap_or_else(|| "unknown".into());
-        println!("DockerRootDir: {droot} ({dfree})");
+        outln!("DockerRootDir: {droot} ({dfree})");
     }
     for w in &resp.warnings {
-        println!("WARNING: {w}");
+        outln!("WARNING: {w}");
     }
-    println!("Targets:");
+    outln!("Targets:");
     for d in &p.devices {
         let status = if d.available {
             format!("ready: {}", d.backends.join(", "))
@@ -47,7 +86,7 @@ pub fn print_hw(resp: &HwResponse) {
             d.note.clone().unwrap_or_else(|| "unavailable".into())
         };
         let mem_gib = d.memory_bytes as f64 / GIB;
-        println!(
+        outln!(
             "  {:<12} {:<42} ({:>5.1} GiB) [{}]",
             d.target.as_str(),
             d.name,
@@ -133,7 +172,7 @@ pub fn format_phase(phase: &ActivePhase) -> String {
 pub fn print_status(st: &StatusResponse, winner: Option<&WinnerSummary>) {
     if st.daemon_running {
         if let Some(ref snap) = st.snapshot {
-            println!(
+            outln!(
                 "daemon: running (pid={}) | phase: {}",
                 snap.daemon_pid,
                 format_phase(&snap.phase)
@@ -150,7 +189,7 @@ pub fn print_status(st: &StatusResponse, winner: Option<&WinnerSummary>) {
                 } else {
                     0.0
                 };
-                println!(
+                outln!(
                     "prefetch: {} {:.1}% ({:.2}/{:.2} GiB @ {:.1} MiB/s)",
                     pf.filename,
                     pct,
@@ -161,10 +200,10 @@ pub fn print_status(st: &StatusResponse, winner: Option<&WinnerSummary>) {
             }
         }
     } else {
-        println!("daemon: stopped (idle)");
+        outln!("daemon: stopped (idle)");
     }
     let q = &st.queue;
-    println!(
+    outln!(
         "queue: resolving={} queued={} active={} completed={} disqualified={} pruned={} skipped={} | runs_done={}",
         q.resolving_models,
         q.queued_configs,
@@ -176,13 +215,13 @@ pub fn print_status(st: &StatusResponse, winner: Option<&WinnerSummary>) {
         q.total_runs_completed
     );
     if q.disabled_device_configs > 0 {
-        println!(
+        outln!(
             "       {} more on disabled devices (enabled_devices; not run or downloaded)",
             q.disabled_device_configs
         );
     }
     if let Some(ref c) = st.champion {
-        println!(
+        outln!(
             "champion: {} {} {} | id={} | ctx={}K | w-score={:.1}% | dec={:.1} t/s | pts/hr={:.1}",
             c.display_name,
             c.quantization,
@@ -209,15 +248,15 @@ pub fn print_status(st: &StatusResponse, winner: Option<&WinnerSummary>) {
                         )
                     })
                     .collect();
-                println!("pareto: {}", others.join(" | "));
+                outln!("pareto: {}", others.join(" | "));
             }
             let queue_drained =
                 q.resolving_models == 0 && q.queued_configs == 0 && q.active_configs == 0;
             if queue_drained {
                 if let Some(ref p) = w.cached_path {
-                    println!("cached: {p}");
+                    outln!("cached: {p}");
                 }
-                println!("next: run `msc export > Dockerfile` to serve the winning model");
+                outln!("next: run `msc export > Dockerfile` to serve the winning model");
             }
         }
     }
@@ -225,7 +264,7 @@ pub fn print_status(st: &StatusResponse, winner: Option<&WinnerSummary>) {
 
 pub fn print_winner(w: &WinnerSummary, format: &str) {
     if format == "json" {
-        println!("{}", serde_json::to_string_pretty(w).unwrap_or_default());
+        outln!("{}", serde_json::to_string_pretty(w).unwrap_or_default());
         return;
     }
     let c = &w.champion;
@@ -241,15 +280,15 @@ pub fn print_winner(w: &WinnerSummary, format: &str) {
     if c.l3_attempted > 0 {
         stages.push(format!("L3 {}/{}", c.l3_passed, c.l3_total));
     }
-    println!(
+    outln!(
         "Winner (#1 ★): {} {} @ {} ({}K ctx)",
         c.display_name,
         c.quantization,
         c.device,
         c.context_size / 1024
     );
-    println!("  config: {}", c.config_id);
-    println!(
+    outln!("  config: {}", c.config_id);
+    outln!(
         "  score:  {:.1}%{} W-Score ({}) | dec {:.1} t/s | pre {:.0} t/s | {:.1} pts/hr | {}",
         c.weighted_score_norm * 100.0,
         if c.in_progress { "*" } else { "" },
@@ -261,18 +300,18 @@ pub fn print_winner(w: &WinnerSummary, format: &str) {
     );
     if let (Some(repo), Some(file)) = (&w.hf_repo, &w.filename) {
         if repo == "local" {
-            println!("  source: local ({file})");
+            outln!("  source: local ({file})");
         } else {
-            println!("  source: {repo} ({file})");
+            outln!("  source: {repo} ({file})");
         }
     }
     if let Some(ref path) = w.cached_path {
-        println!("  cached: {path}");
+        outln!("  cached: {path}");
     }
     if !w.pareto_other.is_empty() {
-        println!("Pareto frontier (also optimal):");
+        outln!("Pareto frontier (also optimal):");
         for p in &w.pareto_other {
-            println!(
+            outln!(
                 "  ★ {} {} @ {} ({}K ctx) | {:.1}% | {:.1} t/s | id={}",
                 p.display_name,
                 p.quantization,
@@ -284,22 +323,23 @@ pub fn print_winner(w: &WinnerSummary, format: &str) {
             );
         }
     }
-    println!("Next:");
-    println!("  msc export > Dockerfile                  # export #1 winner");
+    outln!("Next:");
+    outln!("  msc export > Dockerfile                  # export #1 winner");
     if let Some(alt) = w.pareto_other.first() {
-        println!(
+        outln!(
             "  msc export {} > Dockerfile   # export Pareto alt ({})",
-            alt.config_id, alt.display_name
+            alt.config_id,
+            alt.display_name
         );
     }
 }
 
 pub fn print_completion_banner(winner: Option<&WinnerSummary>) {
-    println!();
-    println!("=== Qualification Complete ===");
+    outln!();
+    outln!("=== Qualification Complete ===");
     match winner {
         Some(w) => print_winner(w, "text"),
-        None => println!(
+        None => outln!(
             "All queued work finished, but no configurations passed the L1 gate. Run `msc leaderboard` to inspect results."
         ),
     }
@@ -307,11 +347,11 @@ pub fn print_completion_banner(winner: Option<&WinnerSummary>) {
 
 pub fn print_queue(q: &QueueResponse, show_all: bool) {
     if q.models.is_empty() && q.configs.is_empty() {
-        println!("Queue is empty.");
+        outln!("Queue is empty.");
         return;
     }
     if !q.models.is_empty() {
-        println!("Models:");
+        outln!("Models:");
         for m in &q.models {
             if !show_all && matches!(m.status, ms_core::ModelStatus::Dropped) {
                 continue;
@@ -321,7 +361,7 @@ pub fn print_queue(q: &QueueResponse, show_all: bool) {
                 .as_deref()
                 .map(|e| format!(" | err={e}"))
                 .unwrap_or_default();
-            println!(
+            outln!(
                 "  {:<42} prio={:<4} status={}{}",
                 m.id,
                 m.priority,
@@ -356,25 +396,25 @@ pub fn print_queue(q: &QueueResponse, show_all: bool) {
         ]);
     }
     if rows > 0 {
-        println!("{t}");
+        outln!("{t}");
     } else {
-        println!("No active/queued configs (pass --all to see completed/skipped/disqualified).");
+        outln!("No active/queued configs (pass --all to see completed/skipped/disqualified).");
     }
 }
 
 pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool) {
     match format {
         "json" => {
-            println!("{}", serde_json::to_string_pretty(lb).unwrap_or_default());
+            outln!("{}", serde_json::to_string_pretty(lb).unwrap_or_default());
             return;
         }
         "csv" => {
-            println!(
+            outln!(
                 "rank,pareto,config_id,model,quant,device,ctx,l1,l2,l3,w_score_pct,decode_tok_s,prefill_tok_s,pts_per_hr,mem_gib,qualified"
             );
             for (idx, s) in lb.qualified.iter().enumerate() {
                 let mem = s.peak_vram_gib.or(s.peak_ram_gib).unwrap_or(0.0);
-                println!(
+                outln!(
                     "{},{},{},{},{},{},{},{}/{},{}/{},{}/{},{:.2},{:.2},{:.1},{:.2},{:.2},true",
                     idx + 1,
                     s.is_pareto,
@@ -398,7 +438,7 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool)
             }
             for s in &lb.disqualified {
                 let mem = s.peak_vram_gib.or(s.peak_ram_gib).unwrap_or(0.0);
-                println!(
+                outln!(
                     "-,false,{},{},{},{},{},{}/{},{}/{},{}/{},{:.2},{:.2},{:.1},{:.2},{:.2},false",
                     s.config_id,
                     s.display_name,
@@ -421,10 +461,10 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool)
             return;
         }
         "md" | "markdown" => {
-            println!(
+            outln!(
                 "| RANK | PARETO | CONFIG | CTX | L1 | L2 | L3 | W-SCORE | DEC t/s | PRE t/s | PTS/HR | MEM |"
             );
-            println!(
+            outln!(
                 "| ---: | :---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
             );
             for (idx, s) in lb.qualified.iter().enumerate() {
@@ -434,7 +474,7 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool)
                     .or(s.peak_ram_gib)
                     .map(|v| format!("{v:.1} GiB"))
                     .unwrap_or_else(|| "-".into());
-                println!(
+                outln!(
                     "| {} | {} | {} {} {} | {}K | {}/{} | {} | {} | {:.1}%{} | {:.1} | {:.0} | {:.1} | {} |",
                     idx + 1,
                     star,
@@ -468,7 +508,7 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool)
     }
 
     if lb.qualified.is_empty() && lb.disqualified.is_empty() {
-        println!("No scored runs yet.");
+        outln!("No scored runs yet.");
         return;
     }
     let mut t = Table::new();
@@ -519,11 +559,11 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool)
         ]);
         t.add_row(row);
     }
-    println!("{t}");
+    outln!("{t}");
     if !lb.disqualified.is_empty() {
-        println!("--- DISQUALIFIED (Failed L1 Gate) ---");
+        outln!("--- DISQUALIFIED (Failed L1 Gate) ---");
         for s in &lb.disqualified {
-            println!(
+            outln!(
                 "  - {} {} {} | L1 {}/{} | dec {:.1} t/s | {}",
                 s.display_name,
                 s.quantization,
@@ -539,7 +579,7 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool)
 
 pub fn print_runs(runs: &[RunRecord]) {
     if runs.is_empty() {
-        println!("No runs found.");
+        outln!("No runs found.");
         return;
     }
     let mut t = Table::new();
@@ -573,11 +613,11 @@ pub fn print_runs(runs: &[RunRecord]) {
             tools,
         ]);
     }
-    println!("{t}");
+    outln!("{t}");
 }
 
 pub fn print_inspect(resp: &InspectRunResponse) {
-    print!("{}", format_inspect(resp));
+    let _ = write_stdout(&format_inspect(resp));
 }
 
 pub fn format_inspect(resp: &InspectRunResponse) -> String {
@@ -739,13 +779,14 @@ pub fn format_inspect(resp: &InspectRunResponse) -> String {
 
 pub fn print_quant_cliff(resp: &QuantCliffResponse) {
     if resp.reports.is_empty() {
-        println!("No matching quantization runs found.");
+        outln!("No matching quantization runs found.");
         return;
     }
     for rep in &resp.reports {
-        println!(
+        outln!(
             "\n=== Quantization Cliff: {} @ {} ===",
-            rep.model_id, rep.device
+            rep.model_id,
+            rep.device
         );
         let mut t = Table::new();
         t.load_preset(UTF8_FULL_CONDENSED);
@@ -781,15 +822,20 @@ pub fn print_quant_cliff(resp: &QuantCliffResponse) {
                 r.cliff_flag.clone().unwrap_or_default(),
             ]);
         }
-        println!("{t}");
+        outln!("{t}");
     }
 }
 
-pub fn print_log_event(ev: &LogEvent, raw: bool) {
+pub fn print_log_event(ev: &LogEvent, raw: bool) -> bool {
     if raw {
-        println!("{}", serde_json::to_string(ev).unwrap_or_default());
+        writeln_stdout(&serde_json::to_string(ev).unwrap_or_default())
     } else {
-        println!("[{:>5} {:<9}] {}", ev.seq, ev.stream.as_str(), ev.text);
+        writeln_stdout(&format!(
+            "[{:>5} {:<9}] {}",
+            ev.seq,
+            ev.stream.as_str(),
+            ev.text
+        ))
     }
 }
 
@@ -1237,5 +1283,25 @@ mod tests {
             "{clean_rendered}"
         );
         assert!(!clean_rendered.contains("NOTE"), "{clean_rendered}");
+    }
+
+    #[test]
+    fn stdout_helpers_stop_cleanly_on_broken_pipe() {
+        struct ClosedPipe;
+        impl std::io::Write for ClosedPipe {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(!write_text_to(&mut ClosedPipe, "hello\n"));
+        let mut buf = Vec::new();
+        assert!(write_text_to(&mut buf, "hello\n"));
+        assert_eq!(buf, b"hello\n");
     }
 }

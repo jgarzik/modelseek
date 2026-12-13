@@ -1209,11 +1209,11 @@ async fn main() -> Result<()> {
                         uri.push_str(&format!("?tail={n}"));
                     }
                     let val: serde_json::Value = client.get_json(&uri).await?;
-                    println!("{}", val["log"].as_str().unwrap_or(""));
+                    render::writeln_stdout(val["log"].as_str().unwrap_or(""));
                 } else {
                     let log_path = cfg.configs_dir().join(&cid).join("inference.log");
                     let text = read_text_plain_or_zst(&log_path, tail)?.unwrap_or_default();
-                    println!("{text}");
+                    render::writeln_stdout(&text);
                 }
                 return Ok(());
             }
@@ -1238,8 +1238,10 @@ async fn main() -> Result<()> {
                 }
                 client
                     .stream_sse(&uri, |ev_name, data| {
-                        if let Ok(ev) = serde_json::from_str::<LogEvent>(data) {
-                            render::print_log_event(&ev, raw);
+                        if let Ok(ev) = serde_json::from_str::<LogEvent>(data)
+                            && !render::print_log_event(&ev, raw)
+                        {
+                            return false;
                         }
                         ev_name != "eof"
                     })
@@ -1251,7 +1253,9 @@ async fn main() -> Result<()> {
                 }
                 let events: Vec<LogEvent> = client.get_json(&uri).await?;
                 for ev in &events {
-                    render::print_log_event(ev, raw);
+                    if !render::print_log_event(ev, raw) {
+                        break;
+                    }
                 }
             } else {
                 let sf = if stream == "all" {
@@ -1262,7 +1266,9 @@ async fn main() -> Result<()> {
                 let events =
                     read_run_log_events(&cfg.runs_dir().join(&target_run), sf, None, tail)?;
                 for ev in &events {
-                    render::print_log_event(ev, raw);
+                    if !render::print_log_event(ev, raw) {
+                        break;
+                    }
                 }
             }
         }
