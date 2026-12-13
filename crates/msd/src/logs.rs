@@ -150,6 +150,16 @@ pub async fn compress_run_dir(run_dir: PathBuf) -> Result<u64> {
                 let _ = compress_file_zst(&p);
             }
         }
+        // A lost turn's saved request and raw text (whole conversations, often large).
+        if let Ok(entries) = fs::read_dir(&run_dir) {
+            for p in entries.flatten().map(|e| e.path()) {
+                if crate::artifacts::is_lost_turn_file(&p)
+                    && p.extension().is_some_and(|e| e != "zst")
+                {
+                    let _ = compress_file_zst(&p);
+                }
+            }
+        }
         Ok(dir_size_bytes(&run_dir))
     })
     .await?
@@ -202,8 +212,11 @@ mod tests {
         assert_eq!(ev2.seq, 2);
         assert_eq!(ev3.eof_status.as_deref(), Some("completed"));
 
+        std::fs::write(dir.path().join("lost_turn_4.request.json"), "{}").unwrap();
         let compressed_bytes = compress_run_dir(dir.path().to_path_buf()).await.unwrap();
         assert!(compressed_bytes > 0);
+        assert!(dir.path().join("lost_turn_4.request.json.zst").exists());
+        assert!(!dir.path().join("lost_turn_4.request.json").exists());
         assert!(!dir.path().join("stream.jsonl").exists());
         assert!(dir.path().join("stream.jsonl.zst").exists());
 
