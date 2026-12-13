@@ -513,6 +513,8 @@ struct StreamParseState {
     decode_tok_s: Option<f64>,
     sse_buffer: String,
     chunk_count: u64,
+    /// Streamed reasoning pieces: llama.cpp sends one per generated token.
+    reasoning_chunks: u64,
     prompt_ms: Option<f64>,
     predicted_ms: Option<f64>,
     finish_reason: Option<String>,
@@ -563,6 +565,7 @@ impl StreamParseState {
                 && !s.is_empty()
             {
                 self.reasoning.push_str(s);
+                self.reasoning_chunks += 1;
                 saw_token = true;
             }
             if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
@@ -802,6 +805,10 @@ async fn handle_chat_completion(
                     None
                 }
             });
+            // llama.cpp reports no reasoning-token count; count the streamed pieces instead.
+            let reasoning_tokens = parser
+                .reasoning_tokens
+                .or((parser.reasoning_chunks > 0).then_some(parser.reasoning_chunks));
             let decode_tok_s = parser.decode_tok_s.or_else(|| {
                 let toks = completion_tokens?;
                 let t_ft = parser.t_first_token?;
@@ -835,7 +842,7 @@ async fn handle_chat_completion(
                 total_ms,
                 parser.prompt_tokens,
                 completion_tokens,
-                parser.reasoning_tokens,
+                reasoning_tokens,
                 parser.prefill_tok_s,
                 decode_tok_s,
                 &calls,
@@ -1365,6 +1372,23 @@ mod tests {
                 "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":28215},\"timings\":{\"prompt_per_second\":1500.0,\"predicted_per_second\":55.0}}\n\n",
                 "data: [DONE]\n\n"
             ),
+            // Thinks in three streamed pieces, then calls a tool; the server reports no
+            // reasoning-token count (llama.cpp never does).
+            "think_then_call" => concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Look\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\" at\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\" it.\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]}}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":9},\"timings\":{\"prompt_per_second\":1500.0,\"predicted_per_second\":90.0}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            // Same, but the server does report the count: its figure is used.
+            "think_reported" => concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Look\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}}]}}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":9,\"completion_tokens_details\":{\"reasoning_tokens\":7}},\"timings\":{\"prompt_per_second\":1500.0,\"predicted_per_second\":90.0}}\n\n",
+                "data: [DONE]\n\n"
+            ),
             "reasoning_plain" => concat!(
                 "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Let me think about the design some more.\"}}]}\n\n",
                 "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
@@ -1510,6 +1534,57 @@ mod tests {
         drop(client);
         proxy.stop_and_summarize().await;
         assert!(!sock.exists());
+    }
+
+    /// llama.cpp reports no reasoning-token count, so every run recorded 0 and the 28K tokens
+    /// of a reasoning-only turn were invisible. The proxy counts streamed reasoning pieces (one
+    /// per generated token) when the server gives no figure, and uses the server's when it does.
+    #[tokio::test]
+    async fn proxy_counts_reasoning_tokens_the_server_does_not_report() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let mock_app = Router::new().route("/v1/chat/completions", post(mock_sse_handler));
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, mock_app).await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("proxy.sock");
+        let trace = dir.path().join("proxy_trace.jsonl");
+        let proxy = RunProxyHandle::start(
+            "run-test".into(),
+            sock.clone(),
+            format!("http://{upstream_addr}"),
+            trace.clone(),
+            RunSettings {
+                model: None,
+                seed: 42,
+                sampling: None,
+            },
+            LoopLimits {
+                max_identical_repeats: 4,
+                max_same_tool_repeats: 8,
+                max_turns: 0,
+            },
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        send_uds_chat(&sock, "ok").await;
+        send_uds_chat(&sock, "think_then_call").await;
+        send_uds_chat(&sock, "think_reported").await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let summary = proxy.stop_and_summarize().await;
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["reasoning_tokens"], serde_json::Value::Null);
+        assert_eq!(lines[1]["reasoning_tokens"], 3);
+        assert_eq!(lines[2]["reasoning_tokens"], 7);
+        assert_eq!(summary.total_reason_tokens, 10);
     }
 
     /// A turn whose whole output came back as reasoning (no text, no parsed call) ends the
