@@ -2559,6 +2559,37 @@ pub fn sweep_partial_downloads(cfg: &MsConfig, needed: &HashSet<String>) {
     }
 }
 
+/// The raw logs GC may delete from a run dir (the run record, patch and run log stay): the
+/// proxy trace, agent events, and a lost turn's saved request and generated text.
+fn prunable_trace_files(dir: &Path) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = [
+        "proxy_trace.jsonl",
+        "proxy_trace.jsonl.zst",
+        "events.jsonl",
+        "events.jsonl.zst",
+    ]
+    .iter()
+    .map(|n| dir.join(n))
+    .filter(|p| p.exists())
+    .collect();
+    if let Ok(entries) = fs::read_dir(dir) {
+        files.extend(
+            entries
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| is_lost_turn_file(p)),
+        );
+    }
+    files
+}
+
+/// A file the proxy saves for a turn that ended in its reasoning (`lost_turn_<seq>.*`).
+pub fn is_lost_turn_file(p: &Path) -> bool {
+    p.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.starts_with("lost_turn_"))
+}
+
 /// Enforce `max_runs_storage_gb` cap and execute explicit `msc gc` requests.
 pub async fn run_gc(st: &Arc<DaemonState>, req: &GcRequest) -> Result<GcResponse> {
     let mut deleted_models = 0;
@@ -2624,14 +2655,8 @@ pub async fn run_gc(st: &Arc<DaemonState>, req: &GcRequest) -> Result<GcResponse
             if !too_old && !over_cap {
                 continue;
             }
-            for raw_name in [
-                "proxy_trace.jsonl",
-                "proxy_trace.jsonl.zst",
-                "events.jsonl",
-                "events.jsonl.zst",
-            ] {
-                let f = dir.join(raw_name);
-                if f.exists() {
+            for f in prunable_trace_files(&dir) {
+                {
                     let sz = f.metadata().map(|m| m.len()).unwrap_or(0);
                     if fs::remove_file(&f).is_ok() {
                         pruned_traces += 1;
@@ -2653,6 +2678,35 @@ pub async fn run_gc(st: &Arc<DaemonState>, req: &GcRequest) -> Result<GcResponse
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// GC prunes a lost turn's saved request and raw text with the traces: each request is a
+    /// whole conversation, so they must not keep the runs dir over its cap.
+    #[test]
+    fn gc_prunes_lost_turn_files_with_the_traces() {
+        let dir = tempfile::tempdir().unwrap();
+        for f in [
+            "proxy_trace.jsonl.zst",
+            "lost_turn_3.request.json.zst",
+            "lost_turn_3.generated.txt",
+            "patch.diff",
+            "stream.jsonl.zst",
+        ] {
+            fs::write(dir.path().join(f), "x").unwrap();
+        }
+        let mut names: Vec<String> = prunable_trace_files(dir.path())
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            [
+                "lost_turn_3.generated.txt",
+                "lost_turn_3.request.json.zst",
+                "proxy_trace.jsonl.zst"
+            ]
+        );
+    }
 
     #[test]
     fn parses_all_four_model_spec_forms() {

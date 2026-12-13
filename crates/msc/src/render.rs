@@ -9,6 +9,38 @@ use serde::Serialize;
 
 const GIB: f64 = (1024 * 1024 * 1024) as f64;
 
+/// Write `s` to `w`, returning `false` if the write fails (e.g. `BrokenPipe` when a
+/// downstream reader like `head` closes stdout).
+fn write_text_to(w: &mut impl std::io::Write, s: &str) -> bool {
+    w.write_all(s.as_bytes()).is_ok()
+}
+
+/// Write `s` to stdout without panicking if stdout is a closed pipe (e.g. `msc inspect ... | head`).
+/// Keeps Rust's `SIGPIPE = SIG_IGN` intact so a closed stderr pipe cannot kill daemon restarts.
+pub fn write_stdout(s: &str) -> bool {
+    let mut out = std::io::stdout().lock();
+    write_text_to(&mut out, s)
+}
+
+/// Write `s` followed by a newline to stdout, returning `false` on a closed pipe.
+pub fn writeln_stdout(s: &str) -> bool {
+    let mut out = std::io::stdout().lock();
+    write_text_to(&mut out, s) && write_text_to(&mut out, "\n")
+}
+
+macro_rules! outln {
+    () => {{
+        if !$crate::render::writeln_stdout("") {
+            return;
+        }
+    }};
+    ($($arg:tt)*) => {{
+        if !$crate::render::writeln_stdout(&format!($($arg)*)) {
+            return;
+        }
+    }};
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct WinnerSummary {
     pub champion: ConfigScore,
@@ -25,21 +57,25 @@ pub fn print_hw(resp: &HwResponse) {
         .data_root_free_bytes
         .map(|b| format!("{:.0} GiB free", b as f64 / GIB))
         .unwrap_or_else(|| "unknown".into());
-    println!(
+    outln!(
         "Host: {} | CPU: {} ({}c) | RAM: {:.0} GiB | Data: {}",
-        p.hostname, p.cpu_model, p.cpu_cores, ram_gib, data_free
+        p.hostname,
+        p.cpu_model,
+        p.cpu_cores,
+        ram_gib,
+        data_free
     );
     if let Some(ref droot) = p.docker_root_dir {
         let dfree = p
             .docker_root_free_bytes
             .map(|b| format!("{:.1} GiB free", b as f64 / GIB))
             .unwrap_or_else(|| "unknown".into());
-        println!("DockerRootDir: {droot} ({dfree})");
+        outln!("DockerRootDir: {droot} ({dfree})");
     }
     for w in &resp.warnings {
-        println!("WARNING: {w}");
+        outln!("WARNING: {w}");
     }
-    println!("Targets:");
+    outln!("Targets:");
     for d in &p.devices {
         let status = if d.available {
             format!("ready: {}", d.backends.join(", "))
@@ -47,7 +83,7 @@ pub fn print_hw(resp: &HwResponse) {
             d.note.clone().unwrap_or_else(|| "unavailable".into())
         };
         let mem_gib = d.memory_bytes as f64 / GIB;
-        println!(
+        outln!(
             "  {:<12} {:<42} ({:>5.1} GiB) [{}]",
             d.target.as_str(),
             d.name,
@@ -133,7 +169,7 @@ pub fn format_phase(phase: &ActivePhase) -> String {
 pub fn print_status(st: &StatusResponse, winner: Option<&WinnerSummary>) {
     if st.daemon_running {
         if let Some(ref snap) = st.snapshot {
-            println!(
+            outln!(
                 "daemon: running (pid={}) | phase: {}",
                 snap.daemon_pid,
                 format_phase(&snap.phase)
@@ -150,7 +186,7 @@ pub fn print_status(st: &StatusResponse, winner: Option<&WinnerSummary>) {
                 } else {
                     0.0
                 };
-                println!(
+                outln!(
                     "prefetch: {} {:.1}% ({:.2}/{:.2} GiB @ {:.1} MiB/s)",
                     pf.filename,
                     pct,
@@ -161,10 +197,10 @@ pub fn print_status(st: &StatusResponse, winner: Option<&WinnerSummary>) {
             }
         }
     } else {
-        println!("daemon: stopped (idle)");
+        outln!("daemon: stopped (idle)");
     }
     let q = &st.queue;
-    println!(
+    outln!(
         "queue: resolving={} queued={} active={} completed={} disqualified={} pruned={} skipped={} | runs_done={}",
         q.resolving_models,
         q.queued_configs,
@@ -176,13 +212,13 @@ pub fn print_status(st: &StatusResponse, winner: Option<&WinnerSummary>) {
         q.total_runs_completed
     );
     if q.disabled_device_configs > 0 {
-        println!(
+        outln!(
             "       {} more on disabled devices (enabled_devices; not run or downloaded)",
             q.disabled_device_configs
         );
     }
     if let Some(ref c) = st.champion {
-        println!(
+        outln!(
             "champion: {} {} {} | id={} | ctx={}K | w-score={:.1}% | dec={:.1} t/s | pts/hr={:.1}",
             c.display_name,
             c.quantization,
@@ -209,15 +245,15 @@ pub fn print_status(st: &StatusResponse, winner: Option<&WinnerSummary>) {
                         )
                     })
                     .collect();
-                println!("pareto: {}", others.join(" | "));
+                outln!("pareto: {}", others.join(" | "));
             }
             let queue_drained =
                 q.resolving_models == 0 && q.queued_configs == 0 && q.active_configs == 0;
             if queue_drained {
                 if let Some(ref p) = w.cached_path {
-                    println!("cached: {p}");
+                    outln!("cached: {p}");
                 }
-                println!("next: run `msc export > Dockerfile` to serve the winning model");
+                outln!("next: run `msc export > Dockerfile` to serve the winning model");
             }
         }
     }
@@ -225,7 +261,7 @@ pub fn print_status(st: &StatusResponse, winner: Option<&WinnerSummary>) {
 
 pub fn print_winner(w: &WinnerSummary, format: &str) {
     if format == "json" {
-        println!("{}", serde_json::to_string_pretty(w).unwrap_or_default());
+        outln!("{}", serde_json::to_string_pretty(w).unwrap_or_default());
         return;
     }
     let c = &w.champion;
@@ -241,15 +277,15 @@ pub fn print_winner(w: &WinnerSummary, format: &str) {
     if c.l3_attempted > 0 {
         stages.push(format!("L3 {}/{}", c.l3_passed, c.l3_total));
     }
-    println!(
+    outln!(
         "Winner (#1 ★): {} {} @ {} ({}K ctx)",
         c.display_name,
         c.quantization,
         c.device,
         c.context_size / 1024
     );
-    println!("  config: {}", c.config_id);
-    println!(
+    outln!("  config: {}", c.config_id);
+    outln!(
         "  score:  {:.1}%{} W-Score ({}) | dec {:.1} t/s | pre {:.0} t/s | {:.1} pts/hr | {}",
         c.weighted_score_norm * 100.0,
         if c.in_progress { "*" } else { "" },
@@ -261,18 +297,18 @@ pub fn print_winner(w: &WinnerSummary, format: &str) {
     );
     if let (Some(repo), Some(file)) = (&w.hf_repo, &w.filename) {
         if repo == "local" {
-            println!("  source: local ({file})");
+            outln!("  source: local ({file})");
         } else {
-            println!("  source: {repo} ({file})");
+            outln!("  source: {repo} ({file})");
         }
     }
     if let Some(ref path) = w.cached_path {
-        println!("  cached: {path}");
+        outln!("  cached: {path}");
     }
     if !w.pareto_other.is_empty() {
-        println!("Pareto frontier (also optimal):");
+        outln!("Pareto frontier (also optimal):");
         for p in &w.pareto_other {
-            println!(
+            outln!(
                 "  ★ {} {} @ {} ({}K ctx) | {:.1}% | {:.1} t/s | id={}",
                 p.display_name,
                 p.quantization,
@@ -284,22 +320,23 @@ pub fn print_winner(w: &WinnerSummary, format: &str) {
             );
         }
     }
-    println!("Next:");
-    println!("  msc export > Dockerfile                  # export #1 winner");
+    outln!("Next:");
+    outln!("  msc export > Dockerfile                  # export #1 winner");
     if let Some(alt) = w.pareto_other.first() {
-        println!(
+        outln!(
             "  msc export {} > Dockerfile   # export Pareto alt ({})",
-            alt.config_id, alt.display_name
+            alt.config_id,
+            alt.display_name
         );
     }
 }
 
 pub fn print_completion_banner(winner: Option<&WinnerSummary>) {
-    println!();
-    println!("=== Qualification Complete ===");
+    outln!();
+    outln!("=== Qualification Complete ===");
     match winner {
         Some(w) => print_winner(w, "text"),
-        None => println!(
+        None => outln!(
             "All queued work finished, but no configurations passed the L1 gate. Run `msc leaderboard` to inspect results."
         ),
     }
@@ -307,11 +344,11 @@ pub fn print_completion_banner(winner: Option<&WinnerSummary>) {
 
 pub fn print_queue(q: &QueueResponse, show_all: bool) {
     if q.models.is_empty() && q.configs.is_empty() {
-        println!("Queue is empty.");
+        outln!("Queue is empty.");
         return;
     }
     if !q.models.is_empty() {
-        println!("Models:");
+        outln!("Models:");
         for m in &q.models {
             if !show_all && matches!(m.status, ms_core::ModelStatus::Dropped) {
                 continue;
@@ -321,7 +358,7 @@ pub fn print_queue(q: &QueueResponse, show_all: bool) {
                 .as_deref()
                 .map(|e| format!(" | err={e}"))
                 .unwrap_or_default();
-            println!(
+            outln!(
                 "  {:<42} prio={:<4} status={}{}",
                 m.id,
                 m.priority,
@@ -356,25 +393,25 @@ pub fn print_queue(q: &QueueResponse, show_all: bool) {
         ]);
     }
     if rows > 0 {
-        println!("{t}");
+        outln!("{t}");
     } else {
-        println!("No active/queued configs (pass --all to see completed/skipped/disqualified).");
+        outln!("No active/queued configs (pass --all to see completed/skipped/disqualified).");
     }
 }
 
 pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool) {
     match format {
         "json" => {
-            println!("{}", serde_json::to_string_pretty(lb).unwrap_or_default());
+            outln!("{}", serde_json::to_string_pretty(lb).unwrap_or_default());
             return;
         }
         "csv" => {
-            println!(
+            outln!(
                 "rank,pareto,config_id,model,quant,device,ctx,l1,l2,l3,w_score_pct,decode_tok_s,prefill_tok_s,pts_per_hr,mem_gib,qualified"
             );
             for (idx, s) in lb.qualified.iter().enumerate() {
                 let mem = s.peak_vram_gib.or(s.peak_ram_gib).unwrap_or(0.0);
-                println!(
+                outln!(
                     "{},{},{},{},{},{},{},{}/{},{}/{},{}/{},{:.2},{:.2},{:.1},{:.2},{:.2},true",
                     idx + 1,
                     s.is_pareto,
@@ -398,7 +435,7 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool)
             }
             for s in &lb.disqualified {
                 let mem = s.peak_vram_gib.or(s.peak_ram_gib).unwrap_or(0.0);
-                println!(
+                outln!(
                     "-,false,{},{},{},{},{},{}/{},{}/{},{}/{},{:.2},{:.2},{:.1},{:.2},{:.2},false",
                     s.config_id,
                     s.display_name,
@@ -421,10 +458,10 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool)
             return;
         }
         "md" | "markdown" => {
-            println!(
+            outln!(
                 "| RANK | PARETO | CONFIG | CTX | L1 | L2 | L3 | W-SCORE | DEC t/s | PRE t/s | PTS/HR | MEM |"
             );
-            println!(
+            outln!(
                 "| ---: | :---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
             );
             for (idx, s) in lb.qualified.iter().enumerate() {
@@ -434,7 +471,7 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool)
                     .or(s.peak_ram_gib)
                     .map(|v| format!("{v:.1} GiB"))
                     .unwrap_or_else(|| "-".into());
-                println!(
+                outln!(
                     "| {} | {} | {} {} {} | {}K | {}/{} | {} | {} | {:.1}%{} | {:.1} | {:.0} | {:.1} | {} |",
                     idx + 1,
                     star,
@@ -468,7 +505,7 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool)
     }
 
     if lb.qualified.is_empty() && lb.disqualified.is_empty() {
-        println!("No scored runs yet.");
+        outln!("No scored runs yet.");
         return;
     }
     let mut t = Table::new();
@@ -519,11 +556,11 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool)
         ]);
         t.add_row(row);
     }
-    println!("{t}");
+    outln!("{t}");
     if !lb.disqualified.is_empty() {
-        println!("--- DISQUALIFIED (Failed L1 Gate) ---");
+        outln!("--- DISQUALIFIED (Failed L1 Gate) ---");
         for s in &lb.disqualified {
-            println!(
+            outln!(
                 "  - {} {} {} | L1 {}/{} | dec {:.1} t/s | {}",
                 s.display_name,
                 s.quantization,
@@ -539,7 +576,7 @@ pub fn print_leaderboard(lb: &LeaderboardResponse, format: &str, show_ids: bool)
 
 pub fn print_runs(runs: &[RunRecord]) {
     if runs.is_empty() {
-        println!("No runs found.");
+        outln!("No runs found.");
         return;
     }
     let mut t = Table::new();
@@ -573,19 +610,29 @@ pub fn print_runs(runs: &[RunRecord]) {
             tools,
         ]);
     }
-    println!("{t}");
+    outln!("{t}");
 }
 
 pub fn print_inspect(resp: &InspectRunResponse) {
+    let _ = write_stdout(&format_inspect(resp));
+}
+
+pub fn format_inspect(resp: &InspectRunResponse) -> String {
+    use std::collections::HashSet;
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
     let r = &resp.run;
-    println!(
+    let _ = writeln!(
+        out,
         "Run: {} | Status: {} | Passed: {:?}",
         r.id,
         r.status.as_str(),
         r.passed
     );
     if let Some(ref c) = resp.config {
-        println!(
+        let _ = writeln!(
+            out,
             "Config: {} | {} {} @ {} | ctx={} | kv={} | backend={}",
             c.id,
             c.model_id,
@@ -597,12 +644,14 @@ pub fn print_inspect(resp: &InspectRunResponse) {
         );
     }
     if let Some(ref t) = resp.task {
-        println!(
+        let _ = writeln!(
+            out,
             "Task: {} ({}, weight={}, timeout={}s)",
             t.id, t.level, t.weight, t.timeout_secs
         );
     }
-    println!(
+    let _ = writeln!(
+        out,
         "Timing: wall={:.1}s | load={:.1}s | ttft_p50={:.0}ms | prefill={:.1} t/s | decode={:.1} t/s",
         r.wall_secs.unwrap_or(0.0),
         r.model_load_secs.unwrap_or(0.0),
@@ -610,7 +659,8 @@ pub fn print_inspect(resp: &InspectRunResponse) {
         r.prefill_tok_s.unwrap_or(0.0),
         r.decode_tok_s.unwrap_or(0.0)
     );
-    println!(
+    let _ = writeln!(
+        out,
         "Tokens: in={} out={} reason={} reqs={} | Tools: total={} valid={} malformed={} failed_edits={} loops={}",
         r.total_input_tokens.unwrap_or(0),
         r.total_output_tokens.unwrap_or(0),
@@ -622,7 +672,8 @@ pub fn print_inspect(resp: &InspectRunResponse) {
         r.failed_edits.unwrap_or(0),
         r.repeated_cmd_loops.unwrap_or(0)
     );
-    println!(
+    let _ = writeln!(
+        out,
         "Eval: patch_apply={:?} compiled={:?} F2P={:?}/{:?} P2P={:?}/{:?} unrelated={:?}",
         r.patch_apply_ok,
         r.compiled,
@@ -633,15 +684,34 @@ pub fn print_inspect(resp: &InspectRunResponse) {
         r.unrelated_files
     );
 
+    let reasoning_only: HashSet<u32> = resp.ended_in_reasoning_turns.iter().copied().collect();
+    if !resp.ended_in_reasoning_turns.is_empty() {
+        let turn_list = resp
+            .ended_in_reasoning_turns
+            .iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "Warning: ended_in_reasoning on turn(s) {turn_list} (reasoning-only output; no text or tool calls)"
+        );
+    }
+
     if !resp.requests.is_empty() {
-        println!("\nLLM Turns:");
+        let _ = writeln!(out, "\nLLM Turns:");
         let mut t = Table::new();
         t.load_preset(UTF8_FULL_CONDENSED);
-        t.set_header(vec![
+        let show_note = !reasoning_only.is_empty();
+        let mut hdr = vec![
             "#", "HTTP", "TTFT(ms)", "DUR(ms)", "IN", "OUT", "PRE t/s", "DEC t/s", "TOOLS", "BAD",
-        ]);
+        ];
+        if show_note {
+            hdr.push("NOTE");
+        }
+        t.set_header(hdr);
         for q in &resp.requests {
-            t.add_row(vec![
+            let mut row = vec![
                 q.seq_idx.to_string(),
                 q.http_status
                     .map(|v| v.to_string())
@@ -672,38 +742,48 @@ pub fn print_inspect(resp: &InspectRunResponse) {
                 } else {
                     "".into()
                 },
-            ]);
+            ];
+            if show_note {
+                row.push(if reasoning_only.contains(&q.seq_idx) {
+                    "ended_in_reasoning".into()
+                } else {
+                    "".into()
+                });
+            }
+            t.add_row(row);
         }
-        println!("{t}");
+        let _ = writeln!(out, "{t}");
     }
 
     if let Some(ref diff) = resp.patch_diff
         && !diff.trim().is_empty()
     {
-        println!("\nPatch Diff ({} bytes):", diff.len());
+        let _ = writeln!(out, "\nPatch Diff ({} bytes):", diff.len());
         for line in diff.lines().take(60) {
-            println!("  {line}");
+            let _ = writeln!(out, "  {line}");
         }
     }
     if let Some(ref eval_log) = resp.eval_log_tail
         && !eval_log.trim().is_empty()
     {
-        println!("\nEvaluator Output (tail):");
+        let _ = writeln!(out, "\nEvaluator Output (tail):");
         for line in eval_log.lines().take(40) {
-            println!("  {line}");
+            let _ = writeln!(out, "  {line}");
         }
     }
+    out
 }
 
 pub fn print_quant_cliff(resp: &QuantCliffResponse) {
     if resp.reports.is_empty() {
-        println!("No matching quantization runs found.");
+        outln!("No matching quantization runs found.");
         return;
     }
     for rep in &resp.reports {
-        println!(
+        outln!(
             "\n=== Quantization Cliff: {} @ {} ===",
-            rep.model_id, rep.device
+            rep.model_id,
+            rep.device
         );
         let mut t = Table::new();
         t.load_preset(UTF8_FULL_CONDENSED);
@@ -739,15 +819,20 @@ pub fn print_quant_cliff(resp: &QuantCliffResponse) {
                 r.cliff_flag.clone().unwrap_or_default(),
             ]);
         }
-        println!("{t}");
+        outln!("{t}");
     }
 }
 
-pub fn print_log_event(ev: &LogEvent, raw: bool) {
+pub fn print_log_event(ev: &LogEvent, raw: bool) -> bool {
     if raw {
-        println!("{}", serde_json::to_string(ev).unwrap_or_default());
+        writeln_stdout(&serde_json::to_string(ev).unwrap_or_default())
     } else {
-        println!("[{:>5} {:<9}] {}", ev.seq, ev.stream.as_str(), ev.text);
+        writeln_stdout(&format!(
+            "[{:>5} {:<9}] {}",
+            ev.seq,
+            ev.stream.as_str(),
+            ev.text
+        ))
     }
 }
 
@@ -1083,5 +1168,137 @@ mod tests {
             wf.format_event(&sand2).is_none(),
             "duplicate RunningSandbox phase update for same run should be suppressed"
         );
+    }
+
+    #[test]
+    fn inspect_surfaces_ended_in_reasoning_warning_and_turn_note() {
+        use ms_core::types::{LlmRequestRecord, RunRecord, RunStatus};
+        let resp = InspectRunResponse {
+            run: RunRecord {
+                id: "run-c05".into(),
+                config_id: "cfg1".into(),
+                task_id: "C05-rust-bytecode-vm-gc".into(),
+                repeat_idx: 0,
+                opencode_version: "1".into(),
+                opencode_sha256: "sha".into(),
+                status: RunStatus::Completed,
+                started_at: None,
+                finished_at: None,
+                wall_secs: Some(102.0),
+                budget_policy: None,
+                charged_secs: None,
+                settings_stamp: None,
+                settings_json: None,
+                model_load_secs: Some(10.0),
+                npu_compile_secs: None,
+                ttft_p50_ms: Some(200.0),
+                prefill_tok_s: Some(4000.0),
+                decode_tok_s: Some(180.0),
+                total_input_tokens: Some(25000),
+                total_output_tokens: Some(14700),
+                total_reason_tokens: Some(14200),
+                total_requests: Some(3),
+                total_tool_calls: Some(6),
+                valid_tool_calls: Some(6),
+                malformed_tool_calls: Some(0),
+                failed_edits: Some(0),
+                repeated_cmd_loops: Some(0),
+                context_compactions: Some(0),
+                peak_ram_gib: None,
+                peak_vram_gib: None,
+                peak_inf_rss_gib: None,
+                swap_delta_bytes: None,
+                energy_wh: None,
+                patch_apply_ok: Some(false),
+                compiled: None,
+                fail_to_pass_ok: None,
+                fail_to_pass_total: None,
+                pass_to_pass_ok: None,
+                pass_to_pass_total: None,
+                unrelated_files: Some(0),
+                passed: Some(false),
+                inf_log_start_offset: None,
+                inf_log_end_offset: None,
+                logs_compressed: false,
+                artifact_bytes: None,
+                artifact_dir: None,
+            },
+            config: None,
+            task: None,
+            requests: vec![
+                LlmRequestRecord {
+                    id: 1,
+                    run_id: "run-c05".into(),
+                    seq_idx: 0,
+                    started_at_ms: 0,
+                    ttft_ms: Some(200.0),
+                    duration_ms: Some(500.0),
+                    http_status: Some(200),
+                    prompt_tokens: Some(7000),
+                    completion_tokens: Some(60),
+                    reasoning_tokens: None,
+                    prefill_tok_s: Some(4000.0),
+                    decode_tok_s: Some(180.0),
+                    tool_calls_count: Some(1),
+                    malformed_tool_call: false,
+                },
+                LlmRequestRecord {
+                    id: 2,
+                    run_id: "run-c05".into(),
+                    seq_idx: 2,
+                    started_at_ms: 1000,
+                    ttft_ms: Some(250.0),
+                    duration_ms: Some(97000.0),
+                    http_status: Some(200),
+                    prompt_tokens: Some(9500),
+                    completion_tokens: Some(14500),
+                    reasoning_tokens: Some(14200),
+                    prefill_tok_s: Some(6000.0),
+                    decode_tok_s: Some(150.0),
+                    tool_calls_count: Some(0),
+                    malformed_tool_call: false,
+                },
+            ],
+            patch_diff: None,
+            eval_log_tail: None,
+            ended_in_reasoning_turns: vec![2],
+        };
+        let rendered = format_inspect(&resp);
+        assert!(
+            rendered.contains("Warning: ended_in_reasoning on turn(s) 2"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("NOTE"), "{rendered}");
+        assert!(rendered.contains("ended_in_reasoning"), "{rendered}");
+
+        // Without reasoning-only turns, no warning or extra NOTE column is added.
+        let mut clean = resp;
+        clean.ended_in_reasoning_turns.clear();
+        let clean_rendered = format_inspect(&clean);
+        assert!(
+            !clean_rendered.contains("ended_in_reasoning"),
+            "{clean_rendered}"
+        );
+        assert!(!clean_rendered.contains("NOTE"), "{clean_rendered}");
+    }
+
+    #[test]
+    fn stdout_helpers_stop_cleanly_on_broken_pipe() {
+        struct ClosedPipe;
+        impl std::io::Write for ClosedPipe {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "broken pipe",
+                ))
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        assert!(!write_text_to(&mut ClosedPipe, "hello\n"));
+        let mut buf = Vec::new();
+        assert!(write_text_to(&mut buf, "hello\n"));
+        assert_eq!(buf, b"hello\n");
     }
 }

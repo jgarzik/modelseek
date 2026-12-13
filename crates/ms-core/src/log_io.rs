@@ -50,7 +50,9 @@ pub fn read_run_log_events(
     let br = BufReader::new(reader);
     let mut events = Vec::new();
     for line in br.lines() {
-        let line = line?;
+        let Ok(line) = line else {
+            break;
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -94,4 +96,60 @@ pub fn compress_file_zst(path: &Path) -> Result<bool> {
     std::fs::rename(&tmp_path, &zst_path)?;
     std::fs::remove_file(path)?;
     Ok(true)
+}
+
+/// Return the sorted `seq_idx` list of turns marked `"ended_in_reasoning": true` in
+/// `<run_dir>/proxy_trace.jsonl` (or `.zst`). Returns an empty list if the trace is absent.
+pub fn read_ended_in_reasoning_turns(run_dir: &Path) -> Result<Vec<u32>> {
+    let trace_path = run_dir.join("proxy_trace.jsonl");
+    let Some(reader) = open_plain_or_zst(&trace_path)? else {
+        return Ok(Vec::new());
+    };
+    let br = BufReader::new(reader);
+    let mut turns = Vec::new();
+    for line in br.lines() {
+        let Ok(line) = line else {
+            break;
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(&line) else {
+            continue;
+        };
+        if v.get("ended_in_reasoning").and_then(|b| b.as_bool()) == Some(true)
+            && let Some(seq) = v.get("seq_idx").and_then(|n| n.as_u64())
+            && let Ok(seq_u32) = u32::try_from(seq)
+        {
+            turns.push(seq_u32);
+        }
+    }
+    turns.sort_unstable();
+    turns.dedup();
+    Ok(turns)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_ended_in_reasoning_turns_plain_and_zst() {
+        let dir = tempfile::tempdir().unwrap();
+        let trace = dir.path().join("proxy_trace.jsonl");
+        std::fs::write(
+            &trace,
+            concat!(
+                "{\"seq_idx\":0,\"finish_reason\":\"tool_calls\"}\n",
+                "{\"seq_idx\":1,\"finish_reason\":\"tool_calls\"}\n",
+                "{\"seq_idx\":2,\"finish_reason\":\"stop\",\"ended_in_reasoning\":true}\n",
+            ),
+        )
+        .unwrap();
+        assert_eq!(read_ended_in_reasoning_turns(dir.path()).unwrap(), vec![2]);
+
+        assert!(compress_file_zst(&trace).unwrap());
+        assert!(!trace.exists());
+        assert_eq!(read_ended_in_reasoning_turns(dir.path()).unwrap(), vec![2]);
+    }
 }

@@ -240,6 +240,18 @@ impl Db {
                  WHERE status IN ('running', 'fetching')",
                 params![now],
             )?;
+            // Clean any stale failure/pruning reasons left behind on active, advanced, or
+            // reopened configs (while keeping valid queued notices like upstream retests).
+            conn.execute(
+                "UPDATE configs
+                 SET skip_or_fail_reason = NULL, updated_at = ?1
+                 WHERE skip_or_fail_reason IS NOT NULL
+                   AND (
+                       status IN ('passed_l1', 'passed_l2', 'completed')
+                       OR (status = 'queued' AND skip_or_fail_reason NOT LIKE 'weights changed upstream%')
+                   )",
+                params![now],
+            )?;
             Ok((runs_recovered, cfgs_recovered))
         })
         .await
@@ -581,20 +593,51 @@ impl Db {
     ) -> Result<()> {
         self.write(move |conn| {
             let now = Utc::now().to_rfc3339();
-            if let Some(st) = stage {
-                conn.execute(
-                    "UPDATE configs
-                     SET status = ?1, stage = ?2, skip_or_fail_reason = COALESCE(?3, skip_or_fail_reason), updated_at = ?4
-                     WHERE id = ?5",
-                    params![status.as_str(), st as i64, reason, now, config_id],
-                )?;
-            } else {
-                conn.execute(
-                    "UPDATE configs
-                     SET status = ?1, skip_or_fail_reason = COALESCE(?2, skip_or_fail_reason), updated_at = ?3
-                     WHERE id = ?4",
-                    params![status.as_str(), reason, now, config_id],
-                )?;
+            // Active, advancing, and completed statuses replace skip_or_fail_reason directly so
+            // passing `None` clears any prior disqualification/pruning/error reason. Terminal or
+            // paused statuses keep COALESCE so pausing/dropping without a reason preserves notes.
+            let replace_reason = matches!(
+                status,
+                ConfigStatus::Queued
+                    | ConfigStatus::Fetching
+                    | ConfigStatus::Running
+                    | ConfigStatus::PassedL1
+                    | ConfigStatus::PassedL2
+                    | ConfigStatus::Completed
+            );
+            match (stage, replace_reason) {
+                (Some(st), true) => {
+                    conn.execute(
+                        "UPDATE configs
+                         SET status = ?1, stage = ?2, skip_or_fail_reason = ?3, updated_at = ?4
+                         WHERE id = ?5",
+                        params![status.as_str(), st as i64, reason, now, config_id],
+                    )?;
+                }
+                (Some(st), false) => {
+                    conn.execute(
+                        "UPDATE configs
+                         SET status = ?1, stage = ?2, skip_or_fail_reason = COALESCE(?3, skip_or_fail_reason), updated_at = ?4
+                         WHERE id = ?5",
+                        params![status.as_str(), st as i64, reason, now, config_id],
+                    )?;
+                }
+                (None, true) => {
+                    conn.execute(
+                        "UPDATE configs
+                         SET status = ?1, skip_or_fail_reason = ?2, updated_at = ?3
+                         WHERE id = ?4",
+                        params![status.as_str(), reason, now, config_id],
+                    )?;
+                }
+                (None, false) => {
+                    conn.execute(
+                        "UPDATE configs
+                         SET status = ?1, skip_or_fail_reason = COALESCE(?2, skip_or_fail_reason), updated_at = ?3
+                         WHERE id = ?4",
+                        params![status.as_str(), reason, now, config_id],
+                    )?;
+                }
             }
             Ok(())
         })
@@ -612,11 +655,26 @@ impl Db {
     ) -> Result<bool> {
         self.write(move |conn| {
             let now = Utc::now().to_rfc3339();
+            let clear_reason = matches!(
+                to,
+                ConfigStatus::Fetching
+                    | ConfigStatus::Running
+                    | ConfigStatus::PassedL1
+                    | ConfigStatus::PassedL2
+                    | ConfigStatus::Completed
+            );
+            let sql = if clear_reason {
+                "UPDATE configs SET status = ?1, stage = COALESCE(?2, stage),
+                     skip_or_fail_reason = NULL, updated_at = ?3
+                 WHERE id = ?4 AND status = ?5"
+            } else {
+                "UPDATE configs SET status = ?1, stage = COALESCE(?2, stage), updated_at = ?3
+                 WHERE id = ?4 AND status = ?5"
+            };
             let mut n = 0;
             for f in from {
                 n += conn.execute(
-                    "UPDATE configs SET status = ?1, stage = COALESCE(?2, stage), updated_at = ?3
-                     WHERE id = ?4 AND status = ?5",
+                    sql,
                     params![
                         to.as_str(),
                         stage.map(i64::from),
@@ -643,9 +701,23 @@ impl Db {
         to: (ConfigStatus, u32),
     ) -> Result<bool> {
         self.write(move |conn| {
-            let n = conn.execute(
+            let clear_reason = matches!(
+                to.0,
+                ConfigStatus::Fetching
+                    | ConfigStatus::Running
+                    | ConfigStatus::PassedL1
+                    | ConfigStatus::PassedL2
+                    | ConfigStatus::Completed
+            );
+            let sql = if clear_reason {
+                "UPDATE configs SET status = ?1, stage = ?2, skip_or_fail_reason = NULL, updated_at = ?3
+                 WHERE id = ?4 AND status = ?5 AND stage = ?6"
+            } else {
                 "UPDATE configs SET status = ?1, stage = ?2, updated_at = ?3
-                 WHERE id = ?4 AND status = ?5 AND stage = ?6",
+                 WHERE id = ?4 AND status = ?5 AND stage = ?6"
+            };
+            let n = conn.execute(
+                sql,
                 params![
                     to.0.as_str(),
                     to.1 as i64,
@@ -889,7 +961,9 @@ impl Db {
                 && let Some(ro) = &reopen
             {
                 tx.execute(
-                    "UPDATE configs SET status = ?1, stage = ?2, updated_at = ?3 WHERE id = ?4",
+                    "UPDATE configs
+                     SET status = ?1, stage = ?2, skip_or_fail_reason = NULL, updated_at = ?3
+                     WHERE id = ?4",
                     params![ro.status.as_str(), ro.stage as i64, now, ro.config_id],
                 )?;
                 tx.execute(
@@ -1348,5 +1422,150 @@ mod tests {
             ConfigStatus::Queued,
             "re-added dropped config must re-queue"
         );
+    }
+
+    #[tokio::test]
+    async fn stale_failure_reasons_are_cleared_on_reopen_advance_and_startup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Db::open(dir.path().join("modelseek.db")).unwrap();
+        seed_c1(&db).await;
+
+        // 1. Disqualified config reopened by supersede_runs must lose its old L1 failure reason.
+        db.upsert_run(test_run("r1", RunStatus::Completed))
+            .await
+            .unwrap();
+        db.update_config_status(
+            "c1".into(),
+            ConfigStatus::Disqualified,
+            Some(1),
+            Some("disqualified: L1 pass rate 87.5% < 95.0%".into()),
+        )
+        .await
+        .unwrap();
+        db.supersede_runs(
+            vec!["r1".into()],
+            "settings changed".into(),
+            Some(Reopen {
+                config_id: "c1".into(),
+                model_id: "m1".into(),
+                status: ConfigStatus::Queued,
+                stage: 1,
+            }),
+        )
+        .await
+        .unwrap();
+        let c1 = db
+            .read(|c| db_ro::get_config(c, "c1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c1.status, ConfigStatus::Queued);
+        assert_eq!(
+            c1.skip_or_fail_reason, None,
+            "supersede_runs must clear stale failure reason"
+        );
+
+        // 2. Advancing via update_config_status(..., None) must clear any stale reason.
+        db.update_config_status(
+            "c1".into(),
+            ConfigStatus::Disqualified,
+            Some(1),
+            Some("disqualified: L1 fail-fast (2 failures)".into()),
+        )
+        .await
+        .unwrap();
+        db.update_config_status("c1".into(), ConfigStatus::PassedL1, Some(2), None)
+            .await
+            .unwrap();
+        let c1 = db
+            .read(|c| db_ro::get_config(c, "c1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c1.status, ConfigStatus::PassedL1);
+        assert_eq!(
+            c1.skip_or_fail_reason, None,
+            "advancing to PassedL1 must clear stale failure reason"
+        );
+
+        // 3. Starting work via set_config_status_if clears an upstream-retest notice once Running.
+        db.update_config_status(
+            "c1".into(),
+            ConfigStatus::Queued,
+            Some(1),
+            Some("weights changed upstream (aaa -> bbb); re-testing from L1".into()),
+        )
+        .await
+        .unwrap();
+        // Startup recovery keeps a valid queued upstream-retest notice intact...
+        db.recover_crashed_state().await.unwrap();
+        let c1 = db
+            .read(|c| db_ro::get_config(c, "c1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            c1.skip_or_fail_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("weights changed upstream")),
+            "valid queued retest notice must survive startup: {:?}",
+            c1.skip_or_fail_reason
+        );
+        // ...and clears it once the config starts fetching/running.
+        let moved = db
+            .set_config_status_if(
+                "c1".into(),
+                vec![ConfigStatus::Queued],
+                ConfigStatus::Running,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(moved);
+        let c1 = db
+            .read(|c| db_ro::get_config(c, "c1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c1.skip_or_fail_reason, None);
+
+        // 4. Startup recovery cleans already-stale rows left by earlier versions of msd.
+        db.write(|conn| {
+            conn.execute(
+                "UPDATE configs SET status = 'passed_l2', stage = 3,
+                 skip_or_fail_reason = 'disqualified: L1 pass rate 87.5% < 95.0%'
+                 WHERE id = 'c1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        db.recover_crashed_state().await.unwrap();
+        let c1 = db
+            .read(|c| db_ro::get_config(c, "c1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c1.skip_or_fail_reason, None);
+
+        db.write(|conn| {
+            conn.execute(
+                "UPDATE configs SET status = 'queued', stage = 1,
+                 skip_or_fail_reason = 'disqualified: L1 pass rate 87.5% < 95.0%'
+                 WHERE id = 'c1'",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        db.recover_crashed_state().await.unwrap();
+        let c1 = db
+            .read(|c| db_ro::get_config(c, "c1"))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(c1.skip_or_fail_reason, None);
     }
 }

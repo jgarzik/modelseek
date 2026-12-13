@@ -220,6 +220,8 @@ struct ProxyState {
     settings: RunSettings,
     loop_limits: LoopLimits,
     trace_file: Mutex<fs::File>,
+    /// Where the trace lives; a lost turn's request is saved beside it.
+    trace_dir: PathBuf,
     db: Option<Db>,
     seq_counter: AtomicU32,
     acc: Mutex<ProxyAccumulator>,
@@ -304,6 +306,10 @@ impl RunProxyHandle {
             settings,
             loop_limits,
             trace_file: Mutex::new(trace_file),
+            trace_dir: trace_path
+                .parent()
+                .map(Path::to_path_buf)
+                .unwrap_or_default(),
             db,
             seq_counter: AtomicU32::new(0),
             acc: Mutex::new(ProxyAccumulator::default()),
@@ -748,6 +754,7 @@ async fn handle_chat_completion(
         }
         Err(_) => body_bytes.to_vec(),
     };
+    let outbound_body = Bytes::from(outbound_body);
 
     let seq_idx = st.seq_counter.fetch_add(1, Ordering::Relaxed);
     let started_at_ms = Utc::now().timestamp_millis();
@@ -761,7 +768,7 @@ async fn handle_chat_completion(
         .client
         .post(&url)
         .header("content-type", "application/json")
-        .body(outbound_body)
+        .body(outbound_body.clone())
         .send();
     let resp = tokio::select! {
         biased;
@@ -808,6 +815,7 @@ async fn handle_chat_completion(
     if is_stream && content_type.contains("text/event-stream") {
         let mut upstream_stream = resp.bytes_stream();
         let st_bg = st.clone();
+        let request_body = outbound_body.clone();
         let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(64);
 
         tokio::spawn(async move {
@@ -874,6 +882,20 @@ async fn handle_chat_completion(
                     decode_tok_s,
                 });
             }
+            let end_fields = lost_turn_fields(
+                &st_bg,
+                seq_idx,
+                &request_body,
+                parser.finish_reason.is_some(),
+                &parser.reasoning,
+                turn_end_fields(
+                    parser.finish_reason.as_deref(),
+                    &parser.content,
+                    &parser.reasoning,
+                    &calls,
+                ),
+            )
+            .await;
             record_turn(
                 &st_bg,
                 seq_idx,
@@ -891,12 +913,7 @@ async fn handle_chat_completion(
                 &parser.reasoning,
                 parser.prompt_cache,
                 &known_tools,
-                turn_end_fields(
-                    parser.finish_reason.as_deref(),
-                    &parser.content,
-                    &parser.reasoning,
-                    &calls,
-                ),
+                end_fields,
             )
             .await;
         });
@@ -1003,7 +1020,15 @@ async fn handle_chat_completion(
         &reasoning,
         prompt_cache,
         &known_tools,
-        turn_end_fields(finish_reason.as_deref(), &content, &reasoning, &calls),
+        lost_turn_fields(
+            &st,
+            seq_idx,
+            &outbound_body,
+            finish_reason.is_some(),
+            &reasoning,
+            turn_end_fields(finish_reason.as_deref(), &content, &reasoning, &calls),
+        )
+        .await,
     )
     .await;
 
@@ -1014,6 +1039,128 @@ async fn handle_chat_completion(
             .unwrap_or_else(|_| HeaderValue::from_static("application/json")),
     );
     (status, headers, bytes).into_response()
+}
+
+/// How much of a lost turn's unstreamed text the trace line quotes.
+const UNSTREAMED_HEAD_CHARS: usize = 2000;
+
+/// For a turn that [ended in its reasoning](ended_in_reasoning) (marked in `end_fields`) and
+/// that the server finished, keep what is needed to see what the model really wrote; other
+/// turns save nothing (a stream cut before its finish chunk neither: its record must not wait
+/// on the server, and what it generated after the cut is not what the client was denied). llama-server
+/// can generate more than it streams (completion tokens counted, text never sent), and that
+/// text is recorded nowhere else. Saved beside the trace and named in its line:
+/// - `request_saved`: `lost_turn_<seq>.request.json`, the exact request sent upstream (the
+///   client's, with the run's settings and seed applied), for a replay;
+/// - `generated_saved`: `lost_turn_<seq>.generated.txt`, the raw text the server generated,
+///   read from its /slots endpoint (slots debug mode), with `unstreamed_chars` and
+///   `unstreamed_head`, the part after the streamed reasoning; or `generated_unavailable`,
+///   why it could not be read.
+async fn lost_turn_fields(
+    st: &ProxyState,
+    seq_idx: u32,
+    request: &[u8],
+    finished: bool,
+    reasoning: &str,
+    mut end_fields: serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    if !finished || end_fields.get("ended_in_reasoning") != Some(&serde_json::Value::Bool(true)) {
+        return end_fields;
+    }
+    let name = format!("lost_turn_{seq_idx}.request.json");
+    if tokio::fs::write(st.trace_dir.join(&name), request)
+        .await
+        .is_ok()
+    {
+        end_fields.insert("request_saved".into(), name.into());
+    }
+    match last_generation(st, reasoning).await {
+        Ok((generated, streamed_end)) => {
+            let name = format!("lost_turn_{seq_idx}.generated.txt");
+            if tokio::fs::write(st.trace_dir.join(&name), &generated)
+                .await
+                .is_ok()
+            {
+                end_fields.insert("generated_saved".into(), name.into());
+            }
+            let unstreamed = &generated[streamed_end..];
+            end_fields.insert("unstreamed_chars".into(), unstreamed.chars().count().into());
+            end_fields.insert(
+                "unstreamed_head".into(),
+                unstreamed
+                    .chars()
+                    .take(UNSTREAMED_HEAD_CHARS)
+                    .collect::<String>()
+                    .into(),
+            );
+        }
+        Err(why) => {
+            end_fields.insert("generated_unavailable".into(), why.into());
+        }
+    }
+    end_fields
+}
+
+/// The raw text of the server's last generation (GET /slots, slots debug mode), checked to be
+/// this turn's: it must contain the end of the reasoning that was streamed. Returns it and the
+/// byte offset where the streamed part ends.
+async fn last_generation(
+    st: &ProxyState,
+    reasoning: &str,
+) -> std::result::Result<(String, usize), String> {
+    let slots: serde_json::Value = st
+        .client
+        .get(format!("{}/slots", st.upstream_base))
+        .timeout(std::time::Duration::from_secs(10))
+        .send()
+        .await
+        .and_then(reqwest::Response::error_for_status)
+        .map_err(|e| format!("GET /slots: {e}"))?
+        .json()
+        .await
+        .map_err(|e| format!("GET /slots: {e}"))?;
+    let generations: Vec<&str> = slots
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|s| s.get("generated").and_then(|g| g.as_str()))
+        .filter(|g| !g.is_empty())
+        .collect();
+    if generations.is_empty() {
+        return Err("the server keeps no generated text (slots debug mode off)".into());
+    }
+    generations
+        .iter()
+        .find_map(|g| streamed_end(g, reasoning).map(|end| (g.to_string(), end)))
+        .ok_or_else(|| "the server's slot holds another generation".into())
+}
+
+/// Where the streamed `reasoning` ends in the raw `generated` text, if it is this turn's.
+/// The raw text is the reasoning (perhaps with whitespace the parser trimmed) and then what
+/// was not streamed, which in a looping turn can repeat the reasoning's end: so the first
+/// match counts, of the whole reasoning, else of its last 200 characters searched from where
+/// the reasoning would end at the earliest. None if there is nothing to check against.
+fn streamed_end(generated: &str, reasoning: &str) -> Option<usize> {
+    let reasoning = reasoning.trim();
+    if reasoning.is_empty() {
+        return None;
+    }
+    if let Some(at) = generated.find(reasoning) {
+        return Some(at + reasoning.len());
+    }
+    let tail_start = reasoning
+        .char_indices()
+        .rev()
+        .nth(199)
+        .map_or(0, |(i, _)| i);
+    let tail = &reasoning[tail_start..];
+    let mut from = tail_start.min(generated.len());
+    while !generated.is_char_boundary(from) {
+        from -= 1;
+    }
+    generated[from..]
+        .find(tail)
+        .map(|at| from + at + tail.len())
 }
 
 /// How many trailing characters of a cut-off response the trace keeps.
@@ -1060,9 +1207,12 @@ fn has_tool_call_markup(s: &str) -> bool {
 }
 
 /// The turn produced reasoning and nothing else: no text, no parsed tool call. The agent
-/// never shows reasoning, so to it the turn is empty and the session ends. This happens
-/// when a model whose template opens the think block (Qwen4) never closes it: everything
-/// it writes, a tool call included, comes back as `reasoning_content` (llama.cpp #20809).
+/// never shows reasoning, so to it the turn is empty and the session ends with no patch.
+/// Observed on Qwen4 across quants (UD-IQ3_XXS, UD-Q4_K_M, Q8_0) when the model emits an EOS
+/// token mid-thought inside `<think>` (`finish_reason: "stop"`, `truncated = 0`, ending
+/// mid-sentence or mid-word; `qwen4exp` ships `<|endoftext|>`/248044 alongside
+/// `<|im_end|>`/248046), and also covers unclosed `<think>` blocks whose tool-call markup
+/// stays in `reasoning_content` (llama.cpp #20809).
 fn ended_in_reasoning(content: &str, reasoning: &str, tool_calls: &[(String, String)]) -> bool {
     tool_calls.is_empty() && content.trim().is_empty() && !reasoning.trim().is_empty()
 }
@@ -1450,6 +1600,38 @@ mod tests {
         );
     }
 
+    /// Where the streamed reasoning ends in the raw generated text.
+    #[test]
+    fn streamed_end_finds_where_the_streamed_reasoning_stops() {
+        // A turn looping in its reasoning: the lost part repeats the streamed tail, and the
+        // end is still the first match, not a later one inside the lost text.
+        let lp = "Hmm, wait — é ✓ let me redo this. ".repeat(12);
+        let generated = format!("{lp}{lp}</think>LOST");
+        assert_eq!(streamed_end(&generated, &lp), Some(lp.trim_end().len()));
+        // The streamed reasoning lost leading whitespace and ends in a whitespace run.
+        assert_eq!(
+            streamed_end("\nthink é\n\n\nmore", "think é\n\n\n"),
+            Some("\nthink é".len())
+        );
+        // An early character differs (whole text not found): the tail is searched from where
+        // the reasoning would end at the earliest, so a repeat before it is not taken, and a
+        // cut through a multi-byte character is moved to a boundary.
+        let tail = "✓".repeat(250);
+        let reasoning = format!("A{tail}");
+        let generated = format!("B{tail}{tail}LOST");
+        assert_eq!(streamed_end(&generated, &reasoning), Some(1 + tail.len()));
+        assert_eq!(
+            streamed_end("anything", " \n "),
+            None,
+            "nothing to check against"
+        );
+        assert_eq!(streamed_end("another generation", "my reasoning"), None);
+    }
+
+    /// The end of a lost turn that the server generated but did not stream.
+    const LOST_TEXT: &str =
+        "</think>\n\n<tool_call>\n<function=write>\n<parameter=path>\nsrc/vm.rs\n</parameter>";
+
     async fn mock_sse_handler(body: Bytes) -> Response {
         let req_val: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
         // Verify sampling override injected
@@ -1798,7 +1980,39 @@ mod tests {
     async fn proxy_flags_a_turn_that_ends_inside_its_reasoning() {
         let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let upstream_addr = upstream_listener.local_addr().unwrap();
-        let mock_app = Router::new().route("/v1/chat/completions", post(mock_sse_handler));
+        // llama-server's /slots (debug mode) holds the raw text of its last generation. Here it
+        // is the reasoning_plain turn's, whose end (closing the think block, then a tool
+        // call) the server generated but never streamed. Any other turn finds an unrelated
+        // generation there and saves nothing.
+        let slots_mode = Arc::new(Mutex::new(String::new()));
+        let seen = slots_mode.clone();
+        let mock_app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(move |body: Bytes| {
+                    let seen = seen.clone();
+                    async move {
+                        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                        *seen.lock().unwrap() =
+                            v["messages"][0]["content"].as_str().unwrap().to_string();
+                        mock_sse_handler(body).await
+                    }
+                }),
+            )
+            .route(
+                "/slots",
+                axum::routing::get(move || {
+                    let mode = slots_mode.lock().unwrap().clone();
+                    async move {
+                        let generated = if mode == "reasoning_plain" {
+                            format!("Let me think about the design some more.{LOST_TEXT}")
+                        } else {
+                            "some other generation".to_string()
+                        };
+                        axum::Json(serde_json::json!([{"id": 0, "generated": generated}]))
+                    }
+                }),
+            );
         tokio::spawn(async move {
             let _ = axum::serve(upstream_listener, mock_app).await;
         });
@@ -1851,6 +2065,41 @@ mod tests {
         );
         assert_eq!(lines[0].get("ended_in_reasoning"), None);
         assert_eq!(lines[0].get("reasoning_tail"), None);
+        // The exact request of each such turn is kept for a replay: the text the server's
+        // parser dropped is not recorded anywhere else. Normal turns save nothing, and nor
+        // does a stream cut before its finish chunk (its summary must not wait on /slots, and
+        // what the server made after the cut is not what the model was denied).
+        assert!(!dir.path().join("lost_turn_0.request.json").exists());
+        assert_eq!(lines[3].get("request_saved"), None, "{}", lines[3]);
+        assert_eq!(lines[3].get("generated_unavailable"), None, "{}", lines[3]);
+        assert!(!dir.path().join("lost_turn_3.request.json").exists());
+        for (seq, line) in lines.iter().enumerate().take(3).skip(1) {
+            let name = format!("lost_turn_{seq}.request.json");
+            assert_eq!(line["request_saved"], name.as_str(), "{line}");
+            let req: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(dir.path().join(&name)).unwrap()).unwrap();
+            assert_eq!(req["seed"], 42, "as sent upstream, settings applied");
+            assert!(req["messages"].is_array());
+        }
+        // The raw generated text of the turn, and what of it never reached the client.
+        assert_eq!(lines[2]["generated_saved"], "lost_turn_2.generated.txt");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("lost_turn_2.generated.txt")).unwrap(),
+            format!("Let me think about the design some more.{LOST_TEXT}")
+        );
+        assert_eq!(lines[2]["unstreamed_chars"], LOST_TEXT.chars().count());
+        assert_eq!(lines[2]["unstreamed_head"], LOST_TEXT);
+        // The slot held another generation: nothing saved, and the trace says why.
+        assert_eq!(lines[1].get("generated_saved"), None, "{}", lines[1]);
+        assert!(!dir.path().join("lost_turn_1.generated.txt").exists());
+        assert!(
+            lines[1]["generated_unavailable"]
+                .as_str()
+                .unwrap()
+                .contains("another generation"),
+            "{}",
+            lines[1]
+        );
         for (line, needle, malformed) in [
             (&lines[1], "<function=bash>", true),
             (&lines[2], "design some more", false),

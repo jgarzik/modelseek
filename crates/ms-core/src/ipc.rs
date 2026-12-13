@@ -116,6 +116,9 @@ pub struct InspectRunResponse {
     pub requests: Vec<LlmRequestRecord>,
     pub patch_diff: Option<String>,
     pub eval_log_tail: Option<String>,
+    /// Turn indices (`seq_idx`) that ended inside reasoning with no text or tool calls.
+    #[serde(default)]
+    pub ended_in_reasoning_turns: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,13 +155,18 @@ pub struct ValidateSuitesResponse {
     pub all_ok: bool,
 }
 
-/// Re-run finished runs that did not pass (`msc rerun`).
+/// Re-run finished runs (`msc rerun`): those that did not pass, or one named task's.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RerunRequest {
     /// Only runs of this task level (None: every level).
     pub level: Option<TaskLevel>,
-    /// Only runs of this model (None: every model).
+    /// Only runs of this model (None: every model), named by its id, a config id, or any
+    /// unique case-insensitive part of the model id (e.g. "Uncensored").
     pub model_id: Option<String>,
+    /// Only this task, by id or unique case-insensitive prefix (e.g. "C05"), re-run whatever
+    /// its outcome: it was asked for by name. None: the runs that did not pass.
+    #[serde(default)]
+    pub task: Option<String>,
     /// Report what would be re-run without changing anything.
     #[serde(default)]
     pub dry_run: bool,
