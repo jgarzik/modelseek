@@ -30,7 +30,8 @@ pub fn target_context_cap(default_ctx: u32, model_max_ctx: Option<u32>) -> u32 {
 /// (`..., 2M, 1.5M, 1M, 768K, 512K, 384K, 256K, 192K, 128K, 96K, 64K, 48K, 32K, 16K, ...`)
 /// until `floor`.
 pub fn context_rungs(top: u32, floor: u32) -> Vec<u32> {
-    if top == 0 || top < floor {
+    let floor = floor.max(1);
+    if top < floor {
         return Vec::new();
     }
     let mut out = vec![top];
