@@ -5557,6 +5557,85 @@ mod tests {
     }
 
     #[test]
+    fn stale_settings_reruns_invalidates_pre_fix_qwen4_only() {
+        use ms_core::model_settings::{RunSettings, Sampling};
+
+        let gguf = Sampling {
+            temperature: Some(1.0),
+            top_p: Some(0.95),
+            top_k: Some(20),
+            ..Sampling::default()
+        };
+        let q4 = config_model_settings("unsloth/Qwen4-35B-A3B-GGUF", "unsloth/Qwen4-35B-A3B-GGUF");
+        let q36 = config_model_settings("Qwen/Qwen3.6-35B-A3B", "ggml-org/Qwen3.6-35B-A3B-GGUF");
+
+        let mut cfg_q4 = mk_cfg(
+            "q4-cfg",
+            "art-q4",
+            HardwareTarget::GpuNvidia,
+            3,
+            ConfigStatus::Completed,
+            100,
+        );
+        cfg_q4.model_id = "unsloth/Qwen4-35B-A3B-GGUF".into();
+        let mut cfg_q36 = mk_cfg(
+            "q36-cfg",
+            "art-q36",
+            HardwareTarget::GpuNvidia,
+            3,
+            ConfigStatus::Completed,
+            100,
+        );
+        cfg_q36.model_id = "Qwen/Qwen3.6-35B-A3B".into();
+
+        let mk_stamped = |cfg_id: &str, task: &str, stamp: &str| {
+            let mut r = mk_run(cfg_id, task, true);
+            r.settings_stamp = Some(stamp.to_string());
+            r
+        };
+        let runs = vec![
+            // Pre-fix Qwen4 runs (both card-v1 and card-v2 before ban_tokens): must rerun.
+            mk_stamped("q4-cfg", "A01", "card-v1:bd0a9a63d551"),
+            mk_stamped("q4-cfg", "C01", "card-v2:44a0eb8f7124"),
+            // Existing Qwen3.6 runs (both card-v1 and card-v2): must stay valid.
+            mk_stamped("q36-cfg", "A01", "card-v1:5f8d86a4dd31"),
+            mk_stamped("q36-cfg", "C01", "card-v2:da471bcc1d55"),
+        ];
+        let current: HashMap<String, CurrentSettings> = [
+            (
+                "q4-cfg".to_string(),
+                CurrentSettings {
+                    settings: RunSettings::resolved(q4.as_ref(), &gguf, None, 0),
+                    gguf,
+                },
+            ),
+            (
+                "q36-cfg".to_string(),
+                CurrentSettings {
+                    settings: RunSettings::resolved(q36.as_ref(), &gguf, None, 0),
+                    gguf,
+                },
+            ),
+        ]
+        .into();
+
+        let mut plan = stale_settings_reruns(
+            &[cfg_q4, cfg_q36],
+            &current,
+            &suite(true),
+            &runs,
+            &no_holds(),
+            &[],
+        );
+        assert_eq!(plan.len(), 1, "only Qwen4 should be invalidated: {plan:?}");
+        plan[0].run_ids.sort();
+        assert_eq!(plan[0].config_id, "q4-cfg");
+        assert_eq!(plan[0].run_ids, vec!["run-q4-cfg-A01", "run-q4-cfg-C01"]);
+        assert_eq!(plan[0].reopen_status, ConfigStatus::Queued);
+        assert_eq!(plan[0].reopen_stage, 1);
+    }
+
+    #[test]
     fn rerun_failed_runs_of_a_level() {
         // "re-run all failed L3 tests for all models": every finished, not-passed run of the
         // level is planned (fails, timeouts, loop aborts, cancels), passes and other levels are
