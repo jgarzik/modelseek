@@ -218,10 +218,10 @@ enum Cmd {
     },
     /// Reclaim cached model weights and old raw run traces
     Gc {
-        /// Reclaim unreferenced cached model weights
+        /// Reclaim unreferenced non-pinned cached model weights (keeps top-N, finalists, and Pareto)
         #[arg(long)]
         models: bool,
-        /// Also delete pinned champion model weights if unreferenced
+        /// Also delete pinned (top-N, finalist, Pareto) cached model weights if unreferenced
         #[arg(long)]
         force_all_models: bool,
         /// Prune raw trace logs older than N days
