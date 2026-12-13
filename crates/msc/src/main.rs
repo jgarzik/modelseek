@@ -1145,8 +1145,18 @@ async fn main() -> Result<()> {
             render::print_runs(&runs);
         }
         Cmd::Inspect { run_id } => {
-            let mut resp: InspectRunResponse = if client.is_daemon_running().await {
-                client.get_json(&format!("/v1/runs/{run_id}")).await?
+            let resp: InspectRunResponse = if client.is_daemon_running().await {
+                let mut resp: InspectRunResponse =
+                    client.get_json(&format!("/v1/runs/{run_id}")).await?;
+                // Backfill from local proxy_trace when talking to an older daemon that omits the field.
+                if resp.ended_in_reasoning_turns.is_empty()
+                    && let Some(ref d) = resp.run.artifact_dir
+                {
+                    resp.ended_in_reasoning_turns =
+                        ms_core::log_io::read_ended_in_reasoning_turns(std::path::Path::new(d))
+                            .unwrap_or_default();
+                }
+                resp
             } else {
                 let conn = db_ro::open_readonly(&cfg.db_path())?;
                 let Some(run) = db_ro::get_run(&conn, &run_id)? else {
@@ -1183,14 +1193,6 @@ async fn main() -> Result<()> {
                     ended_in_reasoning_turns,
                 }
             };
-            // Backfill from local proxy_trace when talking to an older daemon that omits the field.
-            if resp.ended_in_reasoning_turns.is_empty()
-                && let Some(ref d) = resp.run.artifact_dir
-            {
-                resp.ended_in_reasoning_turns =
-                    ms_core::log_io::read_ended_in_reasoning_turns(std::path::Path::new(d))
-                        .unwrap_or_default();
-            }
             render::print_inspect(&resp);
         }
         Cmd::Logs {

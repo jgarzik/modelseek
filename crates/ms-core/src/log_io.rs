@@ -50,7 +50,9 @@ pub fn read_run_log_events(
     let br = BufReader::new(reader);
     let mut events = Vec::new();
     for line in br.lines() {
-        let line = line?;
+        let Ok(line) = line else {
+            break;
+        };
         if line.trim().is_empty() {
             continue;
         }
@@ -106,7 +108,9 @@ pub fn read_ended_in_reasoning_turns(run_dir: &Path) -> Result<Vec<u32>> {
     let br = BufReader::new(reader);
     let mut turns = Vec::new();
     for line in br.lines() {
-        let line = line?;
+        let Ok(line) = line else {
+            break;
+        };
         if line.trim().is_empty() {
             continue;
         }

@@ -9,13 +9,10 @@ use serde::Serialize;
 
 const GIB: f64 = (1024 * 1024 * 1024) as f64;
 
-/// Write `s` to `w`, returning `false` if the downstream reader closed the pipe (`BrokenPipe`).
+/// Write `s` to `w`, returning `false` if the write fails (e.g. `BrokenPipe` when a
+/// downstream reader like `head` closes stdout).
 fn write_text_to(w: &mut impl std::io::Write, s: &str) -> bool {
-    match w.write_all(s.as_bytes()) {
-        Ok(()) => true,
-        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => false,
-        Err(_) => false,
-    }
+    w.write_all(s.as_bytes()).is_ok()
 }
 
 /// Write `s` to stdout without panicking if stdout is a closed pipe (e.g. `msc inspect ... | head`).

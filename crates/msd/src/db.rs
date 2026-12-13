@@ -248,10 +248,7 @@ impl Db {
                  WHERE skip_or_fail_reason IS NOT NULL
                    AND (
                        status IN ('passed_l1', 'passed_l2', 'completed')
-                       OR (status = 'queued' AND (
-                           skip_or_fail_reason LIKE 'disqualified:%'
-                           OR skip_or_fail_reason LIKE 'pruned %'
-                       ))
+                       OR (status = 'queued' AND skip_or_fail_reason NOT LIKE 'weights changed upstream%')
                    )",
                 params![now],
             )?;
