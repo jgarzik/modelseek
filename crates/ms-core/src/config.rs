@@ -67,7 +67,7 @@ pub struct MsConfig {
     pub allow_root_fs: bool,
 
     // Storage caps & automatic disk hygiene
-    /// Maximum model cache size in GiB (`0` = adaptive: min(50% of headroom above reserve, 200 GiB)).
+    /// Maximum model cache size in GiB (`0` = adaptive: 50% of headroom above the free-disk reserve).
     pub max_model_cache_gb: u64,
     /// Minimum free disk reserve in GiB (combined with `min_free_disk_pct` via max(), floor 15 GiB).
     pub min_free_disk_gb: u64,

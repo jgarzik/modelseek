@@ -50,7 +50,7 @@ pub fn fs_free_bytes(path: &Path) -> Option<u64> {
 /// Compute adaptive storage limits protecting unrelated apps from ever running out of disk:
 /// - `min_free_bytes = max(cfg.min_free_disk_gb, cfg.min_free_disk_pct% of fs_total, 15 GiB)`
 /// - `max_cache_bytes`: explicit `cfg.max_model_cache_gb` when `> 0`, otherwise
-///   `min(50% of (fs_avail_above_floor + current_cache), 200 GiB)`.
+///   `50% of ((fs_avail + current_cache) - min_free_bytes)` with no hardcoded upper ceiling.
 pub fn compute_storage_budget(
     fs_total_bytes: u64,
     fs_avail_bytes: u64,
@@ -58,7 +58,6 @@ pub fn compute_storage_budget(
     cfg: &MsConfig,
 ) -> StorageBudget {
     const HARD_MIN_RESERVE: u64 = 15 * GIB;
-    const AUTO_CACHE_CAP: u64 = 200 * GIB;
 
     let pct_floor = ((fs_total_bytes as u128).saturating_mul(cfg.min_free_disk_pct.min(50) as u128)
         / 100) as u64;
@@ -70,9 +69,9 @@ pub fn compute_storage_budget(
         cfg.max_model_cache_gb.saturating_mul(GIB)
     } else {
         let headroom = fs_avail_bytes
-            .saturating_sub(min_free_bytes)
-            .saturating_add(current_cache_bytes);
-        (headroom / 2).min(AUTO_CACHE_CAP)
+            .saturating_add(current_cache_bytes)
+            .saturating_sub(min_free_bytes);
+        headroom / 2
     };
 
     StorageBudget {
@@ -843,15 +842,28 @@ pub(crate) mod tests {
     #[test]
     fn adaptive_storage_budget_protects_disk_headroom() {
         let mut cfg = MsConfig::default();
-        // Large 1 TiB drive with 780 GiB free, 20 GiB cached -> 10% floor (~102 GiB), auto cache capped at 200 GiB
+        // Large 1 TiB drive with 780 GiB free, 20 GiB cached -> 10% floor (~102.4 GiB),
+        // auto cache = 50% of (780 + 20 - 102.4) GiB with no arbitrary 200 GiB cap.
         let b_large = compute_storage_budget(1024 * GIB, 780 * GIB, 20 * GIB, &cfg);
-        assert_eq!(b_large.min_free_bytes, (1024 * GIB * 10) / 100);
-        assert_eq!(b_large.max_cache_bytes, 200 * GIB);
+        let expected_floor = (1024 * GIB * 10) / 100;
+        assert_eq!(b_large.min_free_bytes, expected_floor);
+        assert_eq!(b_large.max_cache_bytes, (800 * GIB - expected_floor) / 2);
+        assert!(
+            b_large.max_cache_bytes > 300 * GIB,
+            "1 TiB drive with 780 GiB free should scale past 200 GiB, got {}",
+            b_large.max_cache_bytes
+        );
 
         // Tight 200 GiB drive with 50 GiB free, 0 GiB cached -> 20 GiB floor, auto cache = 50% of 30 GiB = 15 GiB
         let b_tight = compute_storage_budget(200 * GIB, 50 * GIB, 0, &cfg);
         assert_eq!(b_tight.min_free_bytes, 20 * GIB);
         assert_eq!(b_tight.max_cache_bytes, 15 * GIB);
+
+        // Free space already dipped below reserve (10 GiB free < 20 GiB reserve) with 30 GiB cached:
+        // true headroom above floor if cache were empty is (10 + 30) - 20 = 20 GiB -> 10 GiB budget.
+        let b_below_floor = compute_storage_budget(200 * GIB, 10 * GIB, 30 * GIB, &cfg);
+        assert_eq!(b_below_floor.min_free_bytes, 20 * GIB);
+        assert_eq!(b_below_floor.max_cache_bytes, 10 * GIB);
 
         // Hard 15 GiB floor even if user misconfigures min_free_disk_gb = 0, min_free_disk_pct = 0
         cfg.min_free_disk_gb = 0;
