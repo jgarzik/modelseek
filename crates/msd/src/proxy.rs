@@ -14,8 +14,9 @@ use ms_core::types::LlmRequestRecord;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -206,6 +207,26 @@ pub struct RunProxyHandle {
     pub stop: ProxyStop,
 }
 
+/// Bind `sock_path` so that the socket's name gives nothing away about the host. Linux creates
+/// the server end of each connection in the connecting process's network namespace and names
+/// it after the listener, so the sandbox can read the bound name in its /proc/net/unix; bound
+/// by its real path, that names the host's home and data directories. Binding through a
+/// descriptor of the socket's directory (`/proc/self/fd/N/proxy.sock`) creates the same file
+/// but records only that neutral name.
+fn bind_without_host_path(sock_path: &Path) -> Result<UnixListener> {
+    let dir = sock_path
+        .parent()
+        .context("proxy socket path has no directory")?;
+    let file = sock_path
+        .file_name()
+        .context("proxy socket path has no file name")?;
+    let dir_fd = fs::File::open(dir).with_context(|| format!("opening {}", dir.display()))?;
+    let via_fd = Path::new("/proc/self/fd")
+        .join(dir_fd.as_raw_fd().to_string())
+        .join(file);
+    Ok(UnixListener::bind(via_fd)?)
+}
+
 impl RunProxyHandle {
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
@@ -229,7 +250,7 @@ impl RunProxyHandle {
             let _ = fs::remove_file(&sock_path);
         }
 
-        let listener = UnixListener::bind(&sock_path)
+        let listener = bind_without_host_path(&sock_path)
             .with_context(|| format!("binding proxy socket {}", sock_path.display()))?;
         fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
 
@@ -1446,6 +1467,49 @@ mod tests {
         assert!(summary.decode_tok_s.unwrap() >= 90.0);
         assert!(summary.ttft_p50_ms.is_some());
         assert!(!sock.exists(), "proxy socket should be removed on stop");
+    }
+
+    /// The sandbox sees the proxy socket's bound name: Linux creates the server end of a
+    /// connection in the connecting (sandbox) network namespace with the listener's name, so
+    /// it shows in the sandbox's /proc/net/unix. Live, that leaked the host's home directory
+    /// and data path to a model probing its sandbox. The name must not contain the host path.
+    #[tokio::test]
+    async fn proxy_socket_name_does_not_reveal_the_host_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("sock_run-x").join("proxy.sock");
+        let proxy = RunProxyHandle::start(
+            "run-test".into(),
+            sock.clone(),
+            "http://127.0.0.1:9".into(),
+            dir.path().join("proxy_trace.jsonl"),
+            RunSettings {
+                model: None,
+                seed: 42,
+                sampling: None,
+            },
+            LoopLimits {
+                max_identical_repeats: 4,
+                max_same_tool_repeats: 8,
+                max_turns: 0,
+            },
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(sock.exists(), "socket still at its real path");
+        let client = UnixStream::connect(&sock).await.unwrap();
+        let peer = client.peer_addr().unwrap();
+        let name = peer.as_pathname().map(|p| p.display().to_string());
+        let host = dir.path().display().to_string();
+        assert!(
+            !name.as_deref().unwrap_or("").contains(&host),
+            "socket name {name:?} reveals host dir {host}"
+        );
+        drop(client);
+        proxy.stop_and_summarize().await;
+        assert!(!sock.exists());
     }
 
     /// A turn whose whole output came back as reasoning (no text, no parsed call) ends the
