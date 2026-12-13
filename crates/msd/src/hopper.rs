@@ -3373,6 +3373,9 @@ async fn execute_single_run(
     .await;
 
     let proxy_sum = proxy.stop_and_summarize().await;
+    if let Some(line) = proxy_sum.prompt_cache_line() {
+        log_writer.append(LogStream::Proxy, line);
+    }
     let telem = sampler.stop().await;
     drop(sock_guard);
 

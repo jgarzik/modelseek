@@ -143,6 +143,28 @@ pub struct ProxySummary {
     pub loop_aborted: bool,
     /// Stopped at the turn cap (`LoopLimits::max_turns`), not for a loop.
     pub turn_limited: bool,
+    /// Prompt tokens the server reused from its cache, and those it had to process.
+    pub prompt_cached_tokens: u64,
+    pub prompt_processed_tokens: u64,
+    /// Turns after the first that reprocessed more than half their prompt: the cache was lost.
+    pub cache_loss_turns: u64,
+}
+
+impl ProxySummary {
+    /// The run log's account of the prompt cache, when the server reported it.
+    pub fn prompt_cache_line(&self) -> Option<String> {
+        let total = self.prompt_cached_tokens + self.prompt_processed_tokens;
+        (total > 0).then(|| {
+            format!(
+                "[proxy] prompt cache: reused {} of {} prompt tokens ({:.0}%), cache lost on {} of {} turns",
+                self.prompt_cached_tokens,
+                total,
+                100.0 * self.prompt_cached_tokens as f64 / total as f64,
+                self.cache_loss_turns,
+                self.total_requests,
+            )
+        })
+    }
 }
 
 /// How the proxy tells the sandbox to stop the agent: `notify` fires on a tool-call loop or on
@@ -173,6 +195,9 @@ struct ProxyAccumulator {
     valid_tool_calls: u64,
     malformed_tool_calls: u64,
     repeated_cmd_loops: u64,
+    prompt_cached_tokens: u64,
+    prompt_processed_tokens: u64,
+    cache_loss_turns: u64,
     last_tool_signature: Option<String>,
     consecutive_repeats: u32,
     last_non_mutating_tool: Option<String>,
@@ -342,6 +367,9 @@ impl RunProxyHandle {
             repeated_cmd_loops: acc.repeated_cmd_loops,
             loop_aborted: self.state.loop_aborted.load(Ordering::Relaxed),
             turn_limited: self.state.turn_limited.load(Ordering::Relaxed),
+            prompt_cached_tokens: acc.prompt_cached_tokens,
+            prompt_processed_tokens: acc.prompt_processed_tokens,
+            cache_loss_turns: acc.cache_loss_turns,
         }
     }
 }
@@ -515,6 +543,7 @@ struct StreamParseState {
     chunk_count: u64,
     /// Streamed reasoning pieces: llama.cpp sends one per generated token.
     reasoning_chunks: u64,
+    prompt_cache: PromptCache,
     prompt_ms: Option<f64>,
     predicted_ms: Option<f64>,
     finish_reason: Option<String>,
@@ -604,6 +633,7 @@ impl StreamParseState {
             &mut self.prefill_tok_s,
             &mut self.decode_tok_s,
         );
+        self.prompt_cache = self.prompt_cache.merge(PromptCache::from_timings(&val));
         let (p, g) = crate::budget::llama_service_ms(&val);
         self.prompt_ms = p.or(self.prompt_ms);
         self.predicted_ms = g.or(self.predicted_ms);
@@ -747,6 +777,7 @@ async fn handle_chat_completion(
                     &[],
                     "",
                     "",
+                    PromptCache::default(),
                     &known_tools,
                     serde_json::Map::new(),
                 )
@@ -848,6 +879,7 @@ async fn handle_chat_completion(
                 &calls,
                 &parser.content,
                 &parser.reasoning,
+                parser.prompt_cache,
                 &known_tools,
                 turn_end_fields(
                     parser.finish_reason.as_deref(),
@@ -886,9 +918,11 @@ async fn handle_chat_completion(
     let mut reasoning = String::new();
     let mut finish_reason: Option<String> = None;
     let mut service_ms = (None, None);
+    let mut prompt_cache = PromptCache::default();
 
     if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
         service_ms = crate::budget::llama_service_ms(&val);
+        prompt_cache = PromptCache::from_timings(&val);
         extract_usage_and_timings(
             &val,
             &mut prompt_tokens,
@@ -957,6 +991,7 @@ async fn handle_chat_completion(
         &calls,
         &content,
         &reasoning,
+        prompt_cache,
         &known_tools,
         turn_end_fields(finish_reason.as_deref(), &content, &reasoning, &calls),
     )
@@ -973,6 +1008,42 @@ async fn handle_chat_completion(
 
 /// How many trailing characters of a cut-off response the trace keeps.
 const CUT_OFF_TAIL_CHARS: usize = 4000;
+
+/// How llama.cpp served a call's prompt (`timings.cache_n` / `timings.prompt_n`): tokens reused
+/// from its prompt cache and tokens it processed. Absent when the server does not report them.
+#[derive(Debug, Clone, Copy, Default)]
+struct PromptCache {
+    cached: Option<u64>,
+    processed: Option<u64>,
+}
+
+impl PromptCache {
+    fn from_timings(val: &serde_json::Value) -> Self {
+        let get = |k: &str| {
+            val.get("timings")
+                .and_then(|t| t.get(k))
+                .and_then(|v| v.as_u64())
+        };
+        Self {
+            cached: get("cache_n"),
+            processed: get("prompt_n"),
+        }
+    }
+
+    /// Fill in what a later chunk reports, keeping what an earlier one did.
+    fn merge(self, later: Self) -> Self {
+        Self {
+            cached: later.cached.or(self.cached),
+            processed: later.processed.or(self.processed),
+        }
+    }
+
+    /// Most of the prompt had to be processed again: on any turn but the first, the cache
+    /// was lost.
+    fn mostly_processed(self) -> bool {
+        matches!((self.cached, self.processed), (Some(c), Some(p)) if p > c)
+    }
+}
 
 /// Raw tool-call markup (Qwen XML or Hermes JSON style) in text the server did not parse.
 fn has_tool_call_markup(s: &str) -> bool {
@@ -1053,6 +1124,7 @@ async fn record_turn(
     tool_calls: &[(String, String)],
     content: &str,
     reasoning: &str,
+    prompt_cache: PromptCache,
     known_tools: &HashSet<String>,
     end_fields: serde_json::Map<String, serde_json::Value>,
 ) {
@@ -1113,6 +1185,11 @@ async fn record_turn(
         acc.total_input_tokens += prompt_tokens.unwrap_or(0);
         acc.total_output_tokens += completion_tokens.unwrap_or(0);
         acc.total_reason_tokens += reasoning_tokens.unwrap_or(0);
+        acc.prompt_cached_tokens += prompt_cache.cached.unwrap_or(0);
+        acc.prompt_processed_tokens += prompt_cache.processed.unwrap_or(0);
+        if seq_idx > 0 && prompt_cache.mostly_processed() {
+            acc.cache_loss_turns += 1;
+        }
         acc.total_tool_calls += total_tcs;
         acc.valid_tool_calls += valid_count;
         acc.malformed_tool_calls += malformed_count;
@@ -1206,6 +1283,12 @@ async fn record_turn(
         "turn_limit_reached": turn_limit_reached,
     });
     if let Some(obj) = trace_obj.as_object_mut() {
+        if let Some(c) = prompt_cache.cached {
+            obj.insert("prompt_cached".into(), c.into());
+        }
+        if let Some(p) = prompt_cache.processed {
+            obj.insert("prompt_processed".into(), p.into());
+        }
         obj.extend(end_fields);
     }
     if let Ok(mut f) = st.trace_file.lock() {
@@ -1387,6 +1470,18 @@ mod tests {
                 "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Look\"}}]}\n\n",
                 "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}}]}}]}\n\n",
                 "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":9,\"completion_tokens_details\":{\"reasoning_tokens\":7}},\"timings\":{\"prompt_per_second\":1500.0,\"predicted_per_second\":90.0}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            // The server reused 900 of the 1000 prompt tokens from its cache.
+            "cached" => concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]}}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":9},\"timings\":{\"cache_n\":900,\"prompt_n\":100,\"prompt_per_second\":1500.0,\"predicted_per_second\":90.0}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            // The cache was lost: the whole prompt was processed again.
+            "recomputed" => concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}}]}}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":1100,\"completion_tokens\":9},\"timings\":{\"cache_n\":0,\"prompt_n\":1100,\"prompt_per_second\":1500.0,\"predicted_per_second\":90.0}}\n\n",
                 "data: [DONE]\n\n"
             ),
             "reasoning_plain" => concat!(
@@ -1585,6 +1680,69 @@ mod tests {
         assert_eq!(lines[1]["reasoning_tokens"], 3);
         assert_eq!(lines[2]["reasoning_tokens"], 7);
         assert_eq!(summary.total_reason_tokens, 10);
+    }
+
+    /// Hybrid-attention models are reported to lose llama.cpp's prompt cache in agent loops
+    /// and reprocess the whole prompt, which the time budget charges them for. The proxy
+    /// records per turn how much of the prompt the server reused and how much it processed,
+    /// and per run the totals and the turns after the first that reprocessed most of it.
+    #[tokio::test]
+    async fn proxy_measures_prompt_cache_reuse() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let mock_app = Router::new().route("/v1/chat/completions", post(mock_sse_handler));
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, mock_app).await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("proxy.sock");
+        let trace = dir.path().join("proxy_trace.jsonl");
+        let proxy = RunProxyHandle::start(
+            "run-test".into(),
+            sock.clone(),
+            format!("http://{upstream_addr}"),
+            trace.clone(),
+            RunSettings {
+                model: None,
+                seed: 42,
+                sampling: None,
+            },
+            LoopLimits {
+                max_identical_repeats: 4,
+                max_same_tool_repeats: 8,
+                max_turns: 0,
+            },
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // The first turn has nothing to reuse: a full reprocess there is no cache loss.
+        send_uds_chat(&sock, "recomputed").await;
+        send_uds_chat(&sock, "cached").await;
+        send_uds_chat(&sock, "recomputed").await;
+        send_uds_chat(&sock, "ok").await; // no cache figures from the server
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let summary = proxy.stop_and_summarize().await;
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[1]["prompt_cached"], 900);
+        assert_eq!(lines[1]["prompt_processed"], 100);
+        assert_eq!(lines[2]["prompt_cached"], 0);
+        assert_eq!(lines[2]["prompt_processed"], 1100);
+        assert_eq!(lines[3].get("prompt_cached"), None);
+        assert_eq!(summary.prompt_cached_tokens, 900);
+        assert_eq!(summary.prompt_processed_tokens, 1100 + 100 + 1100);
+        assert_eq!(summary.cache_loss_turns, 1);
+        assert_eq!(
+            summary.prompt_cache_line().unwrap(),
+            "[proxy] prompt cache: reused 900 of 3200 prompt tokens (28%), cache lost on 1 of 4 turns"
+        );
+        assert_eq!(ProxySummary::default().prompt_cache_line(), None);
     }
 
     /// A turn whose whole output came back as reasoning (no text, no parsed call) ends the
