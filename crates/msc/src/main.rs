@@ -197,13 +197,19 @@ enum Cmd {
         #[command(subcommand)]
         action: SuiteCmd,
     },
-    /// Re-run finished runs that did not pass (fails, timeouts, loop aborts, errors,
-    /// cancels) at one task level: they are archived and their configs re-opened
+    /// Re-run a task of a model (`msc rerun Uncensored C05`), or the runs that did not pass
+    /// (fails, timeouts, loop aborts, errors, cancels) at a level (`--level L3`). The old runs
+    /// are archived and the work is queued like any other
     Rerun {
-        /// Task level to re-run (L1, L2 or L3)
-        #[arg(long)]
-        level: TaskLevel,
-        /// Only this model (default: every model)
+        /// Model: its id, a config id (one quant), or any unique part of the id (e.g. Uncensored)
+        #[arg(conflicts_with = "model")]
+        target: Option<String>,
+        /// Task: its id or a unique prefix (e.g. C05); re-run whatever its outcome
+        task: Option<String>,
+        /// Task level whose runs that did not pass are re-run (L1, L2 or L3); needed without a task
+        #[arg(long, required_unless_present = "task")]
+        level: Option<TaskLevel>,
+        /// Same as the model argument
         #[arg(long)]
         model: Option<String>,
         /// Show what would be re-run without changing anything
@@ -1369,6 +1375,8 @@ async fn main() -> Result<()> {
             }
         },
         Cmd::Rerun {
+            target,
+            task,
             level,
             model,
             dry_run,
@@ -1378,8 +1386,9 @@ async fn main() -> Result<()> {
                 .post_json(
                     "/v1/runs/rerun",
                     &ms_core::RerunRequest {
-                        level: Some(level),
-                        model_id: model,
+                        level,
+                        model_id: target.or(model),
+                        task,
                         dry_run,
                     },
                 )
@@ -1576,6 +1585,34 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Err(std::io::ErrorKind::BrokenPipe.into())
         }
+    }
+
+    /// `msc rerun <model> <task>` queues one task; a level is needed only without a task.
+    #[test]
+    fn rerun_takes_a_model_and_a_task() {
+        use clap::Parser;
+        let rerun = |args: &[&str]| {
+            Cli::try_parse_from(["msc", "rerun"].iter().chain(args)).map(|c| match c.cmd {
+                Cmd::Rerun {
+                    target,
+                    task,
+                    level,
+                    model,
+                    ..
+                } => (target, task, level, model),
+                _ => panic!("not rerun"),
+            })
+        };
+        assert_eq!(
+            rerun(&["Uncensored", "C05"]).unwrap(),
+            (Some("Uncensored".into()), Some("C05".into()), None, None)
+        );
+        assert_eq!(
+            rerun(&["--level", "L3", "--model", "m"]).unwrap(),
+            (None, None, Some(TaskLevel::L3), Some("m".into()))
+        );
+        assert!(rerun(&["Uncensored"]).is_err(), "no task and no level");
+        assert!(rerun(&["a", "C05", "--model", "b"]).is_err(), "two models");
     }
 
     #[test]

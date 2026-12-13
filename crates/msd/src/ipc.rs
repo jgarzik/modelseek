@@ -536,7 +536,8 @@ fn event_stream(st: Arc<DaemonState>) -> impl Stream<Item = Result<Event, Infall
     futures_util::StreamExt::take_until(init_ev.chain(live), stop)
 }
 
-/// Plan re-running finished runs that did not pass (see `hopper::failed_run_reruns`) and, unless
+/// Plan re-running finished runs (see `hopper::failed_run_reruns`; a request naming no or
+/// several models or tasks is a 400 with what it matched) and, unless
 /// `dry_run`, queue it for the scheduler worker, which archives them and re-opens their configs
 /// between runs.
 async fn post_rerun(
@@ -544,9 +545,14 @@ async fn post_rerun(
     Json(req): Json<ms_core::RerunRequest>,
 ) -> Result<Json<ms_core::RerunResponse>, ApiError> {
     st.touch_activity();
-    let plan = hopper::plan_rerun_request(&st, &req)
-        .await
-        .map_err(|e| err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
+    let plan = hopper::plan_rerun_request(&st, &req).await.map_err(|e| {
+        let code = if e.is::<hopper::RerunTargetError>() {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        err_resp(code, e.to_string())
+    })?;
     let dry_run = req.dry_run;
     if !dry_run && !plan.is_empty() {
         st.queue_rerun(req);

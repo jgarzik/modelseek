@@ -1655,23 +1655,120 @@ fn plan_reopen(
     }
 }
 
-/// Finished runs that did not pass (fails, timeouts, loop aborts, errors, cancels), at
-/// `level` (all levels if None) and of `model_id` (all if None), planned for re-running: the
-/// user's "re-run failed tests" (`msc rerun`). Skipped like the timeout re-runs: held models,
-/// configs on devices outside `enabled` (empty = all), and errored, skipped or dropped configs.
+/// What a `msc rerun` request selects, resolved against the configs and tasks.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct RerunFilter {
+    /// Only runs of this task level (None: every level).
+    pub level: Option<TaskLevel>,
+    /// Only these configs (None: every config).
+    pub configs: Option<HashSet<String>>,
+    /// Only this task's runs, whatever their outcome (None: the runs that did not pass).
+    pub task: Option<String>,
+}
+
+/// A `msc rerun` request naming something that does not exist, or more than one thing.
+#[derive(Debug)]
+pub struct RerunTargetError(pub String);
+
+impl std::fmt::Display for RerunTargetError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for RerunTargetError {}
+
+/// Resolve what `msc rerun` names. The model: its exact id, else a config id, else any
+/// case-insensitive part of a model id that only one model has (every config of a model is
+/// meant; a config id picks one). The task: its exact id, else a case-insensitive prefix only
+/// one task has. Without a task a level is required, so a bare model name never re-runs every
+/// failed run at every level by accident.
+pub fn resolve_rerun(
+    req: &ms_core::RerunRequest,
+    cfgs: &[ConfigRecord],
+    tasks: &[TaskRecord],
+) -> std::result::Result<RerunFilter, String> {
+    let configs_of = |model: &str| -> HashSet<String> {
+        cfgs.iter()
+            .filter(|c| c.model_id == model)
+            .map(|c| c.id.clone())
+            .collect()
+    };
+    let configs = match req.model_id.as_deref() {
+        None => None,
+        Some(sel) if cfgs.iter().any(|c| c.model_id == sel) => Some(configs_of(sel)),
+        Some(sel) if cfgs.iter().any(|c| c.id == sel) => Some([sel.to_string()].into()),
+        Some(sel) => {
+            let low = sel.to_lowercase();
+            let mut models: Vec<&str> = cfgs
+                .iter()
+                .map(|c| c.model_id.as_str())
+                .filter(|m| m.to_lowercase().contains(&low))
+                .collect();
+            models.sort_unstable();
+            models.dedup();
+            match models.as_slice() {
+                [] => return Err(format!("no model or config matches \"{sel}\"")),
+                [one] => Some(configs_of(one)),
+                many => {
+                    return Err(format!(
+                        "\"{sel}\" matches several models: {}; name one",
+                        many.join(", ")
+                    ));
+                }
+            }
+        }
+    };
+    let task = match req.task.as_deref() {
+        None => None,
+        Some(sel) if tasks.iter().any(|t| t.id == sel) => Some(sel.to_string()),
+        Some(sel) => {
+            let low = sel.to_lowercase();
+            let mut ids: Vec<&str> = tasks
+                .iter()
+                .map(|t| t.id.as_str())
+                .filter(|id| id.to_lowercase().starts_with(&low))
+                .collect();
+            ids.sort_unstable();
+            match ids.as_slice() {
+                [] => return Err(format!("no task matches \"{sel}\"")),
+                [one] => Some(one.to_string()),
+                many => {
+                    return Err(format!(
+                        "\"{sel}\" matches several tasks: {}; name one",
+                        many.join(", ")
+                    ));
+                }
+            }
+        }
+    };
+    if task.is_none() && req.level.is_none() {
+        return Err("name a task or a level (--level L1, L2 or L3)".into());
+    }
+    Ok(RerunFilter {
+        level: req.level,
+        configs,
+        task,
+    })
+}
+
+/// Finished runs selected by `filter`, planned for re-running (`msc rerun`): a named task's
+/// runs whatever their outcome, else those that did not pass (fails, timeouts, loop aborts,
+/// errors, cancels), at the filter's level and configs. Skipped like the timeout re-runs: held
+/// models, configs on devices outside `enabled` (empty = all), and errored, skipped or dropped
+/// configs.
 pub fn failed_run_reruns(
     all_cfgs: &[ConfigRecord],
     tasks: &[TaskRecord],
     runs: &[RunRecord],
-    level_filter: Option<TaskLevel>,
-    model_id: Option<&str>,
+    filter: &RerunFilter,
     held_models: &std::collections::HashSet<String>,
     enabled: &[HardwareTarget],
 ) -> Vec<RerunPlan> {
     let level: HashMap<&str, TaskLevel> = tasks.iter().map(|t| (t.id.as_str(), t.level)).collect();
     let mut out = Vec::new();
     for c in all_cfgs {
-        if model_id.is_some_and(|m| m != c.model_id)
+        if filter.configs.as_ref().is_some_and(|s| !s.contains(&c.id))
             || held_models.contains(&c.model_id)
             || !(enabled.is_empty() || enabled.contains(&c.device))
             || matches!(
@@ -1681,19 +1778,22 @@ pub fn failed_run_reruns(
         {
             continue;
         }
-        let failed: Vec<&RunRecord> = runs
+        let picked: Vec<&RunRecord> = runs
             .iter()
             .filter(|r| {
                 r.config_id == c.id
                     && r.status.is_finished()
-                    && r.passed != Some(true)
+                    && match &filter.task {
+                        Some(t) => r.task_id == *t,
+                        None => r.passed != Some(true),
+                    }
                     && level
                         .get(r.task_id.as_str())
-                        .is_some_and(|l| level_filter.is_none_or(|f| f == *l))
+                        .is_some_and(|l| filter.level.is_none_or(|f| f == *l))
             })
             .collect();
-        if !failed.is_empty() {
-            out.push(plan_reopen(c, &failed, &level));
+        if !picked.is_empty() {
+            out.push(plan_reopen(c, &picked, &level));
         }
     }
     out
@@ -1729,12 +1829,12 @@ pub async fn plan_rerun_request(
         .filter(|m| !matches!(m.status, ModelStatus::Completed | ModelStatus::Active))
         .map(|m| m.id.clone())
         .collect();
+    let filter = resolve_rerun(req, &cfgs, &tasks).map_err(RerunTargetError)?;
     Ok(failed_run_reruns(
         &cfgs,
         &tasks,
         &runs,
-        req.level,
-        req.model_id.as_deref(),
+        &filter,
         &held,
         &st.cfg.enabled_devices,
     ))
@@ -5192,15 +5292,12 @@ mod tests {
         runs.extend(runs_for("clean", 4));
         runs.push(mk_run("clean", "C01", true));
 
-        let mut got = failed_run_reruns(
-            &cfgs,
-            &tasks,
-            &runs,
-            Some(TaskLevel::L3),
-            None,
-            &no_holds(),
-            &[],
-        );
+        let l3 = |configs: Option<&[&str]>| RerunFilter {
+            level: Some(TaskLevel::L3),
+            configs: configs.map(|ids| ids.iter().map(|s| s.to_string()).collect()),
+            task: None,
+        };
+        let mut got = failed_run_reruns(&cfgs, &tasks, &runs, &l3(None), &no_holds(), &[]);
         got.sort_by(|a, b| a.config_id.cmp(&b.config_id));
         let mut ids: Vec<Vec<String>> = got.iter().map(|r| r.run_ids.clone()).collect();
         ids.iter_mut().for_each(|v| v.sort());
@@ -5225,40 +5322,184 @@ mod tests {
             &cfgs,
             &tasks,
             &runs,
-            Some(TaskLevel::L3),
-            Some("m"),
+            &l3(Some(&["done", "live", "clean"])),
             &no_holds(),
             &[],
         );
         assert_eq!(same_model.len(), 2, "mk_cfg models are all \"m\"");
         assert!(
-            failed_run_reruns(
-                &cfgs,
-                &tasks,
-                &runs,
-                Some(TaskLevel::L3),
-                Some("other"),
-                &no_holds(),
-                &[]
-            )
-            .is_empty()
+            failed_run_reruns(&cfgs, &tasks, &runs, &l3(Some(&[])), &no_holds(), &[]).is_empty()
         );
         let held: std::collections::HashSet<String> = ["m".to_string()].into();
-        assert!(
-            failed_run_reruns(&cfgs, &tasks, &runs, Some(TaskLevel::L3), None, &held, &[])
-                .is_empty()
-        );
+        assert!(failed_run_reruns(&cfgs, &tasks, &runs, &l3(None), &held, &[]).is_empty());
         assert!(
             failed_run_reruns(
                 &cfgs,
                 &tasks,
                 &runs,
-                Some(TaskLevel::L3),
-                None,
+                &l3(None),
                 &no_holds(),
                 &[HardwareTarget::Cpu]
             )
             .is_empty()
+        );
+    }
+
+    fn rerun_req(
+        model: Option<&str>,
+        task: Option<&str>,
+        level: Option<TaskLevel>,
+    ) -> ms_core::RerunRequest {
+        ms_core::RerunRequest {
+            level,
+            model_id: model.map(Into::into),
+            task: task.map(Into::into),
+            dry_run: false,
+        }
+    }
+
+    fn named_cfgs() -> Vec<ConfigRecord> {
+        let mk = |id: &str, model: &str| {
+            let mut c = mk_cfg(
+                id,
+                id,
+                HardwareTarget::GpuNvidia,
+                3,
+                ConfigStatus::Completed,
+                100,
+            );
+            c.model_id = model.into();
+            c
+        };
+        vec![
+            mk("cfgA1", "unsloth/Qwen4-35B-A3B-GGUF"),
+            mk("cfgB1", "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"),
+            mk("cfgB2", "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"),
+        ]
+    }
+
+    fn named_tasks() -> Vec<TaskRecord> {
+        vec![
+            mk_task("C03-c-arena", TaskLevel::L3),
+            mk_task("C05-rust-vm", TaskLevel::L3),
+            mk_task("C10-python", TaskLevel::L3),
+        ]
+    }
+
+    /// `msc rerun <model> <task>`: the model is named the way a person would (exact id, config
+    /// id, or any unique part of the id, any case) and the task by id or unique prefix.
+    #[test]
+    fn rerun_resolves_a_model_and_task_named_like_a_person_would() {
+        let (cfgs, tasks) = (named_cfgs(), named_tasks());
+        let set = |ids: &[&str]| Some(ids.iter().map(|s| s.to_string()).collect::<HashSet<_>>());
+        let f = resolve_rerun(
+            &rerun_req(Some("uncensored"), Some("c05"), None),
+            &cfgs,
+            &tasks,
+        )
+        .unwrap();
+        assert_eq!(
+            f.configs,
+            set(&["cfgB1", "cfgB2"]),
+            "every config of the model"
+        );
+        assert_eq!(f.task.as_deref(), Some("C05-rust-vm"));
+        let f = resolve_rerun(&rerun_req(Some("cfgB2"), Some("C05"), None), &cfgs, &tasks).unwrap();
+        assert_eq!(f.configs, set(&["cfgB2"]), "a config id picks one quant");
+        let f = resolve_rerun(
+            &rerun_req(
+                Some("unsloth/Qwen4-35B-A3B-GGUF"),
+                None,
+                Some(TaskLevel::L3),
+            ),
+            &cfgs,
+            &tasks,
+        )
+        .unwrap();
+        assert_eq!(f.configs, set(&["cfgA1"]));
+        assert_eq!(f.task, None);
+        // Exact id wins over a substring that also matches another model.
+        let e =
+            resolve_rerun(&rerun_req(Some("Qwen4"), Some("C05"), None), &cfgs, &tasks).unwrap_err();
+        assert!(
+            e.contains("unsloth/Qwen4-35B-A3B-GGUF")
+                && e.contains("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"),
+            "{e}"
+        );
+        let e =
+            resolve_rerun(&rerun_req(Some("llama"), Some("C05"), None), &cfgs, &tasks).unwrap_err();
+        assert!(e.contains("no model or config"), "{e}");
+        let e = resolve_rerun(
+            &rerun_req(Some("uncensored"), Some("C"), None),
+            &cfgs,
+            &tasks,
+        )
+        .unwrap_err();
+        assert!(e.contains("C03-c-arena") && e.contains("C10-python"), "{e}");
+        let e = resolve_rerun(
+            &rerun_req(Some("uncensored"), Some("Z9"), None),
+            &cfgs,
+            &tasks,
+        )
+        .unwrap_err();
+        assert!(e.contains("no task"), "{e}");
+        let e =
+            resolve_rerun(&rerun_req(Some("uncensored"), None, None), &cfgs, &tasks).unwrap_err();
+        assert!(e.contains("task or a level"), "{e}");
+        // No model: every model, as before.
+        let f = resolve_rerun(&rerun_req(None, None, Some(TaskLevel::L3)), &cfgs, &tasks).unwrap();
+        assert_eq!(f.configs, None);
+    }
+
+    /// A named task is re-run whatever its outcome (the user asked for it by name), only for
+    /// the named model's configs; without a task only failed runs at the level are.
+    #[test]
+    fn rerun_of_a_named_task_queues_just_that_task() {
+        let (cfgs, tasks) = (named_cfgs(), named_tasks());
+        let runs = vec![
+            mk_run("cfgB1", "C03-c-arena", false),
+            mk_run("cfgB1", "C05-rust-vm", false),
+            mk_run("cfgB2", "C05-rust-vm", true),
+            mk_run("cfgA1", "C05-rust-vm", false),
+        ];
+        let ids = |plan: Vec<RerunPlan>| {
+            let mut v: Vec<String> = plan.into_iter().flat_map(|p| p.run_ids).collect();
+            v.sort();
+            v
+        };
+        let f = resolve_rerun(
+            &rerun_req(Some("Uncensored"), Some("C05"), None),
+            &cfgs,
+            &tasks,
+        )
+        .unwrap();
+        assert_eq!(
+            ids(failed_run_reruns(
+                &cfgs,
+                &tasks,
+                &runs,
+                &f,
+                &no_holds(),
+                &[]
+            )),
+            vec!["run-cfgB1-C05-rust-vm", "run-cfgB2-C05-rust-vm"]
+        );
+        let f = resolve_rerun(
+            &rerun_req(Some("Uncensored"), None, Some(TaskLevel::L3)),
+            &cfgs,
+            &tasks,
+        )
+        .unwrap();
+        assert_eq!(
+            ids(failed_run_reruns(
+                &cfgs,
+                &tasks,
+                &runs,
+                &f,
+                &no_holds(),
+                &[]
+            )),
+            vec!["run-cfgB1-C03-c-arena", "run-cfgB1-C05-rust-vm"]
         );
     }
 
@@ -5735,6 +5976,7 @@ mod tests {
         st.queue_rerun(ms_core::RerunRequest {
             level: Some(TaskLevel::L3),
             model_id: None,
+            task: None,
             dry_run: false,
         });
         // Nothing changes until the worker gets to it.
