@@ -87,7 +87,12 @@ pub struct MsConfig {
     pub max_runs_storage_gb: u64,
     pub min_docker_free_gb: u64,
     pub max_log_bytes: u64,
+    /// Eagerly delete unreferenced non-pinned weights immediately when a model completes
+    /// (`false` by default: keep completed weights cached up to the storage budget and evict
+    /// incrementally by priority/LRU only when space is needed).
     pub delete_models_on_complete: bool,
+    /// Number of top-ranked qualified models to pin in cache (alongside Pareto-frontier models
+    /// and Stage-3 waiting finalists when `> 0`; `0` disables pinning).
     pub keep_top_n_models: usize,
 
     // Qualification defaults
@@ -168,8 +173,8 @@ impl Default for MsConfig {
             max_runs_storage_gb: 10,
             min_docker_free_gb: 3,
             max_log_bytes: 64 * 1024 * 1024,
-            delete_models_on_complete: true,
-            keep_top_n_models: 1,
+            delete_models_on_complete: false,
+            keep_top_n_models: 3,
 
             default_quants: vec!["Q4_K_M".to_string(), "Q8_0".to_string()],
             // Always maximize coding context window: 0 = uncapped (target full native context
