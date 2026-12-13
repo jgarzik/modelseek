@@ -2355,6 +2355,7 @@ enum EvictTier {
 struct CacheCandidate {
     artifact_id: String,
     tier: EvictTier,
+    on_disk_bytes: u64,
     best_rank: usize,
     score_millipoints: i64,
     max_priority: i32,
@@ -2549,9 +2550,16 @@ async fn collect_cache_candidates(
                     _ => fetched,
                 };
 
+                let on_disk_bytes = if dir.exists() {
+                    dir_size_bytes(&dir)
+                } else {
+                    0
+                };
+
                 list.push(CacheCandidate {
                     artifact_id: a.id.clone(),
                     tier,
+                    on_disk_bytes,
                     best_rank: best_rank_by_art.get(&a.id).copied().unwrap_or(usize::MAX),
                     score_millipoints: best_score_by_art.get(&a.id).copied().unwrap_or(-1),
                     max_priority: max_prio_by_art.get(&a.id).copied().unwrap_or(i32::MIN),
@@ -2623,7 +2631,84 @@ where
     }
 
     let candidates = collect_cache_candidates(st, protected_artifact_id).await?;
-    for cand in candidates {
+
+    // 1. Always clean up orphaned incomplete partial downloads first (safe in both modes).
+    for cand in candidates
+        .iter()
+        .filter(|c| c.tier == EvictTier::OrphanPartial)
+    {
+        if cache_used.saturating_add(next_bytes) <= budget.max_cache_bytes
+            && free_disk.saturating_sub(next_bytes) >= budget.min_free_bytes
+        {
+            return Ok(budget);
+        }
+        let freed = delete_cached_artifact(&st.cfg, &st.db, &cand.artifact_id).await?;
+        info!(
+            artifact_id = %cand.artifact_id,
+            tier = ?cand.tier,
+            freed_mb = freed / (1024 * 1024),
+            "evicted orphaned partial download to satisfy disk budget"
+        );
+        cache_used = dir_size_bytes(&st.cfg.models_cache_dir());
+        free_disk = if refresh_free_from_fs {
+            hw::fs_free_bytes(&st.cfg.data_root).unwrap_or(u64::MAX)
+        } else {
+            free_disk.saturating_add(freed)
+        };
+        budget = compute_budget(cache_used, free_disk);
+    }
+
+    if cache_used.saturating_add(next_bytes) <= budget.max_cache_bytes
+        && free_disk.saturating_sub(next_bytes) >= budget.min_free_bytes
+    {
+        return Ok(budget);
+    }
+
+    // 2. Feasibility pre-check: never evict useful completed cached models if evicting every
+    //    eligible candidate still would not let this download proceed.
+    let completed_candidates: Vec<&CacheCandidate> = candidates
+        .iter()
+        .filter(|c| c.tier > EvictTier::OrphanPartial)
+        .collect();
+    if mode == DownloadMode::Prefetch {
+        let reclaimable: u64 = completed_candidates
+            .iter()
+            .filter(|c| c.tier < EvictTier::PinnedUnreferenced)
+            .map(|c| c.on_disk_bytes)
+            .sum();
+        let proj_cache = cache_used.saturating_sub(reclaimable);
+        let proj_free = free_disk.saturating_add(reclaimable);
+        let proj_budget = compute_budget(proj_cache, proj_free);
+        if proj_cache.saturating_add(next_bytes) > proj_budget.max_cache_bytes
+            || proj_free.saturating_sub(next_bytes) < proj_budget.min_free_bytes
+        {
+            bail!(
+                "prefetch deferred: storage budget full (cache {:.1} + {:.1} > {:.1} GiB, or free {:.1} - {:.1} < {:.1} GiB reserve)",
+                cache_used as f64 / GIB as f64,
+                next_bytes as f64 / GIB as f64,
+                budget.max_cache_bytes as f64 / GIB as f64,
+                free_disk as f64 / GIB as f64,
+                next_bytes as f64 / GIB as f64,
+                budget.min_free_bytes as f64 / GIB as f64,
+            );
+        }
+    } else {
+        let max_reclaimable: u64 = completed_candidates.iter().map(|c| c.on_disk_bytes).sum();
+        let proj_cache = cache_used.saturating_sub(max_reclaimable);
+        let proj_free = free_disk.saturating_add(max_reclaimable);
+        let proj_budget = compute_budget(proj_cache, proj_free);
+        if proj_free.saturating_sub(next_bytes) < proj_budget.min_free_bytes {
+            bail!(
+                "skipped:insufficient_disk (need {:.1} GiB + {:.1} GiB reserve, have {:.1} GiB free even after cache eviction)",
+                next_bytes as f64 / GIB as f64,
+                proj_budget.min_free_bytes as f64 / GIB as f64,
+                proj_free as f64 / GIB as f64
+            );
+        }
+    }
+
+    // 3. Incrementally evict completed models in strict tier/priority/LRU order until satisfied.
+    for cand in completed_candidates {
         if cache_used.saturating_add(next_bytes) <= budget.max_cache_bytes
             && free_disk.saturating_sub(next_bytes) >= budget.min_free_bytes
         {
@@ -4794,9 +4879,9 @@ mod tests {
                 && inflight.exists()
         );
 
-        // 2. Prefetch needs room for 3 * one with max_cache = 6 * one (currently 6 * one on disk):
-        //    only `qual_hi` (1 * one) is below Tier 3, so Prefetch evicts `qual_hi` and then
-        //    DEFERS without touching pinned finalists (`runner`/`champ`) or queued models!
+        // 2a. Prefetch needs room for 3 * one with max_cache = 6 * one (currently 6 * one on disk):
+        //     only `qual_hi` (1 * one) is below Tier 3, so even evicting it wouldn't fit. Prefetch
+        //     must defer WITHOUT deleting `qual_hi`, pinned finalists, or queued models!
         let prefetch_err = evict_for_download_with_budget(
             &st,
             3 * one,
@@ -4813,8 +4898,8 @@ mod tests {
         .unwrap_err();
         assert!(prefetch_err.to_string().starts_with("prefetch deferred"));
         assert!(
-            !qual_hi.exists(),
-            "non-pinned Tier 2 was evicted before deferring"
+            qual_hi.exists(),
+            "deferring Prefetch must not needlessly evict cached models when it still cannot fit"
         );
         assert!(
             runner.exists(),
@@ -4825,6 +4910,34 @@ mod tests {
             "Prefetch must never evict pinned rank #1 champion"
         );
         assert!(queued_lo.exists() && queued_hi.exists() && inflight.exists());
+
+        // 2b. Prefetch that CAN fit by evicting `qual_hi` (1 * one needed, max_cache = 6 * one):
+        //     evicts `qual_hi` and succeeds while leaving pinned finalists untouched.
+        evict_for_download_with_budget(
+            &st,
+            one,
+            None,
+            DownloadMode::Prefetch,
+            100 * one,
+            false,
+            |_, _| hw::StorageBudget {
+                min_free_bytes: 10 * one,
+                max_cache_bytes: 6 * one,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            !qual_hi.exists(),
+            "Prefetch evicts non-pinned Tier 2 when that suffices"
+        );
+        assert!(
+            runner.exists()
+                && champ.exists()
+                && queued_lo.exists()
+                && queued_hi.exists()
+                && inflight.exists()
+        );
 
         // 3a. Foreground download needs 1 * one with max_cache = 5 * one (currently 5 * one on disk):
         //     must evict ONLY rank #2 (`runner`) and keep rank #1 (`champ`)!
@@ -4898,8 +5011,34 @@ mod tests {
         assert!(queued_hi.exists(), "higher-priority queued model preserved");
         assert!(inflight.exists(), "in-flight download still protected");
 
-        // 5. Single model larger than max_cache_bytes succeeds if free_disk - next >= min_free_bytes,
-        //    and fails with `skipped:insufficient_disk` if free_disk - next < min_free_bytes.
+        // 5a. Foreground download that cannot fit even after evicting everything fails with
+        //     `skipped:insufficient_disk` WITHOUT wiping remaining cached models (`queued_hi`).
+        let disk_err = evict_for_download_with_budget(
+            &st,
+            20 * one,
+            None,
+            DownloadMode::Foreground,
+            25 * one,
+            false,
+            |_, _| hw::StorageBudget {
+                min_free_bytes: 10 * one,
+                max_cache_bytes: 5 * one,
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            disk_err
+                .to_string()
+                .starts_with("skipped:insufficient_disk")
+        );
+        assert!(
+            queued_hi.exists(),
+            "impossible foreground download must not trash cached models before failing"
+        );
+        assert!(inflight.exists());
+
+        // 5b. Single model larger than max_cache_bytes succeeds when free_disk - next >= min_free_bytes.
         evict_for_download_with_budget(
             &st,
             20 * one,
@@ -4921,26 +5060,6 @@ mod tests {
         assert!(
             inflight.exists(),
             "in-flight download still protected even for oversized model"
-        );
-
-        let disk_err = evict_for_download_with_budget(
-            &st,
-            20 * one,
-            None,
-            DownloadMode::Foreground,
-            25 * one,
-            false,
-            |_, _| hw::StorageBudget {
-                min_free_bytes: 10 * one,
-                max_cache_bytes: 5 * one,
-            },
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            disk_err
-                .to_string()
-                .starts_with("skipped:insufficient_disk")
         );
     }
 
