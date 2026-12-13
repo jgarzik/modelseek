@@ -14,8 +14,9 @@ use ms_core::types::LlmRequestRecord;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -121,6 +122,9 @@ pub struct TurnNotification {
     pub loop_triggered: bool,
     /// This turn reached the turn cap.
     pub turn_limit_reached: bool,
+    /// The turn's whole output was reasoning: no text and no parsed tool call (see
+    /// [`ended_in_reasoning`]).
+    pub ended_in_reasoning: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -139,6 +143,32 @@ pub struct ProxySummary {
     pub loop_aborted: bool,
     /// Stopped at the turn cap (`LoopLimits::max_turns`), not for a loop.
     pub turn_limited: bool,
+    /// Prompt tokens the server reused from its cache, and those it had to process.
+    pub prompt_cached_tokens: u64,
+    pub prompt_processed_tokens: u64,
+    /// Turns that could reuse a previous prompt (every turn with cache figures after the first
+    /// one), and those of them that reused less than half of the previous turn's prompt: the
+    /// cache was lost. Comparing with the previous prompt, not with this turn's new tokens,
+    /// keeps a large appended tool result from looking like a loss.
+    pub cache_checked_turns: u64,
+    pub cache_loss_turns: u64,
+}
+
+impl ProxySummary {
+    /// The run log's account of the prompt cache, when the server reported it.
+    pub fn prompt_cache_line(&self) -> Option<String> {
+        let total = self.prompt_cached_tokens + self.prompt_processed_tokens;
+        (total > 0).then(|| {
+            format!(
+                "[proxy] prompt cache: reused {} of {} prompt tokens ({:.0}%), cache lost on {} of {} turns",
+                self.prompt_cached_tokens,
+                total,
+                100.0 * self.prompt_cached_tokens as f64 / total as f64,
+                self.cache_loss_turns,
+                self.cache_checked_turns,
+            )
+        })
+    }
 }
 
 /// How the proxy tells the sandbox to stop the agent: `notify` fires on a tool-call loop or on
@@ -169,6 +199,12 @@ struct ProxyAccumulator {
     valid_tool_calls: u64,
     malformed_tool_calls: u64,
     repeated_cmd_loops: u64,
+    prompt_cached_tokens: u64,
+    prompt_processed_tokens: u64,
+    cache_checked_turns: u64,
+    cache_loss_turns: u64,
+    /// The prompt size of the last turn that reported cache figures.
+    last_prompt_tokens: Option<u64>,
     last_tool_signature: Option<String>,
     consecutive_repeats: u32,
     last_non_mutating_tool: Option<String>,
@@ -203,6 +239,26 @@ pub struct RunProxyHandle {
     pub stop: ProxyStop,
 }
 
+/// Bind `sock_path` so that the socket's name gives nothing away about the host. Linux creates
+/// the server end of each connection in the connecting process's network namespace and names
+/// it after the listener, so the sandbox can read the bound name in its /proc/net/unix; bound
+/// by its real path, that names the host's home and data directories. Binding through a
+/// descriptor of the socket's directory (`/proc/self/fd/N/proxy.sock`) creates the same file
+/// but records only that neutral name.
+fn bind_without_host_path(sock_path: &Path) -> Result<UnixListener> {
+    let dir = sock_path
+        .parent()
+        .context("proxy socket path has no directory")?;
+    let file = sock_path
+        .file_name()
+        .context("proxy socket path has no file name")?;
+    let dir_fd = fs::File::open(dir).with_context(|| format!("opening {}", dir.display()))?;
+    let via_fd = Path::new("/proc/self/fd")
+        .join(dir_fd.as_raw_fd().to_string())
+        .join(file);
+    Ok(UnixListener::bind(via_fd)?)
+}
+
 impl RunProxyHandle {
     #[allow(clippy::too_many_arguments)]
     pub async fn start(
@@ -226,7 +282,7 @@ impl RunProxyHandle {
             let _ = fs::remove_file(&sock_path);
         }
 
-        let listener = UnixListener::bind(&sock_path)
+        let listener = bind_without_host_path(&sock_path)
             .with_context(|| format!("binding proxy socket {}", sock_path.display()))?;
         fs::set_permissions(&sock_path, fs::Permissions::from_mode(0o600))?;
 
@@ -318,6 +374,10 @@ impl RunProxyHandle {
             repeated_cmd_loops: acc.repeated_cmd_loops,
             loop_aborted: self.state.loop_aborted.load(Ordering::Relaxed),
             turn_limited: self.state.turn_limited.load(Ordering::Relaxed),
+            prompt_cached_tokens: acc.prompt_cached_tokens,
+            prompt_processed_tokens: acc.prompt_processed_tokens,
+            cache_checked_turns: acc.cache_checked_turns,
+            cache_loss_turns: acc.cache_loss_turns,
         }
     }
 }
@@ -489,6 +549,10 @@ struct StreamParseState {
     decode_tok_s: Option<f64>,
     sse_buffer: String,
     chunk_count: u64,
+    /// Streamed reasoning pieces: llama.cpp sends about one per generated token, but may join
+    /// several in one piece (e.g. text held back as possible markup), so this is a lower bound.
+    reasoning_chunks: u64,
+    prompt_cache: PromptCache,
     prompt_ms: Option<f64>,
     predicted_ms: Option<f64>,
     finish_reason: Option<String>,
@@ -539,6 +603,7 @@ impl StreamParseState {
                 && !s.is_empty()
             {
                 self.reasoning.push_str(s);
+                self.reasoning_chunks += 1;
                 saw_token = true;
             }
             if let Some(tcs) = delta.get("tool_calls").and_then(|v| v.as_array()) {
@@ -577,6 +642,7 @@ impl StreamParseState {
             &mut self.prefill_tok_s,
             &mut self.decode_tok_s,
         );
+        self.prompt_cache = self.prompt_cache.merge(PromptCache::from_timings(&val));
         let (p, g) = crate::budget::llama_service_ms(&val);
         self.prompt_ms = p.or(self.prompt_ms);
         self.predicted_ms = g.or(self.predicted_ms);
@@ -719,6 +785,8 @@ async fn handle_chat_completion(
                     None,
                     &[],
                     "",
+                    "",
+                    PromptCache::default(),
                     &known_tools,
                     serde_json::Map::new(),
                 )
@@ -777,6 +845,11 @@ async fn handle_chat_completion(
                     None
                 }
             });
+            // llama.cpp reports no reasoning-token count; count the streamed pieces instead (a
+            // lower bound: a piece can carry several tokens).
+            let reasoning_tokens = parser
+                .reasoning_tokens
+                .or((parser.reasoning_chunks > 0).then_some(parser.reasoning_chunks));
             let decode_tok_s = parser.decode_tok_s.or_else(|| {
                 let toks = completion_tokens?;
                 let t_ft = parser.t_first_token?;
@@ -810,11 +883,13 @@ async fn handle_chat_completion(
                 total_ms,
                 parser.prompt_tokens,
                 completion_tokens,
-                parser.reasoning_tokens,
+                reasoning_tokens,
                 parser.prefill_tok_s,
                 decode_tok_s,
                 &calls,
                 &parser.content,
+                &parser.reasoning,
+                parser.prompt_cache,
                 &known_tools,
                 turn_end_fields(
                     parser.finish_reason.as_deref(),
@@ -853,9 +928,11 @@ async fn handle_chat_completion(
     let mut reasoning = String::new();
     let mut finish_reason: Option<String> = None;
     let mut service_ms = (None, None);
+    let mut prompt_cache = PromptCache::default();
 
     if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
         service_ms = crate::budget::llama_service_ms(&val);
+        prompt_cache = PromptCache::from_timings(&val);
         extract_usage_and_timings(
             &val,
             &mut prompt_tokens,
@@ -923,6 +1000,8 @@ async fn handle_chat_completion(
         decode_tok_s,
         &calls,
         &content,
+        &reasoning,
+        prompt_cache,
         &known_tools,
         turn_end_fields(finish_reason.as_deref(), &content, &reasoning, &calls),
     )
@@ -940,6 +1019,54 @@ async fn handle_chat_completion(
 /// How many trailing characters of a cut-off response the trace keeps.
 const CUT_OFF_TAIL_CHARS: usize = 4000;
 
+/// How llama.cpp served a call's prompt (`timings.cache_n` / `timings.prompt_n`): tokens reused
+/// from its prompt cache and tokens it processed. Absent when the server does not report them.
+#[derive(Debug, Clone, Copy, Default)]
+struct PromptCache {
+    cached: Option<u64>,
+    processed: Option<u64>,
+}
+
+impl PromptCache {
+    fn from_timings(val: &serde_json::Value) -> Self {
+        let get = |k: &str| {
+            val.get("timings")
+                .and_then(|t| t.get(k))
+                .and_then(|v| v.as_u64())
+        };
+        Self {
+            cached: get("cache_n"),
+            processed: get("prompt_n"),
+        }
+    }
+
+    /// Fill in what a later chunk reports, keeping what an earlier one did.
+    fn merge(self, later: Self) -> Self {
+        Self {
+            cached: later.cached.or(self.cached),
+            processed: later.processed.or(self.processed),
+        }
+    }
+
+    /// The whole prompt (reused + processed), when the server reported both parts.
+    fn prompt_tokens(self) -> Option<u64> {
+        Some(self.cached? + self.processed?)
+    }
+}
+
+/// Raw tool-call markup (Qwen XML or Hermes JSON style) in text the server did not parse.
+fn has_tool_call_markup(s: &str) -> bool {
+    s.contains("<tool_call>") || s.contains("<function=") || s.contains("\"tool_call\"")
+}
+
+/// The turn produced reasoning and nothing else: no text, no parsed tool call. The agent
+/// never shows reasoning, so to it the turn is empty and the session ends. This happens
+/// when a model whose template opens the think block (Qwen4) never closes it: everything
+/// it writes, a tool call included, comes back as `reasoning_content` (llama.cpp #20809).
+fn ended_in_reasoning(content: &str, reasoning: &str, tool_calls: &[(String, String)]) -> bool {
+    tool_calls.is_empty() && content.trim().is_empty() && !reasoning.trim().is_empty()
+}
+
 fn tail_chars(s: &str, n: usize) -> String {
     let skip = s.chars().count().saturating_sub(n);
     s.chars().skip(skip).collect()
@@ -947,7 +1074,10 @@ fn tail_chars(s: &str, n: usize) -> String {
 
 /// Trace fields describing how a response ended: always its `finish_reason`, and for a
 /// response cut off at the output limit (`length`) the tail of its text, its reasoning and its
-/// last tool call's arguments, so runaway repetition can be told from real work.
+/// last tool call's arguments, so runaway repetition can be told from real work. A response
+/// that [ended in its reasoning](ended_in_reasoning) is marked and keeps its reasoning's
+/// tail too, whatever its finish reason (or none, for a cut stream), since nothing else
+/// records what the model wrote.
 fn turn_end_fields(
     finish_reason: Option<&str>,
     content: &str,
@@ -955,6 +1085,13 @@ fn turn_end_fields(
     tool_calls: &[(String, String)],
 ) -> serde_json::Map<String, serde_json::Value> {
     let mut m = serde_json::Map::new();
+    if ended_in_reasoning(content, reasoning, tool_calls) {
+        m.insert("ended_in_reasoning".into(), true.into());
+        m.insert(
+            "reasoning_tail".into(),
+            tail_chars(reasoning, CUT_OFF_TAIL_CHARS).into(),
+        );
+    }
     let Some(fr) = finish_reason else {
         return m;
     };
@@ -996,6 +1133,8 @@ async fn record_turn(
     decode_tok_s: Option<f64>,
     tool_calls: &[(String, String)],
     content: &str,
+    reasoning: &str,
+    prompt_cache: PromptCache,
     known_tools: &HashSet<String>,
     end_fields: serde_json::Map<String, serde_json::Value>,
 ) {
@@ -1013,11 +1152,13 @@ async fn record_turn(
         }
     }
 
-    // Detect leaked raw tool-call syntax inside plain text when tool_calls is empty
+    // Detect leaked raw tool-call syntax when tool_calls is empty: in the text, or stranded
+    // in the reasoning of a turn that produced nothing else (markup the model merely mentions
+    // while thinking, next to a real answer, is not a call).
+    let reasoning_only = ended_in_reasoning(content, reasoning, tool_calls);
     if tool_calls.is_empty() && !known_tools.is_empty() {
-        let leaked = content.contains("<tool_call>")
-            || content.contains("<function=")
-            || content.contains("\"tool_call\"");
+        let leaked =
+            has_tool_call_markup(content) || (reasoning_only && has_tool_call_markup(reasoning));
         if leaked {
             malformed_count += 1;
         }
@@ -1054,6 +1195,17 @@ async fn record_turn(
         acc.total_input_tokens += prompt_tokens.unwrap_or(0);
         acc.total_output_tokens += completion_tokens.unwrap_or(0);
         acc.total_reason_tokens += reasoning_tokens.unwrap_or(0);
+        acc.prompt_cached_tokens += prompt_cache.cached.unwrap_or(0);
+        acc.prompt_processed_tokens += prompt_cache.processed.unwrap_or(0);
+        if let Some(prompt) = prompt_cache.prompt_tokens() {
+            if let (Some(prev), Some(cached)) = (acc.last_prompt_tokens, prompt_cache.cached) {
+                acc.cache_checked_turns += 1;
+                if cached.saturating_mul(2) < prev {
+                    acc.cache_loss_turns += 1;
+                }
+            }
+            acc.last_prompt_tokens = Some(prompt);
+        }
         acc.total_tool_calls += total_tcs;
         acc.valid_tool_calls += valid_count;
         acc.malformed_tool_calls += malformed_count;
@@ -1147,6 +1299,12 @@ async fn record_turn(
         "turn_limit_reached": turn_limit_reached,
     });
     if let Some(obj) = trace_obj.as_object_mut() {
+        if let Some(c) = prompt_cache.cached {
+            obj.insert("prompt_cached".into(), c.into());
+        }
+        if let Some(p) = prompt_cache.processed {
+            obj.insert("prompt_processed".into(), p.into());
+        }
         obj.extend(end_fields);
     }
     if let Ok(mut f) = st.trace_file.lock() {
@@ -1188,6 +1346,7 @@ async fn record_turn(
             http_status,
             loop_triggered,
             turn_limit_reached,
+            ended_in_reasoning: reasoning_only,
         });
     }
 }
@@ -1303,6 +1462,68 @@ mod tests {
                 "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":20},\"timings\":{\"prompt_per_second\":1500.0,\"predicted_per_second\":90.0}}\n\n",
                 "data: [DONE]\n\n"
             ),
+            // The live C05 failure (Qwen4, think block opened by the template, never closed):
+            // the whole turn, tool call included, streamed as reasoning_content, then "stop".
+            "reasoning_tool" => concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"I will write the VM now.\\n\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"<tool_call>\\n<function=bash>\\n<parameter=cmd>\\nls\\n</parameter>\\n</function>\\n</tool_call>\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":28215},\"timings\":{\"prompt_per_second\":1500.0,\"predicted_per_second\":55.0}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            // Thinks in three streamed pieces, then calls a tool; the server reports no
+            // reasoning-token count (llama.cpp never does).
+            "think_then_call" => concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Look\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\" at\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\" it.\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]}}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":9},\"timings\":{\"prompt_per_second\":1500.0,\"predicted_per_second\":90.0}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            // Same, but the server does report the count: its figure is used.
+            "think_reported" => concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Look\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}}]}}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":9,\"completion_tokens_details\":{\"reasoning_tokens\":7}},\"timings\":{\"prompt_per_second\":1500.0,\"predicted_per_second\":90.0}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            // The server reused 900 of the 1000 prompt tokens from its cache.
+            "cached" => concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]}}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":9},\"timings\":{\"cache_n\":900,\"prompt_n\":100,\"prompt_per_second\":1500.0,\"predicted_per_second\":90.0}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            // The cache worked (all 1000 tokens of the last prompt reused), then the turn
+            // appended a large file: more processed than reused, but no cache loss.
+            "big_append" => concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"cat\\\"}\"}}]}}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":16000,\"completion_tokens\":9},\"timings\":{\"cache_n\":1000,\"prompt_n\":15000,\"prompt_per_second\":1500.0,\"predicted_per_second\":90.0}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            // The cache figures arrive in different chunks.
+            "split" => concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"id\\\"}\"}}]},\"finish_reason\":\"tool_calls\"}],\"timings\":{\"cache_n\":1000}}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":1050,\"completion_tokens\":9},\"timings\":{\"prompt_n\":50,\"prompt_per_second\":1500.0,\"predicted_per_second\":90.0}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            // Reasoning only, and the stream ends without a finish chunk.
+            "reasoning_cut" => concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Still thinking\"}}]}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            // The cache was lost: the whole prompt was processed again.
+            "recomputed" => concat!(
+                "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"pwd\\\"}\"}}]}}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":1100,\"completion_tokens\":9},\"timings\":{\"cache_n\":0,\"prompt_n\":1100,\"prompt_per_second\":1500.0,\"predicted_per_second\":90.0}}\n\n",
+                "data: [DONE]\n\n"
+            ),
+            "reasoning_plain" => concat!(
+                "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"Let me think about the design some more.\"}}]}\n\n",
+                "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":15274},\"timings\":{\"prompt_per_second\":1500.0,\"predicted_per_second\":55.0}}\n\n",
+                "data: [DONE]\n\n"
+            ),
             _ => concat!(
                 "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"name\":\"bash\",\"arguments\":\"{\\\"cmd\\\":\\\"ls\\\"}\"}}]}}]}\n\n",
                 "data: {\"usage\":{\"prompt_tokens\":200,\"completion_tokens\":30},\"timings\":{\"prompt_per_second\":2000.0,\"predicted_per_second\":120.0}}\n\n",
@@ -1399,6 +1620,249 @@ mod tests {
         assert!(summary.decode_tok_s.unwrap() >= 90.0);
         assert!(summary.ttft_p50_ms.is_some());
         assert!(!sock.exists(), "proxy socket should be removed on stop");
+    }
+
+    /// The sandbox sees the proxy socket's bound name: Linux creates the server end of a
+    /// connection in the connecting (sandbox) network namespace with the listener's name, so
+    /// it shows in the sandbox's /proc/net/unix. Live, that leaked the host's home directory
+    /// and data path to a model probing its sandbox. The name must not contain the host path.
+    #[tokio::test]
+    async fn proxy_socket_name_does_not_reveal_the_host_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("sock_run-x").join("proxy.sock");
+        let proxy = RunProxyHandle::start(
+            "run-test".into(),
+            sock.clone(),
+            "http://127.0.0.1:9".into(),
+            dir.path().join("proxy_trace.jsonl"),
+            RunSettings {
+                model: None,
+                seed: 42,
+                sampling: None,
+            },
+            LoopLimits {
+                max_identical_repeats: 4,
+                max_same_tool_repeats: 8,
+                max_turns: 0,
+            },
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(sock.exists(), "socket still at its real path");
+        let client = UnixStream::connect(&sock).await.unwrap();
+        let peer = client.peer_addr().unwrap();
+        let name = peer.as_pathname().map(|p| p.display().to_string());
+        let host = dir.path().display().to_string();
+        let name = name.expect("the socket has a name");
+        assert!(
+            !name.contains(&host) && name.starts_with("/proc/self/fd/"),
+            "socket name {name:?} reveals host dir {host}"
+        );
+        drop(client);
+        proxy.stop_and_summarize().await;
+        assert!(!sock.exists());
+    }
+
+    /// llama.cpp reports no reasoning-token count, so every run recorded 0 and the 28K tokens
+    /// of a reasoning-only turn were invisible. The proxy counts streamed reasoning pieces (one
+    /// per generated token) when the server gives no figure, and uses the server's when it does.
+    #[tokio::test]
+    async fn proxy_counts_reasoning_tokens_the_server_does_not_report() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let mock_app = Router::new().route("/v1/chat/completions", post(mock_sse_handler));
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, mock_app).await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("proxy.sock");
+        let trace = dir.path().join("proxy_trace.jsonl");
+        let proxy = RunProxyHandle::start(
+            "run-test".into(),
+            sock.clone(),
+            format!("http://{upstream_addr}"),
+            trace.clone(),
+            RunSettings {
+                model: None,
+                seed: 42,
+                sampling: None,
+            },
+            LoopLimits {
+                max_identical_repeats: 4,
+                max_same_tool_repeats: 8,
+                max_turns: 0,
+            },
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        send_uds_chat(&sock, "ok").await;
+        send_uds_chat(&sock, "think_then_call").await;
+        send_uds_chat(&sock, "think_reported").await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let summary = proxy.stop_and_summarize().await;
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0]["reasoning_tokens"], serde_json::Value::Null);
+        assert_eq!(lines[1]["reasoning_tokens"], 3);
+        assert_eq!(lines[2]["reasoning_tokens"], 7);
+        assert_eq!(summary.total_reason_tokens, 10);
+    }
+
+    /// Hybrid-attention models are reported to lose llama.cpp's prompt cache in agent loops
+    /// and reprocess the whole prompt, which the time budget charges them for. The proxy
+    /// records per turn how much of the prompt the server reused and how much it processed,
+    /// and per run the totals and the turns after the first that reprocessed most of it.
+    #[tokio::test]
+    async fn proxy_measures_prompt_cache_reuse() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let mock_app = Router::new().route("/v1/chat/completions", post(mock_sse_handler));
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, mock_app).await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("proxy.sock");
+        let trace = dir.path().join("proxy_trace.jsonl");
+        let proxy = RunProxyHandle::start(
+            "run-test".into(),
+            sock.clone(),
+            format!("http://{upstream_addr}"),
+            trace.clone(),
+            RunSettings {
+                model: None,
+                seed: 42,
+                sampling: None,
+            },
+            LoopLimits {
+                max_identical_repeats: 4,
+                max_same_tool_repeats: 8,
+                max_turns: 0,
+            },
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // A turn with no figures (an error, a server that reports none) is not counted; the
+        // first turn with figures has nothing to reuse, so its full reprocess is no loss.
+        send_uds_chat(&sock, "ok").await;
+        send_uds_chat(&sock, "recomputed").await; // first with figures
+        send_uds_chat(&sock, "cached").await; // 900 of the last 1100 reused
+        send_uds_chat(&sock, "big_append").await; // all 1000 reused, then 15000 new
+        send_uds_chat(&sock, "recomputed").await; // nothing of the last 16000 reused: lost
+        send_uds_chat(&sock, "split").await; // figures in two chunks
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let summary = proxy.stop_and_summarize().await;
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines[0].get("prompt_cached"), None);
+        assert_eq!(lines[2]["prompt_cached"], 900);
+        assert_eq!(lines[2]["prompt_processed"], 100);
+        assert_eq!(lines[4]["prompt_cached"], 0);
+        assert_eq!(lines[4]["prompt_processed"], 1100);
+        assert_eq!(lines[5]["prompt_cached"], 1000);
+        assert_eq!(lines[5]["prompt_processed"], 50);
+        assert_eq!(summary.prompt_cached_tokens, 900 + 1000 + 1000);
+        assert_eq!(
+            summary.prompt_processed_tokens,
+            1100 + 100 + 15000 + 1100 + 50
+        );
+        assert_eq!(summary.cache_loss_turns, 1);
+        assert_eq!(summary.cache_checked_turns, 4);
+        assert_eq!(
+            summary.prompt_cache_line().unwrap(),
+            "[proxy] prompt cache: reused 2900 of 20250 prompt tokens (14%), cache lost on 1 of 4 turns"
+        );
+        assert_eq!(ProxySummary::default().prompt_cache_line(), None);
+    }
+
+    /// A turn whose whole output came back as reasoning (no text, no parsed call) ends the
+    /// agent's session without a trace of what the model wrote. Live: Qwen4's C01/C05 runs
+    /// produced 15-28K tokens that way and were scored as plain fails with an empty patch.
+    /// The trace must say so and keep the reasoning's tail; a tool call stranded in that
+    /// reasoning is a malformed call.
+    #[tokio::test]
+    async fn proxy_flags_a_turn_that_ends_inside_its_reasoning() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let mock_app = Router::new().route("/v1/chat/completions", post(mock_sse_handler));
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, mock_app).await;
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("proxy.sock");
+        let trace = dir.path().join("proxy_trace.jsonl");
+        let proxy = RunProxyHandle::start(
+            "run-test".into(),
+            sock.clone(),
+            format!("http://{upstream_addr}"),
+            trace.clone(),
+            RunSettings {
+                model: None,
+                seed: 42,
+                sampling: None,
+            },
+            LoopLimits {
+                max_identical_repeats: 4,
+                max_same_tool_repeats: 8,
+                max_turns: 0,
+            },
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        send_uds_chat(&sock, "ok").await;
+        send_uds_chat(&sock, "reasoning_tool").await;
+        send_uds_chat(&sock, "reasoning_plain").await;
+        send_uds_chat(&sock, "reasoning_cut").await;
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        let summary = proxy.stop_and_summarize().await;
+        assert_eq!(summary.malformed_tool_calls, 1, "only the stranded call");
+
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&trace)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 4);
+        // A stream cut before its finish chunk is still marked, as the run log marks it.
+        assert_eq!(lines[3]["ended_in_reasoning"], true, "{}", lines[3]);
+        assert!(
+            lines[3]["reasoning_tail"]
+                .as_str()
+                .unwrap()
+                .contains("Still thinking")
+        );
+        assert_eq!(lines[0].get("ended_in_reasoning"), None);
+        assert_eq!(lines[0].get("reasoning_tail"), None);
+        for (line, needle, malformed) in [
+            (&lines[1], "<function=bash>", true),
+            (&lines[2], "design some more", false),
+        ] {
+            assert_eq!(line["ended_in_reasoning"], true, "{line}");
+            assert_eq!(line["finish_reason"], "stop");
+            assert!(
+                line["reasoning_tail"].as_str().unwrap().contains(needle),
+                "{line}"
+            );
+            assert_eq!(line["malformed_tool_call"], malformed, "{line}");
+        }
     }
 
     #[tokio::test]

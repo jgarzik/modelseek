@@ -3260,7 +3260,7 @@ async fn execute_single_run(
     let clock_cb = clock.clone();
     let turn_cb = Arc::new(move |tn: crate::proxy::TurnNotification| {
         let msg = format!(
-            "[proxy] turn={} status={} ttft={:.0}ms pre={:.1}t/s dec={:.1}t/s in={} out={} tools={} malformed={}{}{}",
+            "[proxy] turn={} status={} ttft={:.0}ms pre={:.1}t/s dec={:.1}t/s in={} out={} tools={} malformed={}{}{}{}",
             tn.seq_idx,
             tn.http_status,
             tn.ttft_ms.unwrap_or(0.0),
@@ -3277,6 +3277,11 @@ async fn execute_single_run(
             },
             if tn.turn_limit_reached {
                 " turn_limit=STOP"
+            } else {
+                ""
+            },
+            if tn.ended_in_reasoning {
+                " ended_in_reasoning=YES"
             } else {
                 ""
             },
@@ -3368,6 +3373,9 @@ async fn execute_single_run(
     .await;
 
     let proxy_sum = proxy.stop_and_summarize().await;
+    if let Some(line) = proxy_sum.prompt_cache_line() {
+        log_writer.append(LogStream::Proxy, line);
+    }
     let telem = sampler.stop().await;
     drop(sock_guard);
 
