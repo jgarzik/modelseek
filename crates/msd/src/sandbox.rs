@@ -526,9 +526,17 @@ fn count_unrelated_files(changed: &[String], allowed_patterns: &[String]) -> u32
     }
     let mut unrelated = 0_u32;
     for file in changed {
+        // `cargo test` may create or update Cargo.lock; do not count lockfile noise as an
+        // unrelated edit.
+        if Path::new(file).file_name().and_then(|n| n.to_str()) == Some("Cargo.lock") {
+            continue;
+        }
         let allowed = allowed_patterns.iter().any(|pat| {
             if let Some(prefix) = pat.strip_suffix("/**") {
-                file.starts_with(prefix)
+                file == prefix
+                    || file
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| rest.starts_with('/'))
             } else if let Some(prefix) = pat.strip_suffix('*') {
                 file.starts_with(prefix)
             } else {
@@ -554,6 +562,36 @@ mod tests {
         assert_eq!(max_output_tokens(131_072), 32_768);
         assert_eq!(max_output_tokens(8_192), 4_096);
         assert_eq!(max_output_tokens(4_096), 4_096);
+    }
+
+    #[test]
+    fn count_unrelated_files_ignores_cargo_lock() {
+        let allowed = vec!["src/**".to_string()];
+        // Tracked or staged Cargo.lock changes from `cargo test` must not count as unrelated.
+        assert_eq!(
+            count_unrelated_files(
+                &[
+                    "src/lib.rs".into(),
+                    "Cargo.lock".into(),
+                    "nested/Cargo.lock".into()
+                ],
+                &allowed
+            ),
+            0
+        );
+        // Genuine edits outside allowed_paths still count, including sibling prefixes like src_extra/.
+        assert_eq!(
+            count_unrelated_files(
+                &[
+                    "src/lib.rs".into(),
+                    "Cargo.lock".into(),
+                    "tests/stress.rs".into(),
+                    "src_extra/foo.rs".into()
+                ],
+                &allowed
+            ),
+            2
+        );
     }
     use crate::evaluator::run_evaluator;
     use crate::logs::RunLogHub;
