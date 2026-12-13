@@ -289,5 +289,15 @@ mod tests {
         assert_eq!(body["seed"], json!(3));
         assert_eq!(body["chat_template_kwargs"]["enable_thinking"], json!(true));
         assert_eq!(body["tools"][0]["function"]["name"], json!("read"));
+        assert!(body.get("logit_bias").is_none());
+
+        let q4 = RunSettings::resolved(
+            ms_core::model_settings::for_model(["Qwen/Qwen4-35B-A3B"]),
+            &ms_core::model_settings::Sampling::default(),
+            None,
+            7,
+        );
+        let q4_body = tool_smoke_request(&q4);
+        assert_eq!(q4_body["logit_bias"], json!([[248_044, false]]));
     }
 }

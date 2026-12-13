@@ -53,6 +53,7 @@ const CLIENT_SAMPLING_FIELDS: &[&str] = &[
     "frequency_penalty",
     "repeat_penalty",
     "repetition_penalty",
+    "logit_bias",
     "seed",
 ];
 
@@ -103,6 +104,16 @@ pub fn apply_run_settings(obj: &mut serde_json::Map<String, serde_json::Value>, 
                     kw.insert(k.clone(), v.clone());
                 }
             }
+        }
+        let ban_tokens = m.normalized_ban_tokens();
+        if !ban_tokens.is_empty() {
+            // llama-server clears CLI --logit-bias on every HTTP request and accepts
+            // `[token_id, false]` as `-inf` bias on `/v1/chat/completions`.
+            let entries: Vec<serde_json::Value> = ban_tokens
+                .into_iter()
+                .map(|id| json!([id, false]))
+                .collect();
+            obj.insert("logit_bias".to_string(), serde_json::Value::Array(entries));
         }
     }
     obj.insert("seed".to_string(), json!(s.seed));
@@ -1979,6 +1990,146 @@ mod tests {
             req,
             serde_json::json!({"messages": [], "temperature": 0.15_f32, "seed": 3})
         );
+    }
+
+    #[test]
+    fn apply_run_settings_enforces_ban_tokens_and_strips_client_logit_bias() {
+        use ms_core::model_settings::{RunSettings, Sampling, for_model};
+        let gguf = Sampling {
+            temperature: Some(1.0),
+            top_p: Some(0.95),
+            top_k: Some(20),
+            ..Sampling::default()
+        };
+
+        // Qwen4 bans <|endoftext|> (248044) via -inf logit_bias and strips client logit_bias.
+        let q4 = for_model(["Qwen/Qwen4-35B-A3B"]).unwrap();
+        let q4_settings = RunSettings::resolved(Some(q4), &gguf, None, 11);
+        let mut req = serde_json::json!({
+            "messages": [],
+            "logit_bias": {"1": 5.0},
+        });
+        apply_run_settings(req.as_object_mut().unwrap(), &q4_settings);
+        assert_eq!(req["logit_bias"], serde_json::json!([[248_044, false]]));
+
+        // Unsorted / duplicate ban_tokens are normalized (sorted & deduped) even when sampling is None.
+        let mut custom = q4.clone();
+        custom.ban_tokens = vec![248_044, 100, 248_044];
+        let custom_settings = RunSettings {
+            model: Some(custom),
+            seed: 12,
+            sampling: None,
+        };
+        let mut req = serde_json::json!({"messages": [], "logit_bias": [[99, 1.0]]});
+        apply_run_settings(req.as_object_mut().unwrap(), &custom_settings);
+        assert_eq!(
+            req["logit_bias"],
+            serde_json::json!([[100, false], [248_044, false]])
+        );
+
+        // Non-Qwen4 models (empty ban_tokens) strip client logit_bias and do not inject one.
+        let q36 = for_model(["Qwen/Qwen3.6-35B-A3B"]).unwrap();
+        let q36_settings = RunSettings::resolved(Some(q36), &gguf, None, 13);
+        let mut req = serde_json::json!({"messages": [], "logit_bias": {"248044": -100}});
+        apply_run_settings(req.as_object_mut().unwrap(), &q36_settings);
+        assert!(req.get("logit_bias").is_none());
+
+        // Unknown model (model: None) also strips client logit_bias.
+        let mut req = serde_json::json!({"messages": [], "logit_bias": [[1, false]]});
+        apply_run_settings(
+            req.as_object_mut().unwrap(),
+            &RunSettings {
+                model: None,
+                seed: 14,
+                sampling: None,
+            },
+        );
+        assert!(req.get("logit_bias").is_none());
+    }
+
+    #[tokio::test]
+    async fn proxy_sends_ban_tokens_logit_bias_to_upstream() {
+        use ms_core::model_settings::{RunSettings, Sampling, for_model};
+
+        let captured: Arc<Mutex<Option<serde_json::Value>>> = Arc::new(Mutex::new(None));
+        let captured_srv = captured.clone();
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: Bytes| {
+                let captured_srv = captured_srv.clone();
+                async move {
+                    let val: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    *captured_srv.lock().unwrap() = Some(val);
+                    (
+                        StatusCode::OK,
+                        [(
+                            HeaderName::from_static("content-type"),
+                            HeaderValue::from_static("text/event-stream"),
+                        )],
+                        concat!(
+                            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                            "data: [DONE]\n\n"
+                        ),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, mock_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("proxy.sock");
+        let trace = dir.path().join("proxy_trace.jsonl");
+        let q4 = for_model(["unsloth/Qwen4-35B-A3B-GGUF"]).unwrap();
+        let settings = RunSettings::resolved(Some(q4), &Sampling::default(), None, 42);
+
+        let proxy = RunProxyHandle::start(
+            "run-qwen4-bias".into(),
+            sock.clone(),
+            format!("http://{upstream_addr}"),
+            trace,
+            settings,
+            LoopLimits::default(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let stream = UnixStream::connect(&sock).await.unwrap();
+        let io = TokioIo::new(stream);
+        let (mut sender, conn) = http1::handshake(io).await.unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let payload = serde_json::json!({
+            "model": "qwen4",
+            "stream": true,
+            "logit_bias": {"1": 5.0},
+            "messages": [{"role": "user", "content": "hi"}]
+        });
+        let req = hyper::Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header("host", "localhost")
+            .header("content-type", "application/json")
+            .body(Full::new(Bytes::from(
+                serde_json::to_vec(&payload).unwrap(),
+            )))
+            .unwrap();
+        let resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let _ = resp.into_body().collect().await.unwrap();
+
+        let _ = proxy.stop_and_summarize().await;
+        let seen = captured.lock().unwrap().clone().expect("upstream request");
+        assert_eq!(seen["logit_bias"], serde_json::json!([[248_044, false]]));
+        assert_eq!(seen["seed"], serde_json::json!(42));
     }
 
     /// Where the streamed reasoning ends in the raw generated text.

@@ -196,6 +196,15 @@ pub fn render_dockerfile(
         }
     }
 
+    let ban_tokens =
+        ms_core::model_settings::for_model([config.model_id.as_str(), artifact.hf_repo.as_str()])
+            .map(ms_core::model_settings::ModelSettings::normalized_ban_tokens)
+            .unwrap_or_default();
+    for id in &ban_tokens {
+        cmd_args.push("--logit-bias".into());
+        cmd_args.push(format!("{id}-inf"));
+    }
+
     let volume_arg = if is_local {
         let host_dir = artifact
             .local_path
@@ -268,6 +277,19 @@ pub fn render_dockerfile(
     out.push_str(
         "# Note: qualified with --parallel 1; increasing --parallel scales KV VRAM linearly.\n",
     );
+    if !ban_tokens.is_empty() {
+        let json_bias = ban_tokens
+            .iter()
+            .map(|id| format!("[{id}, false]"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        out.push_str(
+            "# Note: llama-server clears CLI --logit-bias on every /v1/chat/completions\n",
+        );
+        out.push_str(&format!(
+            "#       HTTP request; clients should send \"logit_bias\": [{json_bias}].\n"
+        ));
+    }
     out.push_str("# Verify:\n");
     out.push_str(&format!("#   curl http://127.0.0.1:{port}/v1/models\n\n"));
 
@@ -520,5 +542,46 @@ mod tests {
         assert!(df_cpu.contains("-v /var/models:/models:ro"));
         assert!(df_cpu.contains("\"--n-gpu-layers\""));
         assert!(df_cpu.contains("\"0\""));
+    }
+
+    #[test]
+    fn exports_qwen4_with_logit_bias_flag_and_http_client_note() {
+        let cfg = MsConfig::default();
+        let hw = sample_hw();
+
+        // Non-banned model (Qwen3.6) emits neither --logit-bias nor a client logit_bias note.
+        let df_q36 = render_dockerfile(
+            &cfg,
+            &sample_config(HardwareTarget::GpuNvidia, false),
+            &sample_artifact(false),
+            None,
+            Some(&hw),
+            &ExportOptions::default(),
+        )
+        .unwrap();
+        assert!(!df_q36.contains("--logit-bias"));
+        assert!(!df_q36.contains("logit_bias"));
+
+        // Qwen4 emits --logit-bias 248044-inf in CMD and documents the per-request JSON field
+        // required by llama-server's /v1/chat/completions endpoint.
+        let mut q4_cfg = sample_config(HardwareTarget::GpuNvidia, true);
+        q4_cfg.model_id = "unsloth/Qwen4-35B-A3B-GGUF".into();
+        let mut q4_art = sample_artifact(false);
+        q4_art.model_id = q4_cfg.model_id.clone();
+        q4_art.hf_repo = "unsloth/Qwen4-35B-A3B-GGUF".into();
+        q4_art.filename = "Qwen4-35B-A3B-UD-Q4_K_XL.gguf".into();
+
+        let df_q4 = render_dockerfile(
+            &cfg,
+            &q4_cfg,
+            &q4_art,
+            None,
+            Some(&hw),
+            &ExportOptions::default(),
+        )
+        .unwrap();
+        assert!(df_q4.contains("\"--logit-bias\""));
+        assert!(df_q4.contains("\"248044-inf\""));
+        assert!(df_q4.contains("\"logit_bias\": [[248044, false]]"));
     }
 }
