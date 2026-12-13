@@ -1379,20 +1379,9 @@ async fn record_turn(
             }
 
             // Semantic non-mutating same-tool loop guard (e.g. repeating slightly reworded
-            // `execute` summary calls or endless `read`/`grep` loops without editing).
-            let single_non_mutating = if tool_calls.len() == 1 {
-                let name = tool_calls[0].0.as_str();
-                if matches!(
-                    name,
-                    "execute" | "read" | "grep" | "glob" | "question" | "skill"
-                ) {
-                    Some(name.to_string())
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
+            // `execute` summary calls, endless `read`/`grep` loops, or endless read-only
+            // `shell`/`bash` inspection loops like `sed -n` / `grep -n` without editing).
+            let single_non_mutating = non_mutating_tool_key(tool_calls);
             if let Some(tname) = single_non_mutating {
                 if acc.last_non_mutating_tool.as_deref() == Some(tname.as_str()) {
                     acc.consecutive_same_tool += 1;
@@ -1499,6 +1488,398 @@ async fn record_turn(
             ended_in_reasoning: reasoning_only,
         });
     }
+}
+
+/// Returns the non-mutating loop-guard key when a turn invokes a single non-mutating tool
+/// (including pure read-only `shell`/`bash` file-inspection commands).
+fn non_mutating_tool_key(tool_calls: &[(String, String)]) -> Option<String> {
+    if tool_calls.len() != 1 {
+        return None;
+    }
+    let (name, args) = &tool_calls[0];
+    match name.as_str() {
+        "execute" | "read" | "grep" | "glob" | "question" | "skill" => Some(name.clone()),
+        "shell" | "bash" if is_readonly_shell_tool_args(args) => Some("shell:readonly".to_string()),
+        _ => None,
+    }
+}
+
+fn is_readonly_shell_tool_args(args_json: &str) -> bool {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(args_json) else {
+        return false;
+    };
+    let Some(cmd) = v
+        .get("command")
+        .or_else(|| v.get("cmd"))
+        .and_then(|c| c.as_str())
+    else {
+        return false;
+    };
+    is_readonly_shell_command(cmd)
+}
+
+/// Conservatively determines whether a shell command line consists strictly of read-only
+/// inspection commands (e.g. `cd /workspace && sed -n ... | head -20`, `grep -n ...`,
+/// `git status/log/diff`). Returns `false` for any unrecognized binary, file redirection,
+/// heredoc, command/process substitution, background job, or mutating flag (`sed -i`,
+/// `find -delete`/`-exec`, `sort -o`, etc.) so legitimate build/test/edit workflows are
+/// never false-positived.
+fn is_readonly_shell_command(cmd: &str) -> bool {
+    let Some(segments) = split_shell_segments(cmd.trim()) else {
+        return false;
+    };
+    let mut saw_read = false;
+    for seg in segments {
+        let Some(tokens) = tokenize_shell_segment(&seg) else {
+            return false;
+        };
+        if tokens.is_empty() {
+            continue;
+        }
+        // Skip leading KEY=VALUE env assignments.
+        let mut idx = 0;
+        while idx < tokens.len() && is_env_assignment(&tokens[idx]) {
+            idx += 1;
+        }
+        if idx >= tokens.len() {
+            continue;
+        }
+        let bin = tokens[idx]
+            .rsplit('/')
+            .next()
+            .unwrap_or(tokens[idx].as_str());
+        let args = &tokens[idx + 1..];
+
+        match bin {
+            "cd" => continue,
+            "sed" => {
+                if args.iter().any(|a| {
+                    a.starts_with("--in-place")
+                        || a.starts_with("--file")
+                        || a.strip_prefix('-')
+                            .filter(|s| !s.starts_with('-'))
+                            .is_some_and(|short| short.contains('i') || short.contains('f'))
+                }) {
+                    return false;
+                }
+                saw_read = true;
+            }
+            "find" => {
+                if args.iter().any(|a| {
+                    matches!(
+                        a.as_str(),
+                        "-delete"
+                            | "-exec"
+                            | "-execdir"
+                            | "-ok"
+                            | "-okdir"
+                            | "-fprint"
+                            | "-fprint0"
+                            | "-fprintf"
+                            | "-fls"
+                    )
+                }) {
+                    return false;
+                }
+                saw_read = true;
+            }
+            "sort" => {
+                if args.iter().any(|a| {
+                    a.starts_with("--output")
+                        || a.strip_prefix('-')
+                            .filter(|s| !s.starts_with('-'))
+                            .is_some_and(|short| short.contains('o'))
+                }) {
+                    return false;
+                }
+                saw_read = true;
+            }
+            "git" => {
+                if !is_readonly_git_args(args) {
+                    return false;
+                }
+                saw_read = true;
+            }
+            "cat" | "grep" | "egrep" | "fgrep" | "rg" | "head" | "tail" | "nl" | "wc" | "ls"
+            | "stat" | "file" | "cut" | "uniq" | "tr" | "diff" | "cmp" | "pwd" | "which"
+            | "dirname" | "basename" | "realpath" | "readlink" | "tree" | "less" | "more"
+            | "echo" | "printf" | "true" | "false" => {
+                saw_read = true;
+            }
+            _ => return false,
+        }
+    }
+    saw_read
+}
+
+fn is_env_assignment(tok: &str) -> bool {
+    let Some((key, _)) = tok.split_once('=') else {
+        return false;
+    };
+    !key.is_empty()
+        && key
+            .bytes()
+            .enumerate()
+            .all(|(i, b)| b == b'_' || b.is_ascii_alphabetic() || (i > 0 && b.is_ascii_digit()))
+}
+
+fn is_readonly_git_args(args: &[String]) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let a = args[i].as_str();
+        if a == "-c" || a.starts_with("-c") {
+            return false;
+        }
+        if matches!(a, "-C" | "--git-dir" | "--work-tree") {
+            i += 2;
+            continue;
+        }
+        if a.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        return matches!(
+            a,
+            "status"
+                | "log"
+                | "diff"
+                | "show"
+                | "rev-parse"
+                | "ls-files"
+                | "blame"
+                | "grep"
+                | "describe"
+                | "shortlog"
+        );
+    }
+    false
+}
+
+/// Split a shell command into pipeline/chain segments (`&&`, `||`, `;`, `|`, `\n`) while respecting
+/// single/double quotes and backslash escapes. Returns `None` if the command contains unclosed
+/// quotes, command/process substitution, heredocs, background `&`, or file output redirections
+/// (allowing benign stderr redirects like `2>&1` and `2>/dev/null`).
+fn split_shell_segments(cmd: &str) -> Option<Vec<String>> {
+    let bytes = cmd.as_bytes();
+    let n = bytes.len();
+    let mut segs = Vec::new();
+    let mut cur = String::new();
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut i = 0;
+
+    while i < n {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+            }
+            let ch = cmd[i..].chars().next()?;
+            cur.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'\\' {
+            if i + 1 >= n {
+                return None; // trailing backslash
+            }
+            cur.push('\\');
+            let next = cmd[i + 1..].chars().next()?;
+            cur.push(next);
+            i += 1 + next.len_utf8();
+            continue;
+        }
+        if in_dq {
+            if b == b'"' {
+                in_dq = false;
+                cur.push('"');
+                i += 1;
+                continue;
+            }
+            if b == b'`' || (b == b'$' && i + 1 < n && bytes[i + 1] == b'(') {
+                return None;
+            }
+            let ch = cmd[i..].chars().next()?;
+            cur.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+
+        // Outside quotes
+        match b {
+            b'\'' => {
+                in_sq = true;
+                cur.push('\'');
+                i += 1;
+            }
+            b'"' => {
+                in_dq = true;
+                cur.push('"');
+                i += 1;
+            }
+            b'`' => return None,
+            b'$' if i + 1 < n && bytes[i + 1] == b'(' => return None,
+            b'<' if i + 1 < n && matches!(bytes[i + 1], b'<' | b'(') => return None,
+            b'>' => {
+                // Reject process substitution `>(` and any output redirect except `>&1`, `>&2`, `>/dev/null`.
+                let len = benign_redirect_len(&cmd[i..])?;
+                // Also strip a preceding standalone fd digit (e.g. `2` in `2>&1`)
+                // already pushed into `cur` if preceded by whitespace or start of segment.
+                strip_trailing_fd_prefix(&mut cur);
+                i += len;
+            }
+            b'&' => {
+                if i + 1 < n && bytes[i + 1] == b'&' {
+                    segs.push(std::mem::take(&mut cur));
+                    i += 2;
+                } else if cmd[i..].starts_with("&>/dev/null")
+                    && is_token_boundary(bytes.get(i + "&>/dev/null".len()).copied())
+                {
+                    i += "&>/dev/null".len();
+                } else {
+                    // Single `&` (background job) or `&>file`: reject conservatively.
+                    return None;
+                }
+            }
+            b'|' => {
+                segs.push(std::mem::take(&mut cur));
+                if i + 1 < n && bytes[i + 1] == b'|' {
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            b';' | b'\n' => {
+                segs.push(std::mem::take(&mut cur));
+                i += 1;
+            }
+            _ => {
+                let ch = cmd[i..].chars().next()?;
+                cur.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+
+    if in_sq || in_dq {
+        return None;
+    }
+    segs.push(cur);
+    Some(segs)
+}
+
+fn is_token_boundary(next: Option<u8>) -> bool {
+    match next {
+        None => true,
+        Some(b) => b.is_ascii_whitespace() || matches!(b, b';' | b'|' | b'&' | b'\n'),
+    }
+}
+
+fn benign_redirect_len(rest: &str) -> Option<usize> {
+    for pat in [">&1", ">&2", ">/dev/null"] {
+        if rest.starts_with(pat) && is_token_boundary(rest.as_bytes().get(pat.len()).copied()) {
+            return Some(pat.len());
+        }
+    }
+    None
+}
+
+fn strip_trailing_fd_prefix(cur: &mut String) {
+    let bytes = cur.as_bytes();
+    if bytes.is_empty() {
+        return;
+    }
+    let last = *bytes.last().unwrap();
+    if matches!(last, b'1' | b'2') {
+        let before = if bytes.len() >= 2 {
+            Some(bytes[bytes.len() - 2])
+        } else {
+            None
+        };
+        if before.is_none() || before.unwrap().is_ascii_whitespace() {
+            cur.pop();
+        }
+    }
+}
+
+/// Quote-aware word splitter for a single shell segment (already split on operators).
+fn tokenize_shell_segment(seg: &str) -> Option<Vec<String>> {
+    let bytes = seg.as_bytes();
+    let n = bytes.len();
+    let mut tokens = Vec::new();
+    let mut cur = String::new();
+    let mut has_token = false;
+    let mut in_sq = false;
+    let mut in_dq = false;
+    let mut i = 0;
+
+    while i < n {
+        let b = bytes[i];
+        if in_sq {
+            if b == b'\'' {
+                in_sq = false;
+                i += 1;
+            } else {
+                let ch = seg[i..].chars().next()?;
+                cur.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        if b == b'\\' {
+            if i + 1 >= n {
+                return None;
+            }
+            let next = seg[i + 1..].chars().next()?;
+            cur.push(next);
+            has_token = true;
+            i += 1 + next.len_utf8();
+            continue;
+        }
+        if in_dq {
+            if b == b'"' {
+                in_dq = false;
+                i += 1;
+            } else {
+                let ch = seg[i..].chars().next()?;
+                cur.push(ch);
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_sq = true;
+                has_token = true;
+                i += 1;
+            }
+            b'"' => {
+                in_dq = true;
+                has_token = true;
+                i += 1;
+            }
+            b if b.is_ascii_whitespace() => {
+                if has_token {
+                    tokens.push(std::mem::take(&mut cur));
+                    has_token = false;
+                }
+                i += 1;
+            }
+            _ => {
+                let ch = seg[i..].chars().next()?;
+                cur.push(ch);
+                has_token = true;
+                i += ch.len_utf8();
+            }
+        }
+    }
+    if in_sq || in_dq {
+        return None;
+    }
+    if has_token {
+        tokens.push(cur);
+    }
+    Some(tokens)
 }
 
 #[cfg(test)]
@@ -2204,6 +2585,257 @@ mod tests {
         );
         let sum = proxy.stop_and_summarize().await;
         assert!(sum.loop_aborted);
+    }
+
+    #[tokio::test]
+    async fn proxy_aborts_on_readonly_shell_loop_but_allows_mutating_shell() {
+        // Repro: live C05 ran 1,790 consecutive read-only `shell` commands (`sed -n`, `grep -n`)
+        // with slightly varying line ranges on `src/vm.rs`, evading loop detection because `shell`
+        // was treated as unconditionally mutating.
+        let cmds = Arc::new(vec![
+            r#"cd /workspace && sed -n '269,295p' src/vm.rs"#,
+            r#"cd /workspace && grep -n "fn eval_var\|current_closure" src/vm.rs | head -20"#,
+            r#"cd /workspace && sed -n '385,400p' src/vm.rs"#,
+        ]);
+        let counter = Arc::new(AtomicU32::new(0));
+        let c_bg = counter.clone();
+        let cmds_bg = cmds.clone();
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |_body: Bytes| {
+                let c = c_bg.clone();
+                let cmds = cmds_bg.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::Relaxed) as usize;
+                    let cmd = cmds[n % cmds.len()];
+                    let args = serde_json::json!({ "command": cmd }).to_string();
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "id": format!("call_{n}"),
+                                    "type": "function",
+                                    "function": { "name": "shell", "arguments": args }
+                                }]
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 50, "completion_tokens": 10 }
+                    });
+                    (StatusCode::OK, axum::Json(body)).into_response()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("proxy-ro-shell.sock");
+        let proxy = RunProxyHandle::start(
+            "run-ro-shell".into(),
+            sock.clone(),
+            format!("http://{addr}"),
+            dir.path().join("trace-ro.jsonl"),
+            RunSettings {
+                model: None,
+                seed: 0,
+                sampling: None,
+            },
+            LoopLimits {
+                max_identical_repeats: 4,
+                max_same_tool_repeats: 3,
+                max_turns: 40,
+            },
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        for _ in 0..3 {
+            let stream = UnixStream::connect(&sock).await.unwrap();
+            let io = TokioIo::new(stream);
+            let (mut sender, conn) = http1::handshake(io).await.unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let payload = serde_json::json!({
+                "model": "test",
+                "stream": false,
+                "tools": [{"type":"function","function":{"name":"shell"}}],
+                "messages": [{"role":"user","content": "go"}]
+            });
+            let req = hyper::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&payload).unwrap(),
+                )))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            let _ = resp.into_body().collect().await.unwrap();
+        }
+        assert!(
+            proxy.is_loop_aborted(),
+            "3 consecutive read-only sed/grep shell calls should trigger loop abort"
+        );
+        let sum = proxy.stop_and_summarize().await;
+        assert!(sum.loop_aborted);
+
+        // Counter-check: varied build/test/sleep shell commands (like C09 benchmarking) must NOT
+        // trigger the read-only shell loop guard.
+        let mut_cmds = Arc::new(vec![
+            "cd /workspace && cargo test test_a 2>&1 | tail -20",
+            "sleep 10; cat /tmp/bench.log",
+            "cd /workspace && sed -i 's/foo/bar/' src/lib.rs",
+            "cd /workspace && echo hi > /tmp/out.txt",
+        ]);
+        let counter2 = Arc::new(AtomicU32::new(0));
+        let c2_bg = counter2.clone();
+        let m_bg = mut_cmds.clone();
+        let mock_app2 = Router::new().route(
+            "/v1/chat/completions",
+            post(move |_body: Bytes| {
+                let c = c2_bg.clone();
+                let cmds = m_bg.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::Relaxed) as usize;
+                    let cmd = cmds[n % cmds.len()];
+                    let args = serde_json::json!({ "command": cmd }).to_string();
+                    let body = serde_json::json!({
+                        "choices": [{
+                            "message": {
+                                "role": "assistant",
+                                "tool_calls": [{
+                                    "id": format!("call_{n}"),
+                                    "type": "function",
+                                    "function": { "name": "shell", "arguments": args }
+                                }]
+                            }
+                        }],
+                        "usage": { "prompt_tokens": 50, "completion_tokens": 10 }
+                    });
+                    (StatusCode::OK, axum::Json(body)).into_response()
+                }
+            }),
+        );
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener2, mock_app2).await;
+        });
+
+        let sock2 = dir.path().join("proxy-mut-shell.sock");
+        let proxy2 = RunProxyHandle::start(
+            "run-mut-shell".into(),
+            sock2.clone(),
+            format!("http://{addr2}"),
+            dir.path().join("trace-mut.jsonl"),
+            RunSettings {
+                model: None,
+                seed: 0,
+                sampling: None,
+            },
+            LoopLimits {
+                max_identical_repeats: 4,
+                max_same_tool_repeats: 3,
+                max_turns: 40,
+            },
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        for _ in 0..4 {
+            let stream = UnixStream::connect(&sock2).await.unwrap();
+            let io = TokioIo::new(stream);
+            let (mut sender, conn) = http1::handshake(io).await.unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let payload = serde_json::json!({
+                "model": "test",
+                "stream": false,
+                "tools": [{"type":"function","function":{"name":"shell"}}],
+                "messages": [{"role":"user","content": "go"}]
+            });
+            let req = hyper::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&payload).unwrap(),
+                )))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            let _ = resp.into_body().collect().await.unwrap();
+        }
+        assert!(
+            !proxy2.is_loop_aborted(),
+            "varied cargo/sleep/sed-i/redirect shell commands must not trigger read-only shell loop"
+        );
+        let sum2 = proxy2.stop_and_summarize().await;
+        assert!(!sum2.loop_aborted);
+    }
+
+    #[test]
+    fn readonly_shell_command_classifier_edge_cases() {
+        // Pure read-only inspection commands -> true
+        for cmd in [
+            "cd /workspace && sed -n '269,295p' src/vm.rs",
+            r#"cd /workspace && grep -n "fn eval_var\|current_closure" src/vm.rs | head -20"#,
+            "cat src/lib.rs 2>&1 | nl -ba | tail -30",
+            "LC_ALL=C grep -n 'foo > bar' src/main.rs 2>/dev/null",
+            "cd /workspace && git -C /workspace status --short && git log --oneline | head -10",
+            "find /workspace -type f -name '*.rs' | sort | uniq",
+            "ls -la src/ && wc -l src/*.rs",
+        ] {
+            assert!(
+                is_readonly_shell_command(cmd),
+                "expected read-only shell command: {cmd}"
+            );
+        }
+
+        // Mutating, build/test, polling, redirection, substitution, or ambiguous -> false
+        for cmd in [
+            "",
+            "cd /workspace",
+            "cd /workspace && cargo test 2>&1 | tail -20",
+            "sleep 15; cat /tmp/bench.log",
+            "sed -i 's/a/b/' src/vm.rs",
+            "sed -ni 's/a/b/' src/vm.rs",
+            "sed --in-place=.bak 's/a/b/' src/vm.rs",
+            "sed -f script.sed src/vm.rs",
+            "find /workspace -name '*.tmp' -delete",
+            "find /workspace -exec rm {} +",
+            "sort -o out.txt in.txt",
+            "sort -uo out.txt in.txt",
+            "git commit -m 'wip'",
+            "git -c core.pager=evil status",
+            "git branch new-branch",
+            "echo hi > /tmp/out.txt",
+            "cat >> src/lib.rs << 'EOF'\nfoo\nEOF",
+            "echo $(rm -rf /tmp/x)",
+            "echo \"$(touch /tmp/x)\"",
+            "echo `date`",
+            "cat src/lib.rs &",
+            "cat <(ls)",
+            "grep -n 'unclosed src/vm.rs",
+        ] {
+            assert!(
+                !is_readonly_shell_command(cmd),
+                "expected non-readonly shell command: {cmd}"
+            );
+        }
     }
 
     #[tokio::test]
