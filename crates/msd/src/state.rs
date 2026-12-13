@@ -34,7 +34,8 @@ pub struct DaemonState {
     pub schedule_notify: Notify,
     /// `msc rerun` requests waiting for the scheduler worker, which applies them between runs
     /// so that it stays the only writer of config status while a run is in flight.
-    pub pending_reruns: std::sync::Mutex<Vec<ms_core::RerunRequest>>,
+    /// `msc rerun` requests, resolved, waiting for the scheduler worker.
+    pub pending_reruns: std::sync::Mutex<Vec<crate::hopper::RerunFilter>>,
     pub active_cancel: Arc<Notify>,
     pub prefetch_cancel: Arc<Notify>,
     /// Tracks active foreground or background downloads by `artifact_id` so the serial
@@ -172,9 +173,9 @@ impl DaemonState {
     }
 
     /// Queue a re-run for the scheduler worker and wake it if it is idle.
-    pub fn queue_rerun(&self, req: ms_core::RerunRequest) {
+    pub fn queue_rerun(&self, filter: crate::hopper::RerunFilter) {
         if let Ok(mut q) = self.pending_reruns.lock() {
-            q.push(req);
+            q.push(filter);
         }
         self.schedule_notify.notify_waiters();
     }

@@ -129,6 +129,11 @@ msc inspect <run_id>
 msc logs <run_id> --stream proxy
 msc logs --active -f
 
+# Run a task of a model again (any unique part of the model id, a task id or prefix);
+# it is queued like other work. Or re-run every run that did not pass at a level.
+msc rerun Uncensored C05
+msc rerun --level L3 --model Qwen/Qwen3.6-35B-A3B --dry-run
+
 # Export leaderboard as Markdown, JSON, or CSV (add --ids to show config IDs)
 msc leaderboard --sort productivity --format md
 msc leaderboard --ids

@@ -82,11 +82,7 @@ impl BackendAdapter for LlamaCppAdapter {
 
         let mut devices = Vec::new();
         let mut extra_groups = Vec::new();
-        let mut env = vec![
-            "TMPDIR=/tmp".to_string(),
-            "HOME=/tmp".to_string(),
-            "XDG_CACHE_HOME=/tmp/cache".to_string(),
-        ];
+        let mut env = server_env();
         let mut use_nvidia_gpu = false;
 
         match spec.device {
@@ -208,5 +204,35 @@ impl BackendAdapter for LlamaCppAdapter {
             "llama-server did not become healthy within {}s",
             timeout.as_secs()
         )
+    }
+}
+
+/// Environment of every llama-server container. Slots debug mode keeps the raw text of the
+/// last generation, which GET /slots returns: the proxy saves it after a turn that ended in
+/// its reasoning, whose end the server's parser never streamed. It does not change
+/// generation (it also logs the tokens around a prompt-cache mismatch).
+fn server_env() -> Vec<String> {
+    vec![
+        "TMPDIR=/tmp".to_string(),
+        "HOME=/tmp".to_string(),
+        "XDG_CACHE_HOME=/tmp/cache".to_string(),
+        "LLAMA_SERVER_SLOTS_DEBUG=1".to_string(),
+    ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// llama-server keeps the raw text of its last generation (GET /slots) only in its slots
+    /// debug mode; the proxy reads it after a turn that ended in its reasoning, whose end the
+    /// server's parser never streamed. The mode does not change generation.
+    #[test]
+    fn server_keeps_the_raw_text_of_its_last_generation() {
+        assert!(
+            server_env().contains(&"LLAMA_SERVER_SLOTS_DEBUG=1".to_string()),
+            "{:?}",
+            server_env()
+        );
     }
 }
