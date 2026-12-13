@@ -1618,8 +1618,10 @@ fn stale_limit_reruns(
 
 /// Plan re-running `runs` of config `c`: the config re-opens at the lowest level among them
 /// (L1: Queued@1, L2: PassedL1@2, L3: PassedL2@3), so the normal stage machine re-runs them
-/// and re-applies its gates. A config still in progress at that stage or further back keeps
-/// its status.
+/// and re-applies its gates. A config that reached the finals (Stage 4) re-opens there for L3,
+/// so every archived repeat runs again; at the Stage-3 screen it would re-run only repeat 0
+/// and could complete as screened-only with the other repeats lost. A config still in progress
+/// at that stage or further back keeps its status.
 fn plan_reopen(
     c: &ConfigRecord,
     runs: &[&RunRecord],
@@ -1637,7 +1639,7 @@ fn plan_reopen(
     let (reopen_status, reopen_stage) = match lowest {
         TaskLevel::L1 => (ConfigStatus::Queued, 1),
         TaskLevel::L2 => (ConfigStatus::PassedL1, 2),
-        TaskLevel::L3 => (ConfigStatus::PassedL2, 3),
+        TaskLevel::L3 => (ConfigStatus::PassedL2, c.stage.clamp(3, 4)),
     };
     let in_progress = c.status.is_runnable()
         || matches!(c.status, ConfigStatus::Running | ConfigStatus::Fetching);
@@ -1678,15 +1680,19 @@ impl std::fmt::Display for RerunTargetError {
 
 impl std::error::Error for RerunTargetError {}
 
-/// Resolve what `msc rerun` names. The model: its exact id, else a config id, else any
-/// case-insensitive part of a model id that only one model has (every config of a model is
-/// meant; a config id picks one). The task: its exact id, else a case-insensitive prefix only
-/// one task has. Without a task a level is required, so a bare model name never re-runs every
-/// failed run at every level by accident.
+/// Resolve what `msc rerun` names. The model: its id, else a config id (both any case), else
+/// any case-insensitive part of a model id that only one model has (every config of a model is
+/// meant; a config id picks one). The task: its id, else a case-insensitive prefix only one
+/// task has. Without a task a level is required, so a bare model name never re-runs every
+/// failed run at every level by accident. Refused, with the reason, rather than planned as
+/// nothing: a model that is paused or held, a quarantined task (its runs would be archived and
+/// never run again), and a task of another level than the one given.
 pub fn resolve_rerun(
     req: &ms_core::RerunRequest,
     cfgs: &[ConfigRecord],
     tasks: &[TaskRecord],
+    quarantined: &HashSet<String>,
+    held_models: &HashSet<String>,
 ) -> std::result::Result<RerunFilter, String> {
     let configs_of = |model: &str| -> HashSet<String> {
         cfgs.iter()
@@ -1694,10 +1700,20 @@ pub fn resolve_rerun(
             .map(|c| c.id.clone())
             .collect()
     };
+    let exact_model = |sel: &str| {
+        cfgs.iter()
+            .find(|c| c.model_id.eq_ignore_ascii_case(sel))
+            .map(|c| c.model_id.clone())
+    };
+    let exact_cfg = |sel: &str| {
+        cfgs.iter()
+            .find(|c| c.id.eq_ignore_ascii_case(sel))
+            .map(|c| c.id.clone())
+    };
     let configs = match req.model_id.as_deref() {
         None => None,
-        Some(sel) if cfgs.iter().any(|c| c.model_id == sel) => Some(configs_of(sel)),
-        Some(sel) if cfgs.iter().any(|c| c.id == sel) => Some([sel.to_string()].into()),
+        Some(sel) if exact_model(sel).is_some() => exact_model(sel).map(|m| configs_of(&m)),
+        Some(sel) if exact_cfg(sel).is_some() => exact_cfg(sel).map(|id| [id].into()),
         Some(sel) => {
             let low = sel.to_lowercase();
             let mut models: Vec<&str> = cfgs
@@ -1719,6 +1735,21 @@ pub fn resolve_rerun(
             }
         }
     };
+    if let Some(ids) = &configs {
+        let mut models: Vec<&str> = cfgs
+            .iter()
+            .filter(|c| ids.contains(&c.id))
+            .map(|c| c.model_id.as_str())
+            .collect();
+        models.sort_unstable();
+        models.dedup();
+        if !models.is_empty() && models.iter().all(|m| held_models.contains(*m)) {
+            return Err(format!(
+                "{} is paused or held; resume it first (msc queue resume)",
+                models.join(", ")
+            ));
+        }
+    }
     let task = match req.task.as_deref() {
         None => None,
         Some(sel) if tasks.iter().any(|t| t.id == sel) => Some(sel.to_string()),
@@ -1742,6 +1773,25 @@ pub fn resolve_rerun(
             }
         }
     };
+    if let Some(t) = task
+        .as_deref()
+        .and_then(|id| tasks.iter().find(|t| t.id == id))
+    {
+        if quarantined.contains(&t.id) {
+            return Err(format!(
+                "{} is quarantined (its fixture failed its check); it cannot run",
+                t.id
+            ));
+        }
+        if let Some(l) = req.level.filter(|l| *l != t.level) {
+            return Err(format!(
+                "{} is an {} task, not {}",
+                t.id,
+                t.level.as_str(),
+                l.as_str()
+            ));
+        }
+    }
     if task.is_none() && req.level.is_none() {
         return Err("name a task or a level (--level L1, L2 or L3)".into());
     }
@@ -1799,11 +1849,16 @@ pub fn failed_run_reruns(
     out
 }
 
-/// Plan a `msc rerun` request against the current database.
-pub async fn plan_rerun_request(
+/// The database state a re-run is planned against: configs, tasks, runs, and the models
+/// that are paused or held.
+async fn rerun_inputs_now(
     st: &Arc<DaemonState>,
-    req: &ms_core::RerunRequest,
-) -> Result<Vec<RerunPlan>> {
+) -> Result<(
+    Vec<ConfigRecord>,
+    Vec<TaskRecord>,
+    Vec<RunRecord>,
+    HashSet<String>,
+)> {
     let (models, cfgs, tasks, runs) = st
         .db
         .read(|conn| {
@@ -1829,30 +1884,59 @@ pub async fn plan_rerun_request(
         .filter(|m| !matches!(m.status, ModelStatus::Completed | ModelStatus::Active))
         .map(|m| m.id.clone())
         .collect();
-    let filter = resolve_rerun(req, &cfgs, &tasks).map_err(RerunTargetError)?;
-    Ok(failed_run_reruns(
+    Ok((cfgs, tasks, runs, held))
+}
+
+/// Resolve a `msc rerun` request (a [`RerunTargetError`] if it names nothing, several things,
+/// or something that cannot run) and plan it against the current database.
+pub async fn plan_rerun_request(
+    st: &Arc<DaemonState>,
+    req: &ms_core::RerunRequest,
+) -> Result<(RerunFilter, Vec<RerunPlan>)> {
+    let (cfgs, tasks, runs, held) = rerun_inputs_now(st).await?;
+    let quarantined = st
+        .quarantined_tasks
+        .lock()
+        .map(|q| q.clone())
+        .unwrap_or_default();
+    let filter =
+        resolve_rerun(req, &cfgs, &tasks, &quarantined, &held).map_err(RerunTargetError)?;
+    let plan = failed_run_reruns(
         &cfgs,
         &tasks,
         &runs,
         &filter,
         &held,
         &st.cfg.enabled_devices,
-    ))
+    );
+    Ok((filter, plan))
 }
 
-/// Apply queued `msc rerun` requests. Called by the scheduler worker between runs, so no run of
-/// an affected config is in flight and nothing else rewrites its status meanwhile. Returns how
-/// many runs were archived and queued again.
+/// Apply queued `msc rerun` requests, each already resolved to exact configs and task, so
+/// names that change meaning before the worker gets here cannot drop or widen it. Called by
+/// the scheduler worker between runs, so no run of an affected config is in flight and
+/// nothing else rewrites its status meanwhile. Returns how many runs were archived and queued
+/// again.
 pub async fn apply_pending_reruns(st: &Arc<DaemonState>) -> usize {
-    let reqs: Vec<ms_core::RerunRequest> = st
+    let filters: Vec<RerunFilter> = st
         .pending_reruns
         .lock()
         .map(|mut q| std::mem::take(&mut *q))
         .unwrap_or_default();
     let mut total = 0;
-    for req in reqs {
-        let applied = match plan_rerun_request(st, &req).await {
-            Ok(plan) => apply_reruns(&st.db, &plan, "re-run requested (msc rerun)").await,
+    for filter in filters {
+        let applied = match rerun_inputs_now(st).await {
+            Ok((cfgs, tasks, runs, held)) => {
+                let plan = failed_run_reruns(
+                    &cfgs,
+                    &tasks,
+                    &runs,
+                    &filter,
+                    &held,
+                    &st.cfg.enabled_devices,
+                );
+                apply_reruns(&st.db, &plan, "re-run requested (msc rerun)").await
+            }
             Err(e) => Err(e),
         };
         match applied {
@@ -5358,6 +5442,15 @@ mod tests {
         }
     }
 
+    /// `resolve_rerun` with nothing quarantined or held.
+    fn resolve(
+        req: &ms_core::RerunRequest,
+        cfgs: &[ConfigRecord],
+        tasks: &[TaskRecord],
+    ) -> std::result::Result<RerunFilter, String> {
+        resolve_rerun(req, cfgs, tasks, &HashSet::new(), &HashSet::new())
+    }
+
     fn named_cfgs() -> Vec<ConfigRecord> {
         let mk = |id: &str, model: &str| {
             let mut c = mk_cfg(
@@ -5392,7 +5485,7 @@ mod tests {
     fn rerun_resolves_a_model_and_task_named_like_a_person_would() {
         let (cfgs, tasks) = (named_cfgs(), named_tasks());
         let set = |ids: &[&str]| Some(ids.iter().map(|s| s.to_string()).collect::<HashSet<_>>());
-        let f = resolve_rerun(
+        let f = resolve(
             &rerun_req(Some("uncensored"), Some("c05"), None),
             &cfgs,
             &tasks,
@@ -5404,9 +5497,9 @@ mod tests {
             "every config of the model"
         );
         assert_eq!(f.task.as_deref(), Some("C05-rust-vm"));
-        let f = resolve_rerun(&rerun_req(Some("cfgB2"), Some("C05"), None), &cfgs, &tasks).unwrap();
+        let f = resolve(&rerun_req(Some("cfgB2"), Some("C05"), None), &cfgs, &tasks).unwrap();
         assert_eq!(f.configs, set(&["cfgB2"]), "a config id picks one quant");
-        let f = resolve_rerun(
+        let f = resolve(
             &rerun_req(
                 Some("unsloth/Qwen4-35B-A3B-GGUF"),
                 None,
@@ -5418,37 +5511,110 @@ mod tests {
         .unwrap();
         assert_eq!(f.configs, set(&["cfgA1"]));
         assert_eq!(f.task, None);
-        // Exact id wins over a substring that also matches another model.
-        let e =
-            resolve_rerun(&rerun_req(Some("Qwen4"), Some("C05"), None), &cfgs, &tasks).unwrap_err();
+        // A part of an id that two models share is ambiguous.
+        let e = resolve(&rerun_req(Some("Qwen4"), Some("C05"), None), &cfgs, &tasks).unwrap_err();
         assert!(
             e.contains("unsloth/Qwen4-35B-A3B-GGUF")
                 && e.contains("AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"),
             "{e}"
         );
-        let e =
-            resolve_rerun(&rerun_req(Some("llama"), Some("C05"), None), &cfgs, &tasks).unwrap_err();
+        let e = resolve(&rerun_req(Some("llama"), Some("C05"), None), &cfgs, &tasks).unwrap_err();
         assert!(e.contains("no model or config"), "{e}");
-        let e = resolve_rerun(
+        let e = resolve(
             &rerun_req(Some("uncensored"), Some("C"), None),
             &cfgs,
             &tasks,
         )
         .unwrap_err();
         assert!(e.contains("C03-c-arena") && e.contains("C10-python"), "{e}");
-        let e = resolve_rerun(
+        let e = resolve(
             &rerun_req(Some("uncensored"), Some("Z9"), None),
             &cfgs,
             &tasks,
         )
         .unwrap_err();
         assert!(e.contains("no task"), "{e}");
-        let e =
-            resolve_rerun(&rerun_req(Some("uncensored"), None, None), &cfgs, &tasks).unwrap_err();
+        let e = resolve(&rerun_req(Some("uncensored"), None, None), &cfgs, &tasks).unwrap_err();
         assert!(e.contains("task or a level"), "{e}");
+        // An exact id (any case) wins over being part of another model's id.
+        let mut cfgs2 = cfgs.clone();
+        cfgs2[0].model_id = "org/M".into();
+        cfgs2[1].model_id = "org/M-v2".into();
+        cfgs2[2].model_id = "org/M-v2".into();
+        let f = resolve(&rerun_req(Some("org/m"), Some("C05"), None), &cfgs2, &tasks).unwrap();
+        assert_eq!(f.configs, set(&["cfgA1"]));
         // No model: every model, as before.
-        let f = resolve_rerun(&rerun_req(None, None, Some(TaskLevel::L3)), &cfgs, &tasks).unwrap();
+        let f = resolve(&rerun_req(None, None, Some(TaskLevel::L3)), &cfgs, &tasks).unwrap();
         assert_eq!(f.configs, None);
+    }
+
+    /// A rerun that could not happen is refused with the reason, not planned as nothing (or,
+    /// for a quarantined task, archived and never run again).
+    #[test]
+    fn rerun_refuses_what_cannot_run() {
+        let (cfgs, tasks) = (named_cfgs(), named_tasks());
+        let q: HashSet<String> = ["C05-rust-vm".to_string()].into();
+        let e = resolve_rerun(
+            &rerun_req(Some("Uncensored"), Some("C05"), None),
+            &cfgs,
+            &tasks,
+            &q,
+            &HashSet::new(),
+        )
+        .unwrap_err();
+        assert!(e.contains("quarantined"), "{e}");
+        let held: HashSet<String> = ["AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF".to_string()].into();
+        let e = resolve_rerun(
+            &rerun_req(Some("Uncensored"), Some("C05"), None),
+            &cfgs,
+            &tasks,
+            &HashSet::new(),
+            &held,
+        )
+        .unwrap_err();
+        assert!(e.contains("paused or held"), "{e}");
+        let e = resolve(
+            &rerun_req(Some("Uncensored"), Some("C05"), Some(TaskLevel::L1)),
+            &cfgs,
+            &tasks,
+        )
+        .unwrap_err();
+        assert!(e.contains("is an L3 task"), "{e}");
+    }
+
+    /// Re-running an L3 task of a config that reached the finals (Stage 4) keeps it there, so
+    /// every archived repeat runs again; sent back to the Stage-3 screen it would re-run only
+    /// repeat 0 and could complete as screened-only with its repeats lost.
+    #[test]
+    fn rerun_keeps_a_finalist_in_the_finals() {
+        let (mut cfgs, tasks) = (named_cfgs(), named_tasks());
+        cfgs[1].stage = 4; // cfgB1 finished its finals
+        let mut runs = Vec::new();
+        for (cfg, reps) in [("cfgB1", 3), ("cfgB2", 1)] {
+            for rep in 0..reps {
+                let mut r = mk_run(cfg, "C05-rust-vm", false);
+                r.repeat_idx = rep;
+                r.id = format!("run-{cfg}-{rep}");
+                runs.push(r);
+            }
+        }
+        let f = resolve(
+            &rerun_req(Some("Uncensored"), Some("C05"), None),
+            &cfgs,
+            &tasks,
+        )
+        .unwrap();
+        let mut plan = failed_run_reruns(&cfgs, &tasks, &runs, &f, &no_holds(), &[]);
+        plan.sort_by(|a, b| a.config_id.cmp(&b.config_id));
+        assert_eq!(plan[0].run_ids.len(), 3, "every repeat");
+        assert_eq!(
+            (plan[0].reopen_status, plan[0].reopen_stage),
+            (ConfigStatus::PassedL2, 4)
+        );
+        assert_eq!(
+            (plan[1].reopen_status, plan[1].reopen_stage),
+            (ConfigStatus::PassedL2, 3)
+        );
     }
 
     /// A named task is re-run whatever its outcome (the user asked for it by name), only for
@@ -5467,7 +5633,7 @@ mod tests {
             v.sort();
             v
         };
-        let f = resolve_rerun(
+        let f = resolve(
             &rerun_req(Some("Uncensored"), Some("C05"), None),
             &cfgs,
             &tasks,
@@ -5484,7 +5650,7 @@ mod tests {
             )),
             vec!["run-cfgB1-C05-rust-vm", "run-cfgB2-C05-rust-vm"]
         );
-        let f = resolve_rerun(
+        let f = resolve(
             &rerun_req(Some("Uncensored"), None, Some(TaskLevel::L3)),
             &cfgs,
             &tasks,
@@ -5973,11 +6139,12 @@ mod tests {
             runs,
         )
         .await;
-        st.queue_rerun(ms_core::RerunRequest {
+        // The request is queued resolved (exact configs and task), so names that change
+        // meaning before the worker gets to it cannot drop or widen it.
+        st.queue_rerun(RerunFilter {
             level: Some(TaskLevel::L3),
-            model_id: None,
+            configs: Some(["a".to_string()].into()),
             task: None,
-            dry_run: false,
         });
         // Nothing changes until the worker gets to it.
         assert_eq!(config(&st, "a").await.status, ConfigStatus::Completed);

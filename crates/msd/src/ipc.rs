@@ -41,6 +41,9 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/v1/hopper/queue", get(get_queue))
         .route("/v1/runs/control", post(post_run_control))
         .route("/v1/runs/rerun", post(post_rerun))
+        // The same, for msc versions that may name a task: an older msd answers 404 here
+        // instead of ignoring the task and re-running every failed run of the model.
+        .route("/v1/runs/reruns", post(post_rerun))
         .route("/v1/leaderboard", get(get_leaderboard))
         .route("/v1/runs", get(get_runs))
         .route("/v1/runs/{id}", get(inspect_run))
@@ -545,7 +548,7 @@ async fn post_rerun(
     Json(req): Json<ms_core::RerunRequest>,
 ) -> Result<Json<ms_core::RerunResponse>, ApiError> {
     st.touch_activity();
-    let plan = hopper::plan_rerun_request(&st, &req).await.map_err(|e| {
+    let (filter, plan) = hopper::plan_rerun_request(&st, &req).await.map_err(|e| {
         let code = if e.is::<hopper::RerunTargetError>() {
             StatusCode::BAD_REQUEST
         } else {
@@ -555,7 +558,7 @@ async fn post_rerun(
     })?;
     let dry_run = req.dry_run;
     if !dry_run && !plan.is_empty() {
-        st.queue_rerun(req);
+        st.queue_rerun(filter);
     }
     Ok(Json(ms_core::RerunResponse {
         dry_run,
@@ -586,6 +589,24 @@ async fn post_gc(
 #[cfg(test)]
 mod sse_tests {
     use super::*;
+
+    /// A rerun naming nothing is the user's mistake: 400, saying what was wrong.
+    #[tokio::test]
+    async fn rerun_naming_nothing_is_a_bad_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let req = ms_core::RerunRequest {
+            level: None,
+            model_id: Some("nope".into()),
+            task: Some("C05".into()),
+            dry_run: true,
+        };
+        let Err(ApiError(code, msg)) = post_rerun(State(st), Json(req)).await else {
+            panic!("expected an error");
+        };
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(msg.contains("no model or config"), "{msg}");
+    }
 
     #[tokio::test]
     async fn event_stream_ends_on_shutdown() {

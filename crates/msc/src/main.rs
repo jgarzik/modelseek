@@ -202,14 +202,14 @@ enum Cmd {
     /// are archived and the work is queued like any other
     Rerun {
         /// Model: its id, a config id (one quant), or any unique part of the id (e.g. Uncensored)
-        #[arg(conflicts_with = "model")]
         target: Option<String>,
-        /// Task: its id or a unique prefix (e.g. C05); re-run whatever its outcome
+        /// Task: its id or a unique prefix (e.g. C05); re-run whatever its outcome. A task is
+        /// re-run for one model at a time
         task: Option<String>,
         /// Task level whose runs that did not pass are re-run (L1, L2 or L3); needed without a task
-        #[arg(long, required_unless_present = "task")]
+        #[arg(long)]
         level: Option<TaskLevel>,
-        /// Same as the model argument
+        /// The model, as an option (then the one positional argument is the task)
         #[arg(long)]
         model: Option<String>,
         /// Show what would be re-run without changing anything
@@ -447,6 +447,33 @@ async fn switch_if_binary_replaced(client: &MscClient) -> Result<()> {
     }
 }
 
+/// Build a `msc rerun` request: `msc rerun MODEL [TASK]`, or with `--model M` the one
+/// positional argument is the task. Without a task a level is required.
+fn rerun_request(
+    target: Option<String>,
+    task: Option<String>,
+    level: Option<TaskLevel>,
+    model: Option<String>,
+    dry_run: bool,
+) -> Result<ms_core::RerunRequest> {
+    let (model_id, task) = match (target, task, model) {
+        (Some(_), Some(_), Some(_)) => {
+            bail!("name the model once: as the first argument or with --model")
+        }
+        (Some(t), None, Some(m)) => (Some(m), Some(t)),
+        (t, k, m) => (t.or(m), k),
+    };
+    if task.is_none() && level.is_none() {
+        bail!("name a task (msc rerun MODEL TASK) or a level (--level L1, L2 or L3)");
+    }
+    Ok(ms_core::RerunRequest {
+        level,
+        model_id,
+        task,
+        dry_run,
+    })
+}
+
 /// One line per config to re-run, then a summary.
 fn render_rerun(resp: &ms_core::RerunResponse) -> String {
     let mut out = String::new();
@@ -512,6 +539,19 @@ fn drain_unsupported_hint(e: anyhow::Error) -> anyhow::Error {
             "the running msd predates drained restarts (no /v1/daemon/drain). To restart it \
              between runs: `msc control pause`, wait until the in-flight run has been recorded \
              (`msc runs`), then `msc daemon restart --now` (the new daemon starts unpaused)"
+        )
+    } else {
+        e
+    }
+}
+
+/// A daemon built before named-task re-runs answers /v1/runs/reruns with 404 (sent to its old
+/// route it would ignore the task and re-run every failed run of the model). Say how to fix it.
+fn rerun_unsupported_hint(e: anyhow::Error) -> anyhow::Error {
+    if e.to_string().starts_with("msd error (404)") {
+        anyhow::anyhow!(
+            "the running msd predates `msc rerun MODEL TASK` (no /v1/runs/reruns); restart it \
+             with `msc daemon restart`, then run this again"
         )
     } else {
         e
@@ -1381,18 +1421,14 @@ async fn main() -> Result<()> {
             model,
             dry_run,
         } => {
+            let req = rerun_request(target, task, level, model, dry_run)?;
             client.ensure_daemon().await?;
+            // An msd that predates named tasks has no /v1/runs/reruns (404); sent to its old
+            // route it would ignore the task and re-run every failed run of the model.
             let resp: ms_core::RerunResponse = client
-                .post_json(
-                    "/v1/runs/rerun",
-                    &ms_core::RerunRequest {
-                        level,
-                        model_id: target.or(model),
-                        task,
-                        dry_run,
-                    },
-                )
-                .await?;
+                .post_json("/v1/runs/reruns", &req)
+                .await
+                .map_err(rerun_unsupported_hint)?;
             print!("{}", render_rerun(&resp));
         }
         Cmd::Gc {
@@ -1611,8 +1647,20 @@ mod tests {
             rerun(&["--level", "L3", "--model", "m"]).unwrap(),
             (None, None, Some(TaskLevel::L3), Some("m".into()))
         );
-        assert!(rerun(&["Uncensored"]).is_err(), "no task and no level");
-        assert!(rerun(&["a", "C05", "--model", "b"]).is_err(), "two models");
+        // With --model, the one positional is the task.
+        let (t, k, l, m) = rerun(&["--model", "X", "C05"]).unwrap();
+        let req = rerun_request(t, k, l, m, false).unwrap();
+        assert_eq!(
+            (req.model_id.as_deref(), req.task.as_deref()),
+            (Some("X"), Some("C05"))
+        );
+        let (t, k, l, m) = rerun(&["Uncensored"]).unwrap();
+        assert!(
+            rerun_request(t, k, l, m, false).is_err(),
+            "no task and no level"
+        );
+        let (t, k, l, m) = rerun(&["a", "C05", "--model", "b"]).unwrap();
+        assert!(rerun_request(t, k, l, m, false).is_err(), "two models");
     }
 
     #[test]
@@ -1727,6 +1775,14 @@ mod tests {
             switch_decision(&health(false), BinaryCheck::Same, false),
             SwitchDecision::Nothing
         );
+    }
+
+    #[test]
+    fn rerun_404_from_old_daemon_says_restart_it() {
+        let msg = rerun_unsupported_hint(anyhow::anyhow!("msd error (404): ")).to_string();
+        assert!(msg.contains("msc daemon restart"), "{msg}");
+        let other = rerun_unsupported_hint(anyhow::anyhow!("msd error (400): no task matches"));
+        assert!(other.to_string().contains("no task matches"));
     }
 
     #[test]
