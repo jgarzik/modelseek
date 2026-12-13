@@ -116,6 +116,9 @@ pub struct InspectRunResponse {
     pub requests: Vec<LlmRequestRecord>,
     pub patch_diff: Option<String>,
     pub eval_log_tail: Option<String>,
+    /// Turn indices (`seq_idx`) that ended inside reasoning with no text or tool calls.
+    #[serde(default)]
+    pub ended_in_reasoning_turns: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

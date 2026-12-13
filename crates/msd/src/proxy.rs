@@ -1060,9 +1060,12 @@ fn has_tool_call_markup(s: &str) -> bool {
 }
 
 /// The turn produced reasoning and nothing else: no text, no parsed tool call. The agent
-/// never shows reasoning, so to it the turn is empty and the session ends. This happens
-/// when a model whose template opens the think block (Qwen4) never closes it: everything
-/// it writes, a tool call included, comes back as `reasoning_content` (llama.cpp #20809).
+/// never shows reasoning, so to it the turn is empty and the session ends with no patch.
+/// Observed on Qwen4 across quants (UD-IQ3_XXS, UD-Q4_K_M, Q8_0) when the model emits an EOS
+/// token mid-thought inside `<think>` (`finish_reason: "stop"`, `truncated = 0`, ending
+/// mid-sentence or mid-word; `qwen4exp` ships `<|endoftext|>`/248044 alongside
+/// `<|im_end|>`/248046), and also covers unclosed `<think>` blocks whose tool-call markup
+/// stays in `reasoning_content` (llama.cpp #20809).
 fn ended_in_reasoning(content: &str, reasoning: &str, tool_calls: &[(String, String)]) -> bool {
     tool_calls.is_empty() && content.trim().is_empty() && !reasoning.trim().is_empty()
 }

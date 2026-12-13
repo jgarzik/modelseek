@@ -282,6 +282,13 @@ async fn inspect_run(
                     read_text_plain_or_zst(&std::path::Path::new(d).join("eval.log"), Some(80)).ok()
                 })
                 .flatten();
+            let ended_in_reasoning_turns = run
+                .artifact_dir
+                .as_deref()
+                .and_then(|d| {
+                    ms_core::log_io::read_ended_in_reasoning_turns(std::path::Path::new(d)).ok()
+                })
+                .unwrap_or_default();
             Ok(Some(InspectRunResponse {
                 run,
                 config,
@@ -289,6 +296,7 @@ async fn inspect_run(
                 requests,
                 patch_diff,
                 eval_log_tail,
+                ended_in_reasoning_turns,
             }))
         })
         .await

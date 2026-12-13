@@ -1145,7 +1145,7 @@ async fn main() -> Result<()> {
             render::print_runs(&runs);
         }
         Cmd::Inspect { run_id } => {
-            let resp: InspectRunResponse = if client.is_daemon_running().await {
+            let mut resp: InspectRunResponse = if client.is_daemon_running().await {
                 client.get_json(&format!("/v1/runs/{run_id}")).await?
             } else {
                 let conn = db_ro::open_readonly(&cfg.db_path())?;
@@ -1166,6 +1166,13 @@ async fn main() -> Result<()> {
                             .ok()
                     })
                     .flatten();
+                let ended_in_reasoning_turns = run
+                    .artifact_dir
+                    .as_deref()
+                    .and_then(|d| {
+                        ms_core::log_io::read_ended_in_reasoning_turns(std::path::Path::new(d)).ok()
+                    })
+                    .unwrap_or_default();
                 InspectRunResponse {
                     run,
                     config,
@@ -1173,8 +1180,17 @@ async fn main() -> Result<()> {
                     requests,
                     patch_diff,
                     eval_log_tail,
+                    ended_in_reasoning_turns,
                 }
             };
+            // Backfill from local proxy_trace when talking to an older daemon that omits the field.
+            if resp.ended_in_reasoning_turns.is_empty()
+                && let Some(ref d) = resp.run.artifact_dir
+            {
+                resp.ended_in_reasoning_turns =
+                    ms_core::log_io::read_ended_in_reasoning_turns(std::path::Path::new(d))
+                        .unwrap_or_default();
+            }
             render::print_inspect(&resp);
         }
         Cmd::Logs {

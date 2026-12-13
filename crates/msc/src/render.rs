@@ -577,15 +577,25 @@ pub fn print_runs(runs: &[RunRecord]) {
 }
 
 pub fn print_inspect(resp: &InspectRunResponse) {
+    print!("{}", format_inspect(resp));
+}
+
+pub fn format_inspect(resp: &InspectRunResponse) -> String {
+    use std::collections::HashSet;
+    use std::fmt::Write as _;
+
+    let mut out = String::new();
     let r = &resp.run;
-    println!(
+    let _ = writeln!(
+        out,
         "Run: {} | Status: {} | Passed: {:?}",
         r.id,
         r.status.as_str(),
         r.passed
     );
     if let Some(ref c) = resp.config {
-        println!(
+        let _ = writeln!(
+            out,
             "Config: {} | {} {} @ {} | ctx={} | kv={} | backend={}",
             c.id,
             c.model_id,
@@ -597,12 +607,14 @@ pub fn print_inspect(resp: &InspectRunResponse) {
         );
     }
     if let Some(ref t) = resp.task {
-        println!(
+        let _ = writeln!(
+            out,
             "Task: {} ({}, weight={}, timeout={}s)",
             t.id, t.level, t.weight, t.timeout_secs
         );
     }
-    println!(
+    let _ = writeln!(
+        out,
         "Timing: wall={:.1}s | load={:.1}s | ttft_p50={:.0}ms | prefill={:.1} t/s | decode={:.1} t/s",
         r.wall_secs.unwrap_or(0.0),
         r.model_load_secs.unwrap_or(0.0),
@@ -610,7 +622,8 @@ pub fn print_inspect(resp: &InspectRunResponse) {
         r.prefill_tok_s.unwrap_or(0.0),
         r.decode_tok_s.unwrap_or(0.0)
     );
-    println!(
+    let _ = writeln!(
+        out,
         "Tokens: in={} out={} reason={} reqs={} | Tools: total={} valid={} malformed={} failed_edits={} loops={}",
         r.total_input_tokens.unwrap_or(0),
         r.total_output_tokens.unwrap_or(0),
@@ -622,7 +635,8 @@ pub fn print_inspect(resp: &InspectRunResponse) {
         r.failed_edits.unwrap_or(0),
         r.repeated_cmd_loops.unwrap_or(0)
     );
-    println!(
+    let _ = writeln!(
+        out,
         "Eval: patch_apply={:?} compiled={:?} F2P={:?}/{:?} P2P={:?}/{:?} unrelated={:?}",
         r.patch_apply_ok,
         r.compiled,
@@ -633,15 +647,34 @@ pub fn print_inspect(resp: &InspectRunResponse) {
         r.unrelated_files
     );
 
+    let reasoning_only: HashSet<u32> = resp.ended_in_reasoning_turns.iter().copied().collect();
+    if !resp.ended_in_reasoning_turns.is_empty() {
+        let turn_list = resp
+            .ended_in_reasoning_turns
+            .iter()
+            .map(|t| t.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "Warning: ended_in_reasoning on turn(s) {turn_list} (reasoning-only output; no text or tool calls)"
+        );
+    }
+
     if !resp.requests.is_empty() {
-        println!("\nLLM Turns:");
+        let _ = writeln!(out, "\nLLM Turns:");
         let mut t = Table::new();
         t.load_preset(UTF8_FULL_CONDENSED);
-        t.set_header(vec![
+        let show_note = !reasoning_only.is_empty();
+        let mut hdr = vec![
             "#", "HTTP", "TTFT(ms)", "DUR(ms)", "IN", "OUT", "PRE t/s", "DEC t/s", "TOOLS", "BAD",
-        ]);
+        ];
+        if show_note {
+            hdr.push("NOTE");
+        }
+        t.set_header(hdr);
         for q in &resp.requests {
-            t.add_row(vec![
+            let mut row = vec![
                 q.seq_idx.to_string(),
                 q.http_status
                     .map(|v| v.to_string())
@@ -672,27 +705,36 @@ pub fn print_inspect(resp: &InspectRunResponse) {
                 } else {
                     "".into()
                 },
-            ]);
+            ];
+            if show_note {
+                row.push(if reasoning_only.contains(&q.seq_idx) {
+                    "ended_in_reasoning".into()
+                } else {
+                    "".into()
+                });
+            }
+            t.add_row(row);
         }
-        println!("{t}");
+        let _ = writeln!(out, "{t}");
     }
 
     if let Some(ref diff) = resp.patch_diff
         && !diff.trim().is_empty()
     {
-        println!("\nPatch Diff ({} bytes):", diff.len());
+        let _ = writeln!(out, "\nPatch Diff ({} bytes):", diff.len());
         for line in diff.lines().take(60) {
-            println!("  {line}");
+            let _ = writeln!(out, "  {line}");
         }
     }
     if let Some(ref eval_log) = resp.eval_log_tail
         && !eval_log.trim().is_empty()
     {
-        println!("\nEvaluator Output (tail):");
+        let _ = writeln!(out, "\nEvaluator Output (tail):");
         for line in eval_log.lines().take(40) {
-            println!("  {line}");
+            let _ = writeln!(out, "  {line}");
         }
     }
+    out
 }
 
 pub fn print_quant_cliff(resp: &QuantCliffResponse) {
@@ -1083,5 +1125,117 @@ mod tests {
             wf.format_event(&sand2).is_none(),
             "duplicate RunningSandbox phase update for same run should be suppressed"
         );
+    }
+
+    #[test]
+    fn inspect_surfaces_ended_in_reasoning_warning_and_turn_note() {
+        use ms_core::types::{LlmRequestRecord, RunRecord, RunStatus};
+        let resp = InspectRunResponse {
+            run: RunRecord {
+                id: "run-c05".into(),
+                config_id: "cfg1".into(),
+                task_id: "C05-rust-bytecode-vm-gc".into(),
+                repeat_idx: 0,
+                opencode_version: "1".into(),
+                opencode_sha256: "sha".into(),
+                status: RunStatus::Completed,
+                started_at: None,
+                finished_at: None,
+                wall_secs: Some(102.0),
+                budget_policy: None,
+                charged_secs: None,
+                settings_stamp: None,
+                settings_json: None,
+                model_load_secs: Some(10.0),
+                npu_compile_secs: None,
+                ttft_p50_ms: Some(200.0),
+                prefill_tok_s: Some(4000.0),
+                decode_tok_s: Some(180.0),
+                total_input_tokens: Some(25000),
+                total_output_tokens: Some(14700),
+                total_reason_tokens: Some(14200),
+                total_requests: Some(3),
+                total_tool_calls: Some(6),
+                valid_tool_calls: Some(6),
+                malformed_tool_calls: Some(0),
+                failed_edits: Some(0),
+                repeated_cmd_loops: Some(0),
+                context_compactions: Some(0),
+                peak_ram_gib: None,
+                peak_vram_gib: None,
+                peak_inf_rss_gib: None,
+                swap_delta_bytes: None,
+                energy_wh: None,
+                patch_apply_ok: Some(false),
+                compiled: None,
+                fail_to_pass_ok: None,
+                fail_to_pass_total: None,
+                pass_to_pass_ok: None,
+                pass_to_pass_total: None,
+                unrelated_files: Some(0),
+                passed: Some(false),
+                inf_log_start_offset: None,
+                inf_log_end_offset: None,
+                logs_compressed: false,
+                artifact_bytes: None,
+                artifact_dir: None,
+            },
+            config: None,
+            task: None,
+            requests: vec![
+                LlmRequestRecord {
+                    id: 1,
+                    run_id: "run-c05".into(),
+                    seq_idx: 0,
+                    started_at_ms: 0,
+                    ttft_ms: Some(200.0),
+                    duration_ms: Some(500.0),
+                    http_status: Some(200),
+                    prompt_tokens: Some(7000),
+                    completion_tokens: Some(60),
+                    reasoning_tokens: None,
+                    prefill_tok_s: Some(4000.0),
+                    decode_tok_s: Some(180.0),
+                    tool_calls_count: Some(1),
+                    malformed_tool_call: false,
+                },
+                LlmRequestRecord {
+                    id: 2,
+                    run_id: "run-c05".into(),
+                    seq_idx: 2,
+                    started_at_ms: 1000,
+                    ttft_ms: Some(250.0),
+                    duration_ms: Some(97000.0),
+                    http_status: Some(200),
+                    prompt_tokens: Some(9500),
+                    completion_tokens: Some(14500),
+                    reasoning_tokens: Some(14200),
+                    prefill_tok_s: Some(6000.0),
+                    decode_tok_s: Some(150.0),
+                    tool_calls_count: Some(0),
+                    malformed_tool_call: false,
+                },
+            ],
+            patch_diff: None,
+            eval_log_tail: None,
+            ended_in_reasoning_turns: vec![2],
+        };
+        let rendered = format_inspect(&resp);
+        assert!(
+            rendered.contains("Warning: ended_in_reasoning on turn(s) 2"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("NOTE"), "{rendered}");
+        assert!(rendered.contains("ended_in_reasoning"), "{rendered}");
+
+        // Without reasoning-only turns, no warning or extra NOTE column is added.
+        let mut clean = resp;
+        clean.ended_in_reasoning_turns.clear();
+        let clean_rendered = format_inspect(&clean);
+        assert!(
+            !clean_rendered.contains("ended_in_reasoning"),
+            "{clean_rendered}"
+        );
+        assert!(!clean_rendered.contains("NOTE"), "{clean_rendered}");
     }
 }
