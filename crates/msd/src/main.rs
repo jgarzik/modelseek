@@ -202,6 +202,14 @@ async fn run_daemon(cfg: MsConfig, start_paused: bool) -> Result<()> {
     if let Err(e) = suites::sync_all_suites(&cfg, &db).await {
         warn!(error = %e, "failed to sync task suites on startup");
     }
+    match hopper::upgrade_capped_contexts(&db, &cfg, &hw_profile).await {
+        Ok(0) => {}
+        Ok(n) => info!(
+            configs = n,
+            "upgraded 256K-capped configs to their full fitting native context"
+        ),
+        Err(e) => warn!(error = %e, "failed to upgrade capped-context configs on startup"),
+    }
     match hopper::retro_promote_into_stage3(&db, &cfg).await {
         Ok(0) => {}
         Ok(n) => info!(

@@ -269,7 +269,12 @@ async fn resolve_and_expand_model(
                             _ => {
                                 skipped_count += 1;
                                 (
-                                    explicit_ctx.unwrap_or(st.cfg.default_ctx),
+                                    explicit_ctx.unwrap_or_else(|| {
+                                        ms_core::config::target_context_cap(
+                                            st.cfg.default_ctx,
+                                            art.gguf_meta.as_ref().and_then(|m| m.context_length),
+                                        )
+                                    }),
                                     ConfigStatus::Skipped,
                                     Some(reason),
                                     false,
@@ -616,14 +621,178 @@ pub async fn add_precise_configs(st: &Arc<DaemonState>) -> Result<usize> {
     Ok(added)
 }
 
+/// Upgrade existing configs that were artificially capped at the old 256K ceiling (`FALLBACK_CTX`)
+/// when their model's native `context_length` is larger and fits in memory under the current
+/// `cfg.default_ctx` (0 = uncapped).
+///
+/// - Unrun `queued` configs (0 rows in `runs`) are replaced in-place with the larger fitting
+///   context and its canonical `config_id`.
+/// - Configs that already have runs (e.g. `passed_l2`, `completed`) stay intact on the
+///   leaderboard, and a full-context config is queued alongside them at Stage 1.
+/// - Configs below 256K (memory-limited or explicit `--ctx`), paused/dropped models, disabled
+///   devices, and configs that already have a larger-context sibling (including user-dropped) are
+///   left untouched. Idempotent across restarts.
+pub async fn upgrade_capped_contexts(
+    db: &crate::db::Db,
+    cfg: &ms_core::config::MsConfig,
+    hw_profile: &ms_core::types::HardwareProfile,
+) -> Result<usize> {
+    let (models, all_cfgs, all_arts) = db
+        .read(|conn| {
+            Ok((
+                db_ro::list_models(conn)?,
+                db_ro::list_configs(conn)?,
+                db_ro::list_artifacts(conn)?,
+            ))
+        })
+        .await?;
+    let active_models: std::collections::HashSet<&str> = models
+        .iter()
+        .filter(|m| matches!(m.status, ModelStatus::Active | ModelStatus::Completed))
+        .map(|m| m.id.as_str())
+        .collect();
+    let art_map: std::collections::HashMap<&str, &ArtifactRecord> =
+        all_arts.iter().map(|a| (a.id.as_str(), a)).collect();
+
+    let now = Utc::now().to_rfc3339();
+    let mut upgraded = 0;
+
+    for c in &all_cfgs {
+        if !active_models.contains(c.model_id.as_str()) {
+            continue;
+        }
+        if !cfg.device_enabled(c.device) {
+            continue;
+        }
+        if matches!(
+            c.status,
+            ConfigStatus::Dropped
+                | ConfigStatus::Error
+                | ConfigStatus::Skipped
+                | ConfigStatus::Paused
+        ) {
+            continue;
+        }
+        // Only upgrade configs that hit the old hardcoded 256K cap, never explicit smaller --ctx.
+        if c.context_size != ms_core::config::FALLBACK_CTX {
+            continue;
+        }
+        let Some(art) = art_map.get(c.artifact_id.as_str()) else {
+            continue;
+        };
+        let Some(native_ctx) = art.gguf_meta.as_ref().and_then(|m| m.context_length) else {
+            continue;
+        };
+        if native_ctx <= c.context_size {
+            continue;
+        }
+
+        // Re-evaluate in the config's own memory mode (full-device vs hybrid) so fast full-GPU
+        // configs stay full-GPU while hybrid configs expand to their hybrid-fitting native context.
+        let feas = if c.runtime_params.hybrid_offload {
+            evaluate_hybrid_feasibility(
+                hw_profile,
+                c.device,
+                art.size_bytes,
+                art.gguf_meta.as_ref(),
+                None,
+                cfg,
+                &c.runtime_params.kv_cache_type,
+            )
+        } else {
+            evaluate_feasibility(
+                hw_profile,
+                c.device,
+                art.size_bytes,
+                art.gguf_meta.as_ref(),
+                None,
+                cfg,
+                &c.runtime_params.kv_cache_type,
+            )
+        };
+        let Feasibility::Feasible {
+            context_size: new_ctx,
+            ..
+        } = feas
+        else {
+            continue;
+        };
+        if new_ctx <= c.context_size {
+            continue;
+        }
+
+        // Skip if a config for this (model, artifact, device) already exists at >= new_ctx
+        // (including Dropped, so a user-dropped full-context config is not added back).
+        if all_cfgs.iter().any(|other| {
+            other.model_id == c.model_id
+                && other.artifact_id == c.artifact_id
+                && other.device == c.device
+                && other.context_size >= new_ctx
+        }) {
+            continue;
+        }
+
+        let new_id = compute_config_id(
+            &c.hardware_profile_id,
+            &c.artifact_id,
+            c.device,
+            &c.backend,
+            &c.backend_image_digest,
+            new_ctx,
+            &c.runtime_params,
+        );
+        let new_cfg = ConfigRecord {
+            id: new_id.clone(),
+            hardware_profile_id: c.hardware_profile_id.clone(),
+            model_id: c.model_id.clone(),
+            artifact_id: c.artifact_id.clone(),
+            device: c.device,
+            backend: c.backend.clone(),
+            backend_image_digest: c.backend_image_digest.clone(),
+            context_size: new_ctx,
+            runtime_params: c.runtime_params.clone(),
+            chat_template_hash: c.chat_template_hash.clone(),
+            exec_mode: c.exec_mode,
+            stage: 1,
+            status: ConfigStatus::Queued,
+            skip_or_fail_reason: if c.status == ConfigStatus::Queued {
+                c.skip_or_fail_reason.clone()
+            } else {
+                None
+            },
+            priority: c.priority,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            model_display_name: None,
+            quantization: c.quantization.clone(),
+        };
+        if let Some(replaced) = db
+            .upgrade_config_context(c.id.clone(), new_cfg, c.status == ConfigStatus::Queued)
+            .await?
+        {
+            info!(
+                model_id = %c.model_id,
+                old_config_id = %c.id,
+                new_config_id = %new_id,
+                old_ctx = c.context_size,
+                new_ctx,
+                replaced,
+                "upgraded capped config to full fitting context"
+            );
+            upgraded += 1;
+        }
+    }
+    Ok(upgraded)
+}
+
 /// Select the artifact to test on `target` (for `--quant best`): the most precise quant (see
 /// [`precision_key`]) that fits, whether on the device alone or, on `gpu:nvidia`, split across
 /// VRAM and system RAM (`--fit on`). Accuracy decides, not speed: a slower Q8_0 split across
 /// GPU and CPU beats a Q4 that fits the GPU alone, since the run clock gives slow models the
 /// same budget of work.
 ///
-/// Context first: the full native context (up to `cfg.default_ctx`, 256K), else the largest
-/// rung of 192K -> 128K -> 96K -> 64K at which a >= Q4 quant fits; within a context, the most
+/// Context first: the full native context (or `cfg.default_ctx` when non-zero), else the
+/// largest descending rung down to 64K at which a >= Q4 quant fits; within a context, the most
 /// precise quant. Last resort: any recognized quant at `cfg.min_ctx`.
 pub fn select_best_artifact_for_device<'a>(
     artifacts: &'a [ArtifactRecord],
@@ -634,14 +803,17 @@ pub fn select_best_artifact_for_device<'a>(
     kv_cache_type: &str,
 ) -> Option<(&'a ArtifactRecord, u32, bool)> {
     const MIN_Q4_RANK: u32 = 40;
+    const STEP_DOWN_FLOOR: u32 = 65_536;
 
     let mut ranked: Vec<&ArtifactRecord> = artifacts.iter().collect();
     ranked.sort_by_key(|a| precision_key(a));
 
     let target_cap_for = |art: &ArtifactRecord| -> u32 {
         let model_max = art.gguf_meta.as_ref().and_then(|m| m.context_length);
-        let base = explicit_ctx.unwrap_or(cfg.default_ctx);
-        model_max.map_or(base, |m| base.min(m))
+        match explicit_ctx {
+            Some(c) => model_max.map_or(c, |m| c.min(m)),
+            None => ms_core::config::target_context_cap(cfg.default_ctx, model_max),
+        }
     };
 
     // The most precise quant of at least `min_rank` that fits at `min_ctx_fn` or more: on the
@@ -688,7 +860,15 @@ pub fn select_best_artifact_for_device<'a>(
     if let Some(hit) = try_fit(MIN_Q4_RANK, &|a| target_cap_for(a)) {
         return Some(hit);
     }
-    for floor in [196_608, 131_072, 98_304, 65_536] {
+    let max_cap = ranked
+        .iter()
+        .map(|a| target_cap_for(a))
+        .max()
+        .unwrap_or(ms_core::config::FALLBACK_CTX);
+    for floor in ms_core::config::context_rungs(max_cap, STEP_DOWN_FLOOR)
+        .into_iter()
+        .skip(1)
+    {
         if let Some(hit) = try_fit(MIN_Q4_RANK, &|a| target_cap_for(a).min(floor)) {
             return Some(hit);
         }
@@ -6449,5 +6629,218 @@ mod tests {
             stage3_retro_promotions(&cfgs, &tasks, &runs, &no_holds(), 0.0, 3),
             vec!["s3".to_string()]
         );
+    }
+
+    #[tokio::test]
+    async fn startup_upgrades_256k_capped_configs_to_full_native_context() {
+        use ms_core::types::{
+            ArtifactFormat, ArtifactRecord, DeviceInfo, GgufMeta, HardwareProfile, ModelRecord,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db = crate::db::Db::open(dir.path().join("modelseek.db")).unwrap();
+
+        let hw = HardwareProfile {
+            id: "hw-rum".into(),
+            hostname: "rum".into(),
+            detected_at: "2026-12-13T00:00:00Z".into(),
+            cpu_model: "Ultra 9".into(),
+            cpu_cores: 24,
+            ram_bytes: (62.2 * (1024_u64.pow(3)) as f64) as u64,
+            rapl_readable: false,
+            docker_root_dir: None,
+            docker_root_free_bytes: None,
+            docker_root_on_root_fs: false,
+            data_root_free_bytes: None,
+            devices: vec![DeviceInfo {
+                target: HardwareTarget::GpuNvidia,
+                name: "RTX 5090".into(),
+                memory_bytes: (31.8 * (1024_u64.pow(3)) as f64) as u64,
+                driver_version: Some("570".into()),
+                device_path: None,
+                render_gid: None,
+                available: true,
+                backends: vec!["llama.cpp".into()],
+                note: None,
+            }],
+        };
+        db.upsert_hw_profile(hw.clone()).await.unwrap();
+
+        let qwen4_meta = GgufMeta {
+            architecture: Some("qwen4exp".into()),
+            n_layers: Some(41),
+            kv_layers: Some(11),
+            n_kv_heads: Some(2),
+            head_dim: Some(256),
+            kv_latent_dim: None,
+            context_length: Some(1_048_576),
+            chat_template_hash: None,
+            sampling: None,
+        };
+        let now = "2026-12-13T00:00:00Z".to_string();
+
+        // Model A: already-run 256K hybrid config (like Qwen4-Uncensored Q8_0)
+        db.upsert_model(ModelRecord {
+            id: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF".into(),
+            display_name: "Qwen4-35B-A3B-Uncensored".into(),
+            source_spec: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF".into(),
+            priority: 400,
+            status: ModelStatus::Completed,
+            error_message: None,
+            added_at: now.clone(),
+        })
+        .await
+        .unwrap();
+        let art_a = ArtifactRecord {
+            id: "art-uncensored-q8".into(),
+            model_id: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF".into(),
+            hf_repo: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF".into(),
+            hf_commit_sha: "abc".into(),
+            filename: "Qwen4-Q8_0.gguf".into(),
+            shard_files: vec![],
+            format: ArtifactFormat::Gguf,
+            quantization: "Q8_0".into(),
+            size_bytes: 59_993_231_840,
+            gguf_meta: Some(qwen4_meta.clone()),
+            local_path: None,
+            sha256: None,
+            fetched_at: None,
+        };
+        db.upsert_artifact(art_a.clone()).await.unwrap();
+
+        let rp_hyb = RuntimeParams {
+            kv_cache_type: "q8_0".into(),
+            flash_attn: true,
+            threads: Some(16),
+            ngl: 0,
+            hybrid_offload: true,
+            temperature: 0.2,
+            top_p: 0.95,
+            seed: 42,
+        };
+
+        let tested_256k = ConfigRecord {
+            id: "cfg-tested-256k".into(),
+            hardware_profile_id: hw.id.clone(),
+            model_id: art_a.model_id.clone(),
+            artifact_id: art_a.id.clone(),
+            device: HardwareTarget::GpuNvidia,
+            backend: "llama.cpp".into(),
+            backend_image_digest: "img".into(),
+            context_size: 262_144,
+            runtime_params: rp_hyb.clone(),
+            chat_template_hash: None,
+            exec_mode: ExecMode::Staged,
+            stage: 3,
+            status: ConfigStatus::PassedL2,
+            skip_or_fail_reason: None,
+            priority: 400,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            model_display_name: None,
+            quantization: Some("Q8_0".into()),
+        };
+        db.upsert_config(tested_256k).await.unwrap();
+        db.upsert_task(mk_task("A01", TaskLevel::L1)).await.unwrap();
+        db.upsert_run(mk_run("cfg-tested-256k", "A01", true))
+            .await
+            .unwrap();
+
+        // Model B: unrun queued 256K config + an explicit 64K config (must NOT be touched)
+        db.upsert_model(ModelRecord {
+            id: "unsloth/Qwen4-35B-A3B-GGUF".into(),
+            display_name: "Qwen4-35B-A3B".into(),
+            source_spec: "unsloth/Qwen4-35B-A3B-GGUF".into(),
+            priority: 200,
+            status: ModelStatus::Active,
+            error_message: None,
+            added_at: now.clone(),
+        })
+        .await
+        .unwrap();
+        let art_b = ArtifactRecord {
+            id: "art-qwen4-q8".into(),
+            model_id: "unsloth/Qwen4-35B-A3B-GGUF".into(),
+            hf_repo: "unsloth/Qwen4-35B-A3B-GGUF".into(),
+            hf_commit_sha: "def".into(),
+            filename: "Qwen4-UD-Q8_K_XL.gguf".into(),
+            shard_files: vec![],
+            format: ArtifactFormat::Gguf,
+            quantization: "UD-Q8_K_XL".into(),
+            size_bytes: 62_290_657_568,
+            gguf_meta: Some(qwen4_meta),
+            local_path: None,
+            sha256: None,
+            fetched_at: None,
+        };
+        db.upsert_artifact(art_b.clone()).await.unwrap();
+        let queued_256k = ConfigRecord {
+            id: "cfg-queued-256k".into(),
+            hardware_profile_id: hw.id.clone(),
+            model_id: art_b.model_id.clone(),
+            artifact_id: art_b.id.clone(),
+            device: HardwareTarget::GpuNvidia,
+            backend: "llama.cpp".into(),
+            backend_image_digest: "img".into(),
+            context_size: 262_144,
+            runtime_params: rp_hyb.clone(),
+            chat_template_hash: None,
+            exec_mode: ExecMode::Staged,
+            stage: 1,
+            status: ConfigStatus::Queued,
+            skip_or_fail_reason: None,
+            priority: 200,
+            created_at: now.clone(),
+            updated_at: now.clone(),
+            model_display_name: None,
+            quantization: Some("UD-Q8_K_XL".into()),
+        };
+        let explicit_64k = ConfigRecord {
+            id: "cfg-explicit-64k".into(),
+            context_size: 65_536,
+            ..queued_256k.clone()
+        };
+        db.upsert_config(queued_256k).await.unwrap();
+        db.upsert_config(explicit_64k).await.unwrap();
+
+        let cfg = ms_core::config::MsConfig::default();
+        let n = upgrade_capped_contexts(&db, &cfg, &hw).await.unwrap();
+        assert_eq!(n, 2);
+
+        let cfgs = db.read(db_ro::list_configs).await.unwrap();
+        // Unrun queued 256K config was replaced in-place by 1M config
+        assert!(cfgs.iter().all(|c| c.id != "cfg-queued-256k"));
+        assert!(
+            cfgs.iter()
+                .any(|c| c.artifact_id == "art-qwen4-q8" && c.context_size == 1_048_576)
+        );
+        // Explicit 64K config was preserved untouched
+        assert!(
+            cfgs.iter()
+                .any(|c| c.id == "cfg-explicit-64k" && c.context_size == 65_536)
+        );
+        // Already-tested 256K config stayed intact AND a 1M config was added alongside it
+        assert!(
+            cfgs.iter()
+                .any(|c| c.id == "cfg-tested-256k" && c.context_size == 262_144)
+        );
+        let unc_1m = cfgs
+            .iter()
+            .find(|c| c.artifact_id == "art-uncensored-q8" && c.context_size == 1_048_576)
+            .expect("expected new 1M config alongside tested 256K config");
+        assert_eq!(unc_1m.status, ConfigStatus::Queued);
+        assert_eq!(unc_1m.stage, 1);
+        // Completed parent model was re-activated for the new 1M config
+        let models = db.read(db_ro::list_models).await.unwrap();
+        let m_a = models.iter().find(|m| m.id == art_a.model_id).unwrap();
+        assert_eq!(m_a.status, ModelStatus::Active);
+
+        // Idempotent on second startup
+        assert_eq!(upgrade_capped_contexts(&db, &cfg, &hw).await.unwrap(), 0);
+
+        // If user drops the new 1M config, a later startup must not add it back
+        db.update_config_status(unc_1m.id.clone(), ConfigStatus::Dropped, None, None)
+            .await
+            .unwrap();
+        assert_eq!(upgrade_capped_contexts(&db, &cfg, &hw).await.unwrap(), 0);
     }
 }

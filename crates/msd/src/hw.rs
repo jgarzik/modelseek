@@ -1,7 +1,7 @@
 use anyhow::{Result, bail};
 use bollard::Docker;
 use chrono::Utc;
-use ms_core::config::{CTX_LADDER, MsConfig};
+use ms_core::config::{MsConfig, context_rungs, target_context_cap};
 use ms_core::types::{DeviceInfo, GgufMeta, HardwareProfile, HardwareTarget};
 use nix::sys::statvfs::statvfs;
 use nix::unistd::Group;
@@ -505,23 +505,12 @@ fn evaluate_with_budget(
         };
     }
 
-    let target_cap = model_max_ctx.map_or(cfg.default_ctx, |m| cfg.default_ctx.min(m));
-    let mut candidates: Vec<u32> = Vec::new();
-    if cfg.ctx_auto_fit {
-        if target_cap >= cfg.min_ctx {
-            candidates.push(target_cap);
-        }
-        for &c in CTX_LADDER {
-            if c < target_cap && c >= cfg.min_ctx {
-                candidates.push(c);
-            }
-        }
-        if !candidates.contains(&cfg.min_ctx) && cfg.min_ctx <= target_cap {
-            candidates.push(cfg.min_ctx);
-        }
+    let target_cap = target_context_cap(cfg.default_ctx, model_max_ctx);
+    let candidates: Vec<u32> = if cfg.ctx_auto_fit {
+        context_rungs(target_cap, cfg.min_ctx)
     } else {
-        candidates.push(target_cap);
-    }
+        vec![target_cap]
+    };
 
     let mut smallest_est = u64::MAX;
     for ctx in candidates {
@@ -874,5 +863,88 @@ pub(crate) mod tests {
         cfg.max_model_cache_gb = 90;
         let b_explicit = compute_storage_budget(1024 * GIB, 780 * GIB, 0, &cfg);
         assert_eq!(b_explicit.max_cache_bytes, 90 * GIB);
+    }
+
+    #[test]
+    fn one_million_context_model_is_not_capped_at_256k() {
+        // Repro: Qwen4-35B-A3B-Uncensored Q8_0 (~55.9 GiB, 11 KV layers, 2 KV heads, 256 head_dim,
+        // 1M native context) fits 32 GiB VRAM + 62 GiB RAM hybrid budget at full 1M context,
+        // but a hardcoded 256K default_ctx/CTX_LADDER capped it at 262_144.
+        let profile = HardwareProfile {
+            id: "hw-rum".into(),
+            hostname: "rum".into(),
+            detected_at: "2026-12-13T00:00:00Z".into(),
+            cpu_model: "Ultra 9".into(),
+            cpu_cores: 24,
+            ram_bytes: (62.2 * GIB as f64) as u64,
+            rapl_readable: false,
+            docker_root_dir: None,
+            docker_root_free_bytes: None,
+            docker_root_on_root_fs: false,
+            data_root_free_bytes: Some(500 * GIB),
+            devices: vec![DeviceInfo {
+                target: HardwareTarget::GpuNvidia,
+                name: "RTX 5090".into(),
+                memory_bytes: (31.8 * GIB as f64) as u64,
+                driver_version: Some("570".into()),
+                device_path: None,
+                render_gid: None,
+                available: true,
+                backends: vec!["llama.cpp".into()],
+                note: None,
+            }],
+        };
+        let cfg = MsConfig::default();
+        let qwen4_meta = GgufMeta {
+            architecture: Some("qwen4exp".into()),
+            n_layers: Some(41),
+            kv_layers: Some(11),
+            n_kv_heads: Some(2),
+            head_dim: Some(256),
+            kv_latent_dim: None,
+            context_length: Some(1_048_576),
+            chat_template_hash: None,
+            sampling: None,
+        };
+        let f_1m = evaluate_hybrid_feasibility(
+            &profile,
+            HardwareTarget::GpuNvidia,
+            59_993_231_840, // Qwen4-35B-A3B-Uncensored Q8_0
+            Some(&qwen4_meta),
+            None,
+            &cfg,
+            "q8_0",
+        );
+        assert!(
+            matches!(
+                f_1m,
+                Feasibility::Feasible {
+                    context_size: 1_048_576,
+                    ..
+                }
+            ),
+            "expected full 1M native context fit, got {f_1m:?}"
+        );
+
+        // Even larger native context (4M) must step down smoothly to whatever fits in memory
+        // rather than hitting a hardcoded ceiling.
+        let mut meta_4m = qwen4_meta;
+        meta_4m.context_length = Some(4_194_304);
+        let f_4m = evaluate_hybrid_feasibility(
+            &profile,
+            HardwareTarget::GpuNvidia,
+            59_993_231_840,
+            Some(&meta_4m),
+            None,
+            &cfg,
+            "q8_0",
+        );
+        assert!(
+            matches!(
+                f_4m,
+                Feasibility::Feasible { context_size, .. } if context_size >= 1_048_576
+            ),
+            "expected >=1M fit for 4M-native model, got {f_4m:?}"
+        );
     }
 }
