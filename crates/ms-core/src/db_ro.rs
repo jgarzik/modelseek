@@ -439,7 +439,7 @@ pub fn list_runs(conn: &Connection, q: &RunsQuery) -> Result<Vec<RunRecord>> {
     if let Some(ref st) = q.status {
         if st == "failed" {
             sql.push_str(
-                " AND (r.passed = 0 OR r.status IN ('timeout','loop_abort','turn_limit','error'))",
+                " AND (r.passed = 0 OR (r.passed IS NULL AND r.status IN ('timeout','loop_abort','turn_limit','error')))",
             );
         } else {
             sql.push_str(" AND r.status = ?");
@@ -711,5 +711,67 @@ mod tests {
         .collect();
         assert_eq!(failed.len(), 2, "{failed:?}");
         assert!(failed.contains(&"turn_limit".to_string()), "{failed:?}");
+    }
+
+    #[test]
+    fn cutoff_runs_that_passed_eval_are_not_listed_as_failed() {
+        // Cutoff runs (timeout / loop_abort / turn_limit) are graded on their on-disk diff
+        // and scored as full passes when `passed = 1`. `--status failed` must match that
+        // verdict rather than treating every non-completed status as a failure.
+        let mut conn = Connection::open_in_memory().unwrap();
+        crate::schema::migrate(&mut conn, None).unwrap();
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        for (i, (id, status, passed)) in [
+            ("timeout-pass", "timeout", Some(true)),
+            ("loop-pass", "loop_abort", Some(true)),
+            ("turn-pass", "turn_limit", Some(true)),
+            ("timeout-fail", "timeout", Some(false)),
+            ("loop-fail", "loop_abort", Some(false)),
+            ("completed-fail", "completed", Some(false)),
+            ("error-none", "error", None),
+            ("running-none", "running", None),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            conn.execute(
+                "INSERT INTO runs (id, config_id, task_id, repeat_idx, opencode_version,
+                                   opencode_sha256, status, passed)
+                 VALUES (?1, 'cfg', 't', ?2, 'v', 'sha', ?3, ?4)",
+                rusqlite::params![id, i as i64, status, passed],
+            )
+            .unwrap();
+        }
+        let failed: Vec<String> = list_runs(
+            &conn,
+            &RunsQuery {
+                model_id: None,
+                config_id: None,
+                status: Some("failed".into()),
+                level: None,
+                limit: None,
+            },
+        )
+        .unwrap()
+        .into_iter()
+        .map(|r| r.id)
+        .collect();
+        assert_eq!(
+            failed.len(),
+            4,
+            "expected only failed runs, got: {failed:?}"
+        );
+        for want in ["timeout-fail", "loop-fail", "completed-fail", "error-none"] {
+            assert!(
+                failed.contains(&want.to_string()),
+                "missing {want}: {failed:?}"
+            );
+        }
+        for not_want in ["timeout-pass", "loop-pass", "turn-pass", "running-none"] {
+            assert!(
+                !failed.contains(&not_want.to_string()),
+                "unexpected {not_want}: {failed:?}"
+            );
+        }
     }
 }

@@ -433,6 +433,7 @@ OpenCode does not reliably expose backend-internal timings (TTFT, prompt prefill
 7. Destroy sandbox container and remove `<data_root>/work/<run_id>/repo`.
 
 #### Independent Evaluator Flow
+Cutoff runs (`timeout`, `loop_abort`, `turn_limit`) are still evaluated on whatever `patch.diff` is on disk when the sandbox stops (only `cancelled` runs and daemon shutdown skip evaluation). If the patch passes the hidden grader, `passed = 1` and the run scores as a full pass; `msc runs --status failed` matches that verdict (`passed = 0`, or unevaluated `timeout`/`loop_abort`/`turn_limit`/`error`).
 1. Materialize a **second fresh copy** of the base task repository into `<data_root>/work/<run_id>/eval_repo`.
 2. Apply `patch.diff` (`git apply --check` && `git apply`); if patch is empty or fails to apply, record `patch_apply_ok = false` -> `FAIL`.
 3. Launch fresh Evaluator container (`--network none`, `--read-only`, `--user <host_uid>:<host_gid>`, zero Docker-managed volumes) with bind-mounts under `<data_root>`:
