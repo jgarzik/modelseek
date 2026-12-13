@@ -1,13 +1,15 @@
 # Model-card overrides on top of each model's own defaults.
 #
-# Policy: a model runs with the sampling defaults its maker ships in the GGUF
-# (`general.sampling.*`, copied from its generation_config), which llama.cpp applies when a
-# request sets none. The proxy removes the client's own sampling fields, so nothing else
-# leaks in. An entry here overrides those defaults only where the model's Hugging Face card
-# indicates something different for coding / agentic use, or states a value the GGUF does not
-# carry (e.g. min_p, where llama.cpp would otherwise use its generic 0.05, or a chat-template
-# switch the card recommends for agents). A model whose card matches its GGUF has an entry with
-# no values: that records it was reviewed.
+# Policy: each sampling value comes from the most specific source that sets it: an entry here
+# (what the model's Hugging Face card indicates for coding / agentic use), else the defaults
+# the maker ships in the GGUF (`general.sampling.*`), else the base model's
+# generation_config.json, else neutral (no truncation, no penalty). Never llama.cpp's own
+# built-in defaults (top_k 40, min_p 0.05, ...), which no maker chose. The proxy removes the
+# client's sampling fields and sends every resolved value explicitly (see
+# src/model_settings.rs). An entry sets a value only where the card differs from the GGUF or
+# states one the GGUF does not carry (e.g. min_p), or a chat-template switch the card
+# recommends for agents. A model whose card matches its GGUF has an entry with no values:
+# that records it was reviewed.
 #
 # `match` lists the original repo and the GGUF repos (case-insensitive, compared with both the
 # model id and the artifact's repo). Changing an entry changes its settings stamp: at the next
