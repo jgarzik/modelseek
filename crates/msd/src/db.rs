@@ -547,6 +547,80 @@ impl Db {
         .await
     }
 
+    /// Upgrade a config whose context was previously capped at 256K:
+    /// - If `replace_if_unrun` is true and `old_id` is still `queued` with zero rows in `runs`,
+    ///   replaces `old_id` with `new_cfg` (using the canonical config id for the new context).
+    /// - Otherwise keeps `old_id` and its runs intact and queues `new_cfg` alongside it.
+    ///
+    /// Returns `Ok(Some(replaced))` if `new_cfg` was inserted (`replaced == true` when `old_id`
+    /// was removed), or `Ok(None)` if skipped (already present, even dropped, or model held).
+    pub async fn upgrade_config_context(
+        &self,
+        old_id: String,
+        new_cfg: ConfigRecord,
+        replace_if_unrun: bool,
+    ) -> Result<Option<bool>> {
+        self.write(move |conn| {
+            let tx = conn.transaction()?;
+            let model_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM models WHERE id = ?1",
+                    params![new_cfg.model_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if !matches!(model_status.as_deref(), Some("active" | "completed")) {
+                return Ok(None);
+            }
+            let new_exists = tx
+                .query_row(
+                    "SELECT 1 FROM configs WHERE id = ?1",
+                    params![new_cfg.id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if new_exists {
+                return Ok(None);
+            }
+            let old_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM configs WHERE id = ?1",
+                    params![old_id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if !matches!(
+                old_status.as_deref(),
+                Some("queued" | "fetching" | "running" | "passed_l1" | "passed_l2" | "completed")
+            ) {
+                return Ok(None);
+            }
+            let run_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM runs WHERE config_id = ?1",
+                params![old_id],
+                |r| r.get(0),
+            )?;
+            let replaced =
+                if replace_if_unrun && old_status.as_deref() == Some("queued") && run_count == 0 {
+                    tx.execute(
+                        "DELETE FROM configs WHERE id = ?1 AND status = 'queued'",
+                        params![old_id],
+                    )? > 0
+                } else {
+                    false
+                };
+            upsert_config_conn(&tx, &new_cfg)?;
+            tx.execute(
+                "UPDATE models SET status = 'active' WHERE id = ?1 AND status = 'completed'",
+                params![new_cfg.model_id],
+            )?;
+            tx.commit()?;
+            Ok(Some(replaced))
+        })
+        .await
+    }
+
     /// Models still awaiting the one-time precise-quant check (see schema migration 5).
     pub async fn models_awaiting_precise_check(&self) -> Result<std::collections::HashSet<String>> {
         self.read(|conn| {
