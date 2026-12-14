@@ -200,9 +200,11 @@ pub fn render_dockerfile(
         ms_core::model_settings::for_model([config.model_id.as_str(), artifact.hf_repo.as_str()])
             .map(ms_core::model_settings::ModelSettings::normalized_ban_tokens)
             .unwrap_or_default();
+    let ban_bias = ms_core::model_settings::BAN_TOKEN_LOGIT_BIAS;
+    let ban_bias_cli = ban_bias as i32;
     for id in &ban_tokens {
         cmd_args.push("--logit-bias".into());
-        cmd_args.push(format!("{id}-inf"));
+        cmd_args.push(format!("{id}{ban_bias_cli:+}"));
     }
 
     let volume_arg = if is_local {
@@ -280,15 +282,18 @@ pub fn render_dockerfile(
     if !ban_tokens.is_empty() {
         let json_bias = ban_tokens
             .iter()
-            .map(|id| format!("[{id}, false]"))
+            .map(|id| format!("[{id}, {ban_bias:.1}]"))
             .collect::<Vec<_>>()
             .join(", ");
         out.push_str(
-            "# Note: llama-server clears CLI --logit-bias on every /v1/chat/completions\n",
+            "# Note: older llama-server builds clear CLI --logit-bias on /v1/chat/completions;\n",
         );
         out.push_str(&format!(
-            "#       HTTP request; clients should send \"logit_bias\": [{json_bias}].\n"
+            "#       HTTP clients should send \"logit_bias\": [{json_bias}] (finite bias\n"
         ));
+        out.push_str(
+            "#       required because llama.cpp rejects -inf on EOG tokens with tools).\n",
+        );
     }
     out.push_str("# Verify:\n");
     out.push_str(&format!("#   curl http://127.0.0.1:{port}/v1/models\n\n"));
@@ -562,8 +567,8 @@ mod tests {
         assert!(!df_q36.contains("--logit-bias"));
         assert!(!df_q36.contains("logit_bias"));
 
-        // Qwen4 emits --logit-bias 248044-inf in CMD and documents the per-request JSON field
-        // required by llama-server's /v1/chat/completions endpoint.
+        // Qwen4 emits --logit-bias 248044-100 in CMD (finite bias, never -inf, so tool-calling
+        // grammars work) and documents the per-request JSON field for /v1/chat/completions.
         let mut q4_cfg = sample_config(HardwareTarget::GpuNvidia, true);
         q4_cfg.model_id = "unsloth/Qwen4-35B-A3B-GGUF".into();
         let mut q4_art = sample_artifact(false);
@@ -581,7 +586,8 @@ mod tests {
         )
         .unwrap();
         assert!(df_q4.contains("\"--logit-bias\""));
-        assert!(df_q4.contains("\"248044-inf\""));
-        assert!(df_q4.contains("\"logit_bias\": [[248044, false]]"));
+        assert!(df_q4.contains("\"248044-100\""));
+        assert!(!df_q4.contains("248044-inf"));
+        assert!(df_q4.contains("\"logit_bias\": [[248044, -100.0]]"));
     }
 }
