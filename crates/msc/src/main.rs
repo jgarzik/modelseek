@@ -216,6 +216,20 @@ enum Cmd {
         #[arg(long)]
         dry_run: bool,
     },
+    /// Check Hugging Face for newer model weights and invalidate stale runs (like `cargo update`)
+    Update {
+        /// Optional model id or unique case-insensitive substring (includes paused models)
+        model: Option<String>,
+        /// Check paused models too when no model is named
+        #[arg(long)]
+        all: bool,
+        /// Also discover and queue newly published qualifying quants in each checked repo
+        #[arg(long)]
+        new_quants: bool,
+        /// Show what would change without modifying the database or cached weights
+        #[arg(long)]
+        dry_run: bool,
+    },
     /// Reclaim cached model weights and old raw run traces
     Gc {
         /// Reclaim unreferenced non-pinned cached model weights (keeps top-N, finalists, and Pareto)
@@ -556,6 +570,128 @@ fn rerun_unsupported_hint(e: anyhow::Error) -> anyhow::Error {
     } else {
         e
     }
+}
+
+/// A daemon built before `msc update` answers /v1/models/update with 404. Say how to fix it.
+fn update_unsupported_hint(e: anyhow::Error) -> anyhow::Error {
+    if e.to_string().starts_with("msd error (404)") {
+        anyhow::anyhow!(
+            "the running msd predates `msc update` (no /v1/models/update); restart it with \
+             `msc daemon restart`, then run this again"
+        )
+    } else {
+        e
+    }
+}
+
+/// Format a concise Cargo-style report for `msc update` (kept compact for 80-col terminals).
+fn render_update(resp: &ms_core::UpdateModelsResponse) -> String {
+    use ms_core::UpdateItemKind;
+    use std::fmt::Write;
+
+    if resp.models_checked == 0 {
+        return "No models to check.\n".to_string();
+    }
+
+    let mut out = String::new();
+    let mut n_updated = 0usize;
+    let mut n_added = 0usize;
+    let mut n_current = 0usize;
+    let mut n_gone = 0usize;
+    let mut n_err = 0usize;
+
+    for item in &resp.items {
+        let short_model = item.model_id.rsplit('/').next().unwrap_or(&item.model_id);
+        match item.kind {
+            UpdateItemKind::Updated => {
+                n_updated += 1;
+                let commits = match (&item.old_commit, &item.new_commit) {
+                    (Some(a), Some(b)) => format!(" {a}->{b}"),
+                    (None, Some(b)) => format!(" ->{b}"),
+                    _ => String::new(),
+                };
+                let deferred = if item.deferred {
+                    ", after active run"
+                } else {
+                    ""
+                };
+                let verb = if resp.dry_run { "Would upd" } else { "Updated" };
+                let _ = writeln!(
+                    out,
+                    "  {verb:<9} {short_model} {} ({} cfg, {} run(s){deferred}){commits}",
+                    item.quant, item.configs_affected, item.runs_archived
+                );
+            }
+            UpdateItemKind::Added => {
+                n_added += 1;
+                let verb = if resp.dry_run { "Would add" } else { "Added" };
+                let info = item
+                    .detail
+                    .as_deref()
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
+                let _ = writeln!(out, "  {verb:<9} {short_model} {}{info}", item.quant);
+            }
+            UpdateItemKind::Gone => {
+                n_gone += 1;
+                let info = item
+                    .detail
+                    .as_deref()
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
+                let _ = writeln!(out, "  {:<9} {short_model} {}{info}", "Gone", item.quant);
+            }
+            UpdateItemKind::Error => {
+                n_err += 1;
+                let info = item
+                    .detail
+                    .as_deref()
+                    .map(|d| format!(": {d}"))
+                    .unwrap_or_default();
+                let _ = writeln!(out, "  {:<9} {short_model} {}{info}", "Error", item.quant);
+            }
+            UpdateItemKind::Current => {
+                n_current += 1;
+            }
+        }
+    }
+
+    let mut parts: Vec<String> = Vec::new();
+    if n_updated > 0 {
+        parts.push(if resp.dry_run {
+            format!("{n_updated} would update")
+        } else {
+            format!("{n_updated} updated")
+        });
+    }
+    if n_added > 0 {
+        parts.push(if resp.dry_run {
+            format!("{n_added} would add")
+        } else {
+            format!("{n_added} added")
+        });
+    }
+    if n_gone > 0 {
+        parts.push(format!("{n_gone} gone"));
+    }
+    if n_err > 0 {
+        parts.push(format!("{n_err} error(s)"));
+    }
+    if n_current > 0 || parts.is_empty() {
+        parts.push(format!("{n_current} current"));
+    }
+    let prefix = if resp.dry_run {
+        "Dry run — checked"
+    } else {
+        "Checked"
+    };
+    let _ = writeln!(
+        out,
+        "{prefix} {} model(s): {}.",
+        resp.models_checked,
+        parts.join(", ")
+    );
+    out
 }
 
 /// Stop msd and wait until its process has exited (so a restart can take the instance lock).
@@ -1455,6 +1591,25 @@ async fn main() -> Result<()> {
                 .map_err(rerun_unsupported_hint)?;
             print!("{}", render_rerun(&resp));
         }
+        Cmd::Update {
+            model,
+            all,
+            new_quants,
+            dry_run,
+        } => {
+            client.ensure_daemon().await?;
+            let req = ms_core::UpdateModelsRequest {
+                model,
+                all,
+                new_quants,
+                dry_run,
+            };
+            let resp: ms_core::UpdateModelsResponse = client
+                .post_json("/v1/models/update", &req)
+                .await
+                .map_err(update_unsupported_hint)?;
+            print!("{}", render_update(&resp));
+        }
         Cmd::Gc {
             models,
             force_all_models,
@@ -1816,6 +1971,120 @@ mod tests {
         assert!(msg.contains("predates drained restarts"), "{msg}");
         assert!(msg.contains("msc control pause"), "{msg}");
         assert!(msg.contains("msc daemon restart --now"), "{msg}");
+    }
+
+    #[test]
+    fn update_cli_parses_model_and_flags() {
+        let parsed = Cli::try_parse_from([
+            "msc",
+            "update",
+            "Uncensored",
+            "--all",
+            "--new-quants",
+            "--dry-run",
+        ])
+        .unwrap();
+        match parsed.cmd {
+            Cmd::Update {
+                model,
+                all,
+                new_quants,
+                dry_run,
+            } => {
+                assert_eq!(model.as_deref(), Some("Uncensored"));
+                assert!(all);
+                assert!(new_quants);
+                assert!(dry_run);
+            }
+            _ => panic!("expected Cmd::Update"),
+        }
+        let minimal = Cli::try_parse_from(["msc", "update"]).unwrap();
+        match minimal.cmd {
+            Cmd::Update {
+                model,
+                all,
+                new_quants,
+                dry_run,
+            } => {
+                assert!(model.is_none());
+                assert!(!all);
+                assert!(!new_quants);
+                assert!(!dry_run);
+            }
+            _ => panic!("expected Cmd::Update"),
+        }
+    }
+
+    #[test]
+    fn update_report_renders_outcomes_and_dry_run() {
+        let empty = ms_core::UpdateModelsResponse {
+            dry_run: false,
+            models_checked: 0,
+            items: vec![],
+        };
+        assert_eq!(render_update(&empty), "No models to check.\n");
+
+        let resp = ms_core::UpdateModelsResponse {
+            dry_run: true,
+            models_checked: 2,
+            items: vec![
+                ms_core::UpdateItem {
+                    model_id: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF".into(),
+                    hf_repo: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF".into(),
+                    quant: "Q8_0".into(),
+                    kind: ms_core::UpdateItemKind::Updated,
+                    old_commit: Some("220263cd".into()),
+                    new_commit: Some("dbc6fe05".into()),
+                    configs_affected: 2,
+                    runs_archived: 30,
+                    deferred: true,
+                    detail: None,
+                },
+                ms_core::UpdateItem {
+                    model_id: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF".into(),
+                    hf_repo: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF".into(),
+                    quant: "AD-IQ3_S".into(),
+                    kind: ms_core::UpdateItemKind::Added,
+                    old_commit: None,
+                    new_commit: Some("dbc6fe05".into()),
+                    configs_affected: 1,
+                    runs_archived: 0,
+                    deferred: false,
+                    detail: Some("gpu:nvidia @ 256K full-GPU".into()),
+                },
+                ms_core::UpdateItem {
+                    model_id: "unsloth/Qwen4-35B-A3B-GGUF".into(),
+                    hf_repo: "unsloth/Qwen4-35B-A3B-GGUF".into(),
+                    quant: "UD-Q4_K_M".into(),
+                    kind: ms_core::UpdateItemKind::Current,
+                    old_commit: Some("3260a77d".into()),
+                    new_commit: None,
+                    configs_affected: 0,
+                    runs_archived: 0,
+                    deferred: false,
+                    detail: None,
+                },
+            ],
+        };
+        let rendered = render_update(&resp);
+        assert!(rendered.contains("Would upd"), "{rendered}");
+        assert!(rendered.contains("220263cd->dbc6fe05"), "{rendered}");
+        assert!(rendered.contains("after active run"), "{rendered}");
+        assert!(rendered.contains("Would add"), "{rendered}");
+        assert!(rendered.contains("AD-IQ3_S"), "{rendered}");
+        assert!(
+            rendered
+                .contains("Dry run — checked 2 model(s): 1 would update, 1 would add, 1 current."),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn update_404_from_old_daemon_says_restart_it() {
+        let msg = update_unsupported_hint(anyhow::anyhow!("msd error (404): ")).to_string();
+        assert!(msg.contains("msc daemon restart"), "{msg}");
+        let other = update_unsupported_hint(anyhow::anyhow!("msd error (400): no model matches"));
+        assert!(other.to_string().contains("no model matches"));
     }
 
     #[test]

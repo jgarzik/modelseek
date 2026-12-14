@@ -218,3 +218,96 @@ pub struct QuantCliffResponse {
 pub struct ErrorResponse {
     pub error: String,
 }
+
+/// Explicitly check Hugging Face for newer model weights (`msc update`), like `cargo update`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateModelsRequest {
+    /// Optional model selector (exact id or unique case-insensitive substring).
+    /// When `None`, checks active and completed models (plus paused models when `all` is true).
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Include paused models when `model` is omitted.
+    #[serde(default)]
+    pub all: bool,
+    /// Also discover newly published qualifying quants in each checked repo.
+    #[serde(default)]
+    pub new_quants: bool,
+    /// Report what would change without modifying the database or cached weights.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateItemKind {
+    /// Existing tracked artifact's upstream weights changed (runs archived, re-queued from L1).
+    Updated,
+    /// Newly published qualifying quant discovered under `--new-quants`.
+    Added,
+    /// Upstream weights match the pinned artifact byte-for-byte.
+    Current,
+    /// Tracked file(s) no longer exist on the repo's `main` branch.
+    Gone,
+    /// Failed to query Hugging Face for this repo/model.
+    Error,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateItem {
+    pub model_id: String,
+    pub hf_repo: String,
+    pub quant: String,
+    pub kind: UpdateItemKind,
+    #[serde(default)]
+    pub old_commit: Option<String>,
+    #[serde(default)]
+    pub new_commit: Option<String>,
+    #[serde(default)]
+    pub configs_affected: usize,
+    #[serde(default)]
+    pub runs_archived: usize,
+    /// True when the upgraded artifact is currently in use by an active run and queued to apply
+    /// right after that run finishes.
+    #[serde(default)]
+    pub deferred: bool,
+    #[serde(default)]
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateModelsResponse {
+    pub dry_run: bool,
+    pub models_checked: usize,
+    pub items: Vec<UpdateItem>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_models_ipc_types_roundtrip_with_defaults() {
+        let minimal: UpdateModelsRequest = serde_json::from_str("{}").unwrap();
+        assert_eq!(minimal, UpdateModelsRequest::default());
+
+        let resp = UpdateModelsResponse {
+            dry_run: true,
+            models_checked: 2,
+            items: vec![UpdateItem {
+                model_id: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF".into(),
+                hf_repo: "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF".into(),
+                quant: "Q8_0".into(),
+                kind: UpdateItemKind::Updated,
+                old_commit: Some("220263cd".into()),
+                new_commit: Some("dbc6fe05".into()),
+                configs_affected: 2,
+                runs_archived: 60,
+                deferred: true,
+                detail: None,
+            }],
+        };
+        let encoded = serde_json::to_string(&resp).unwrap();
+        let decoded: UpdateModelsResponse = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, resp);
+    }
+}

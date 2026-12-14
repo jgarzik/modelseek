@@ -38,6 +38,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/v1/hw/refresh", post(refresh_hw))
         .route("/v1/hopper/models", post(post_add_models))
         .route("/v1/hopper/models/{*id}", patch(patch_hopper_model))
+        .route("/v1/models/update", post(post_update_models))
         .route("/v1/hopper/queue", get(get_queue))
         .route("/v1/runs/control", post(post_run_control))
         .route("/v1/runs/rerun", post(post_rerun))
@@ -57,6 +58,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .with_state(state)
 }
 
+#[derive(Debug)]
 struct ApiError(StatusCode, String);
 
 impl IntoResponse for ApiError {
@@ -594,6 +596,23 @@ async fn post_gc(
     Ok(Json(resp))
 }
 
+/// Explicitly check Hugging Face for newer model weights (`msc update`).
+async fn post_update_models(
+    State(st): State<Arc<DaemonState>>,
+    Json(req): Json<ms_core::UpdateModelsRequest>,
+) -> Result<Json<ms_core::UpdateModelsResponse>, ApiError> {
+    st.touch_activity();
+    let resp = crate::upstream::run_update(&st, &req).await.map_err(|e| {
+        let code = if e.is::<crate::upstream::UpdateTargetError>() {
+            StatusCode::BAD_REQUEST
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        err_resp(code, e.to_string())
+    })?;
+    Ok(Json(resp))
+}
+
 #[cfg(test)]
 mod sse_tests {
     use super::*;
@@ -634,5 +653,37 @@ mod sse_tests {
             end.is_ok(),
             "SSE stream must end once shutdown is requested"
         );
+    }
+
+    #[tokio::test]
+    async fn update_unknown_model_is_bad_request_and_empty_is_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+
+        let ok = post_update_models(
+            State(st.clone()),
+            Json(ms_core::UpdateModelsRequest {
+                dry_run: true,
+                ..Default::default()
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(ok.0.models_checked, 0);
+        assert!(ok.0.items.is_empty());
+
+        let Err(ApiError(code, msg)) = post_update_models(
+            State(st),
+            Json(ms_core::UpdateModelsRequest {
+                model: Some("missing".into()),
+                ..Default::default()
+            }),
+        )
+        .await
+        else {
+            panic!("expected 400 for unknown model");
+        };
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert!(msg.contains("no model matches"), "got: {msg}");
     }
 }
