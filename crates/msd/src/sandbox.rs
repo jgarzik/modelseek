@@ -44,10 +44,12 @@ pub fn max_output_tokens(context_size: u32) -> u32 {
     (context_size / 4).max(4096)
 }
 
-/// The run status and log reason for a stop the proxy asked for: the turn cap, or a tool-call
-/// loop.
-fn stop_status(turn_limited: bool) -> (RunStatus, &'static str) {
-    if turn_limited {
+/// The run status and log reason for a stop the proxy asked for: a dead upstream server, the
+/// turn cap, or a tool-call loop.
+fn stop_status(turn_limited: bool, upstream_dead: bool) -> (RunStatus, &'static str) {
+    if upstream_dead {
+        (RunStatus::Interrupted, "inference upstream unreachable")
+    } else if turn_limited {
         (RunStatus::TurnLimit, "turn limit reached")
     } else {
         (RunStatus::LoopAbort, "consecutive tool-call loop detected")
@@ -348,7 +350,7 @@ pub async fn run_sandbox(
         }
         _ = proxy_stop.notify.notified() => {
             let charged = charged_now();
-            let (status, why) = stop_status(proxy_stop.turn_limited());
+            let (status, why) = stop_status(proxy_stop.turn_limited(), proxy_stop.upstream_dead());
             if let Some(ref lw) = log_writer {
                 lw.append(LogStream::Msd, format!("[msd] {why}; stopping sandbox"));
             }
@@ -649,10 +651,18 @@ mod tests {
     #[test]
     fn a_turn_cap_stop_is_not_reported_as_a_loop() {
         assert_eq!(
-            stop_status(true),
+            stop_status(true, false),
             (RunStatus::TurnLimit, "turn limit reached")
         );
-        assert_eq!(stop_status(false).0, RunStatus::LoopAbort);
+        assert_eq!(stop_status(false, false).0, RunStatus::LoopAbort);
+        assert_eq!(
+            stop_status(false, true),
+            (RunStatus::Interrupted, "inference upstream unreachable")
+        );
+        assert_eq!(
+            stop_status(true, true),
+            (RunStatus::Interrupted, "inference upstream unreachable")
+        );
     }
 
     /// Real Docker end-to-end test:
