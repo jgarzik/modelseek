@@ -626,8 +626,9 @@ pub async fn run_update(
         let hw_profile = st.hw_profile.read().await.clone();
         let now = Utc::now().to_rfc3339();
         let mut any_added = false;
-        // Re-read configs after any weight upgrades above so we don't duplicate newly upgraded ids.
-        let latest_cfgs = st.db.read(db_ro::list_configs).await?;
+        // Re-read configs after any weight upgrades above, and append newly planned configs as
+        // we go so two models sharing one GGUF repo never emit duplicate `Added` items.
+        let mut latest_cfgs = st.db.read(db_ro::list_configs).await?;
         for m in &target_models {
             if m.source_spec.starts_with("file://") {
                 continue;
@@ -672,6 +673,7 @@ pub async fn run_update(
                 let new_commit = Some(short(&art.hf_commit_sha).to_string());
                 let hf_repo = art.hf_repo.clone();
                 let quant = art.quantization.clone();
+                latest_cfgs.push(rec.clone());
                 if !req.dry_run {
                     st.db.upsert_artifact(art).await?;
                     st.db.upsert_config(rec).await?;
@@ -1137,5 +1139,19 @@ mod tests {
         assert_eq!(planned[0].0.quantization, "AD-IQ3_S");
         assert!(!planned[0].1.runtime_params.hybrid_offload);
         assert_eq!(planned[0].1.status, ConfigStatus::Queued);
+
+        // Idempotent once the newly planned config is present (and prevents duplicates across
+        // sibling models sharing one GGUF repo).
+        let mut after = existing;
+        after.push(planned[0].1.clone());
+        let again = plan_new_quant_configs(
+            &model,
+            &after,
+            &candidates,
+            &hw,
+            &cfg,
+            "2026-12-14T00:00:00Z",
+        );
+        assert!(again.is_empty());
     }
 }
