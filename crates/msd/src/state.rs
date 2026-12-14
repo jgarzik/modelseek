@@ -10,6 +10,15 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use tokio::sync::{Mutex, Notify, RwLock, broadcast, watch};
 
+/// A deferred upstream artifact upgrade queued by `msc update` while the old artifact was
+/// actively running, applied cleanly by the serial worker between runs.
+#[derive(Debug, Clone)]
+pub struct PendingUpgrade {
+    pub old_artifact_id: String,
+    pub new_artifact: ms_core::types::ArtifactRecord,
+    pub reason: String,
+}
+
 pub struct DaemonState {
     pub cfg: MsConfig,
     pub boot_id: String,
@@ -36,6 +45,8 @@ pub struct DaemonState {
     /// so that it stays the only writer of config status while a run is in flight.
     /// `msc rerun` requests, resolved, waiting for the scheduler worker.
     pub pending_reruns: std::sync::Mutex<Vec<crate::hopper::RerunFilter>>,
+    /// Deferred `msc update` artifact upgrades for artifacts that were active when requested.
+    pub pending_updates: std::sync::Mutex<Vec<PendingUpgrade>>,
     pub active_cancel: Arc<Notify>,
     pub prefetch_cancel: Arc<Notify>,
     /// Tracks active foreground or background downloads by `artifact_id` so the serial
@@ -118,6 +129,7 @@ impl DaemonState {
             shutdown_tx: watch::Sender::new(false),
             schedule_notify: Notify::new(),
             pending_reruns: std::sync::Mutex::new(Vec::new()),
+            pending_updates: std::sync::Mutex::new(Vec::new()),
             active_cancel: Arc::new(Notify::new()),
             prefetch_cancel: Arc::new(Notify::new()),
             in_flight_downloads: Mutex::new(HashMap::new()),
@@ -178,6 +190,25 @@ impl DaemonState {
             q.push(filter);
         }
         self.schedule_notify.notify_waiters();
+    }
+
+    /// Queue a deferred artifact upgrade for the scheduler worker to apply between runs.
+    /// Replaces any prior queued upgrade for the same `old_artifact_id`.
+    #[allow(dead_code)]
+    pub fn queue_update(&self, upgrade: PendingUpgrade) {
+        if let Ok(mut q) = self.pending_updates.lock() {
+            q.retain(|u| u.old_artifact_id != upgrade.old_artifact_id);
+            q.push(upgrade);
+        }
+        self.schedule_notify.notify_waiters();
+    }
+
+    /// Drain all deferred upstream artifact upgrades queued for between-runs application.
+    pub fn take_pending_updates(&self) -> Vec<PendingUpgrade> {
+        self.pending_updates
+            .lock()
+            .map(|mut q| std::mem::take(&mut *q))
+            .unwrap_or_default()
     }
 
     pub fn touch_activity(&self) {

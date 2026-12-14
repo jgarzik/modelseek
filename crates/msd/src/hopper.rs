@@ -2141,6 +2141,100 @@ pub async fn plan_rerun_request(
     Ok((filter, plan))
 }
 
+/// Apply deferred `msc update` artifact upgrades that were queued while the old artifact was
+/// actively running. Called by the scheduler worker between runs so no active container loses its
+/// weights mid-run. Returns how many artifacts were upgraded.
+pub async fn apply_pending_updates(
+    st: &Arc<DaemonState>,
+    docker: Option<&DockerCtl>,
+    warm_inf: &mut Option<RunningInference>,
+    warm_stage: &mut Option<u32>,
+    last_artifact_id: &mut Option<String>,
+) -> usize {
+    let pending = st.take_pending_updates();
+    if pending.is_empty() {
+        return 0;
+    }
+    let mut applied = 0usize;
+    for u in pending {
+        let new_id = u.new_artifact.id.clone();
+        let outcome = match st
+            .db
+            .upgrade_artifact(u.old_artifact_id.clone(), u.new_artifact, u.reason.clone())
+            .await
+        {
+            Ok(o) => o,
+            Err(e) => {
+                warn!(
+                    artifact_id = %u.old_artifact_id,
+                    error = %e,
+                    "failed to apply deferred upstream weight upgrade"
+                );
+                continue;
+            }
+        };
+        if warm_inf
+            .as_ref()
+            .is_some_and(|inf| outcome.config_ids.contains(&inf.config_id))
+            && let Some(inf) = warm_inf.take()
+        {
+            st.set_phase(ActivePhase::TearingDown {
+                config_id: inf.config_id.clone(),
+                device: inf.device,
+            });
+            if let Some(d) = docker {
+                inf.stop(d, true).await;
+            }
+            *warm_stage = None;
+        }
+        if last_artifact_id.as_deref() == Some(u.old_artifact_id.as_str()) {
+            *last_artifact_id = None;
+        }
+        {
+            let mut active = st.active_artifact_id.write().await;
+            if active.as_deref() == Some(u.old_artifact_id.as_str()) {
+                *active = None;
+            }
+        }
+        if st
+            .current_snapshot()
+            .prefetch
+            .is_some_and(|p| p.artifact_id == u.old_artifact_id)
+        {
+            st.prefetch_cancel.notify_waiters();
+        }
+        if !st
+            .in_flight_downloads
+            .lock()
+            .await
+            .contains_key(&u.old_artifact_id)
+        {
+            match artifacts::delete_cached_artifact(&st.cfg, &st.db, &u.old_artifact_id).await {
+                Ok(freed) if freed > 0 => info!(
+                    artifact_id = %u.old_artifact_id,
+                    freed_mb = freed / (1024 * 1024),
+                    "deleted superseded model weights"
+                ),
+                Ok(_) => {}
+                Err(e) => warn!(error = %e, "failed to delete superseded weights"),
+            }
+        }
+        info!(
+            old_artifact = %u.old_artifact_id,
+            new_artifact = %new_id,
+            configs = outcome.config_ids.len(),
+            runs_archived = outcome.runs_archived,
+            "{}",
+            u.reason
+        );
+        applied += 1;
+    }
+    if applied > 0 {
+        st.schedule_notify.notify_waiters();
+    }
+    applied
+}
+
 /// Apply queued `msc rerun` requests, each already resolved to exact configs and task, so
 /// names that change meaning before the worker gets here cannot drop or widen it. Called by
 /// the scheduler worker between runs, so no run of an affected config is in flight and
@@ -2814,79 +2908,25 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
     let mut warm_stage: Option<u32> = None;
     let mut last_artifact_id: Option<String> = None;
     let mut consecutive_run_errors: u32 = 0;
-    let mut upstream_retry_after: HashMap<String, Instant> = HashMap::new();
 
     loop {
         if st.shutting_down.load(Ordering::Relaxed) {
             break;
         }
 
-        // Between runs: apply queued `msc rerun` requests (DB only, so also while paused).
+        // Between runs: apply queued `msc rerun` and deferred `msc update` requests.
+        // Model weights stay frozen (like Cargo.lock) until the user explicitly runs `msc update`.
         apply_pending_reruns(&st).await;
+        apply_pending_updates(
+            &st,
+            Some(&docker),
+            &mut warm_inf,
+            &mut warm_stage,
+            &mut last_artifact_id,
+        )
+        .await;
         if let Err(e) = decide_finals(&st).await {
             warn!(error = %e, "failed to decide L3 finals");
-        }
-        // Re-test models whose files changed on Hugging Face (each checked at most daily).
-        // Here, between runs, no run is using the files being replaced.
-        let refreshed = tokio::select! {
-            _ = st.shutdown_notify.notified() => break,
-            r = crate::upstream::refresh_upstream(&st, &mut upstream_retry_after) => r,
-        };
-        match refreshed {
-            Ok(upgrades) => {
-                for u in &upgrades {
-                    if warm_inf
-                        .as_ref()
-                        .is_some_and(|inf| u.config_ids.contains(&inf.config_id))
-                        && let Some(inf) = warm_inf.take()
-                    {
-                        st.set_phase(ActivePhase::TearingDown {
-                            config_id: inf.config_id.clone(),
-                            device: inf.device,
-                        });
-                        inf.stop(&docker, true).await;
-                        warm_stage = None;
-                    }
-                    if last_artifact_id.as_deref() == Some(u.old_artifact_id.as_str()) {
-                        last_artifact_id = None;
-                    }
-                    {
-                        let mut active = st.active_artifact_id.write().await;
-                        if active.as_deref() == Some(u.old_artifact_id.as_str()) {
-                            *active = None;
-                        }
-                    }
-                    if st
-                        .current_snapshot()
-                        .prefetch
-                        .is_some_and(|p| p.artifact_id == u.old_artifact_id)
-                    {
-                        st.prefetch_cancel.notify_waiters();
-                    }
-                    if !st
-                        .in_flight_downloads
-                        .lock()
-                        .await
-                        .contains_key(&u.old_artifact_id)
-                    {
-                        match artifacts::delete_cached_artifact(&st.cfg, &st.db, &u.old_artifact_id)
-                            .await
-                        {
-                            Ok(freed) if freed > 0 => info!(
-                                artifact_id = %u.old_artifact_id,
-                                freed_mb = freed / (1024 * 1024),
-                                "deleted superseded model weights"
-                            ),
-                            Ok(_) => {}
-                            Err(e) => warn!(error = %e, "failed to delete superseded weights"),
-                        }
-                    }
-                }
-                if !upgrades.is_empty() {
-                    st.schedule_notify.notify_waiters();
-                }
-            }
-            Err(e) => warn!(error = %e, "upstream weights check failed"),
         }
 
         if st.paused.load(Ordering::Relaxed) {
@@ -5130,6 +5170,22 @@ mod tests {
             ConfigStatus::Dropped,
             100,
         );
+        let err_cfg = mk_cfg(
+            "err",
+            "art",
+            HardwareTarget::GpuNvidia,
+            1,
+            ConfigStatus::Error,
+            100,
+        );
+        let skip_cfg = mk_cfg(
+            "skip",
+            "art",
+            HardwareTarget::GpuNvidia,
+            1,
+            ConfigStatus::Skipped,
+            100,
+        );
         let other = mk_cfg(
             "other",
             "art9",
@@ -5139,15 +5195,16 @@ mod tests {
             100,
         );
         let mut runs = runs_for("done", 4);
+        let done_run_count = runs.len();
         runs.extend(runs_for("other", 4));
         seed(
             &st.db,
             ModelStatus::Completed,
-            vec![done, dq, gone, other],
+            vec![done, dq, err_cfg, skip_cfg, gone, other],
             runs,
         )
         .await;
-        let mut got = st
+        let outcome = st
             .db
             .upgrade_artifact(
                 "art".into(),
@@ -5156,9 +5213,14 @@ mod tests {
             )
             .await
             .unwrap();
+        let mut got = outcome.config_ids;
         got.sort();
-        assert_eq!(got, vec!["done".to_string(), "dq".to_string()]);
-        for id in ["done", "dq"] {
+        assert_eq!(
+            got,
+            vec!["done".to_string(), "dq".to_string(), "err".to_string()]
+        );
+        assert_eq!(outcome.runs_archived, done_run_count);
+        for id in ["done", "dq", "err"] {
             let c = config(&st, id).await;
             assert_eq!(
                 (c.status, c.stage, c.artifact_id.as_str()),
@@ -5171,6 +5233,11 @@ mod tests {
                     .contains("weights changed upstream")
             );
         }
+        let skip_after = config(&st, "skip").await;
+        assert_eq!(
+            (skip_after.status, skip_after.artifact_id.as_str()),
+            (ConfigStatus::Skipped, "art")
+        );
         let gone = config(&st, "gone").await;
         assert_eq!(
             (gone.status, gone.artifact_id.as_str()),
@@ -5231,8 +5298,10 @@ mod tests {
             ConfigStatus::Completed,
             100,
         );
-        seed(&st.db, ModelStatus::Paused, vec![c, done], runs_for("p", 4)).await;
-        let mut got = st
+        let paused_runs = runs_for("p", 4);
+        let paused_run_count = paused_runs.len();
+        seed(&st.db, ModelStatus::Paused, vec![c, done], paused_runs).await;
+        let outcome = st
             .db
             .upgrade_artifact(
                 "art".into(),
@@ -5241,8 +5310,10 @@ mod tests {
             )
             .await
             .unwrap();
+        let mut got = outcome.config_ids;
         got.sort();
         assert_eq!(got, vec!["done".to_string(), "p".to_string()]);
+        assert_eq!(outcome.runs_archived, paused_run_count);
         for id in ["p", "done"] {
             let c = config(&st, id).await;
             assert_eq!(
@@ -5262,6 +5333,61 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(m.status, ModelStatus::Paused);
+    }
+
+    #[tokio::test]
+    async fn deferred_pending_updates_deduplicate_and_apply_between_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let st = crate::state::tests::test_state(dir.path());
+        let done = mk_cfg(
+            "done",
+            "art",
+            HardwareTarget::GpuNvidia,
+            3,
+            ConfigStatus::Completed,
+            100,
+        );
+        seed(
+            &st.db,
+            ModelStatus::Completed,
+            vec![done],
+            runs_for("done", 3),
+        )
+        .await;
+
+        let mut v2 = upgraded("art");
+        v2.hf_commit_sha = "mid".into();
+        let mut v3 = upgraded("art");
+        v3.id = "art-v3".into();
+        v3.hf_commit_sha = "final".into();
+
+        // Queuing twice for the same old_artifact_id keeps only the latest upgrade.
+        st.queue_update(crate::state::PendingUpgrade {
+            old_artifact_id: "art".into(),
+            new_artifact: v2,
+            reason: "weights changed upstream (abc -> mid)".into(),
+        });
+        st.queue_update(crate::state::PendingUpgrade {
+            old_artifact_id: "art".into(),
+            new_artifact: v3,
+            reason: "weights changed upstream (abc -> final)".into(),
+        });
+
+        let mut warm_inf = None;
+        let mut warm_stage = Some(3);
+        let mut last_art = Some("art".to_string());
+        *st.active_artifact_id.write().await = Some("art".to_string());
+
+        let applied =
+            apply_pending_updates(&st, None, &mut warm_inf, &mut warm_stage, &mut last_art).await;
+        assert_eq!(applied, 1);
+        assert!(last_art.is_none());
+        assert!(st.active_artifact_id.read().await.is_none());
+        let c = config(&st, "done").await;
+        assert_eq!(
+            (c.status, c.stage, c.artifact_id.as_str()),
+            (ConfigStatus::Queued, 1, "art-v3")
+        );
     }
 
     #[tokio::test]

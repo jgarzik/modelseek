@@ -20,6 +20,14 @@ pub struct Reopen {
 
 type WriteJob = Box<dyn FnOnce(&mut Connection) -> Result<()> + Send + 'static>;
 
+/// Result of [`Db::upgrade_artifact`]: which configs switched to the new artifact and how many
+/// run rows were archived into `superseded_runs`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpgradeOutcome {
+    pub config_ids: Vec<String>,
+    pub runs_archived: usize,
+}
+
 #[derive(Clone)]
 pub struct Db {
     path: PathBuf,
@@ -402,18 +410,20 @@ impl Db {
         .await
     }
 
+    /// Result of [`Db::upgrade_artifact`]: which configs switched to the new artifact and how many
+    /// finished/in-flight run rows were archived into `superseded_runs`.
     /// The files of artifact `old_id` changed upstream: add `new` (pinned to the new commit,
     /// marked checked) and re-test every config that used the old files on the new ones. In
-    /// one transaction, each such config (all but dropped, errored and skipped ones, which
-    /// stay as they are) has its runs archived with `reason`, switches to `new` and starts
-    /// again at Stage 1: Queued, or still Paused if paused (resumed by the user). A Completed
-    /// model becomes Active again. Returns the re-tested configs.
+    /// one transaction, each such config (all but dropped and skipped ones — including errored
+    /// configs whose upstream weights were replaced) has its runs archived with `reason`,
+    /// switches to `new` and starts again at Stage 1: Queued, or still Paused if paused
+    /// (resumed by the user). A Completed model becomes Active again.
     pub async fn upgrade_artifact(
         &self,
         old_id: String,
         new: ArtifactRecord,
         reason: String,
-    ) -> Result<Vec<String>> {
+    ) -> Result<UpgradeOutcome> {
         self.write(move |conn| {
             let tx = conn.transaction()?;
             let now = Utc::now().to_rfc3339();
@@ -426,13 +436,11 @@ impl Db {
                 .into_iter()
                 .filter(|c| {
                     c.artifact_id == old_id
-                        && !matches!(
-                            c.status,
-                            ConfigStatus::Dropped | ConfigStatus::Error | ConfigStatus::Skipped
-                        )
+                        && !matches!(c.status, ConfigStatus::Dropped | ConfigStatus::Skipped)
                 })
                 .collect();
             let mut retested = Vec::new();
+            let mut runs_archived = 0usize;
             for c in &cfgs {
                 let run_ids: Vec<String> = tx
                     .prepare("SELECT id FROM runs WHERE config_id = ?1")?
@@ -440,6 +448,7 @@ impl Db {
                     .collect::<std::result::Result<_, _>>()?;
                 for id in &run_ids {
                     archive_run(&tx, id, &reason, &now)?;
+                    runs_archived += 1;
                 }
                 // A paused model's configs all come back paused (pause leaves finished
                 // configs as they were), so they run only once the user resumes it.
@@ -480,7 +489,10 @@ impl Db {
                 retested.push(c.id.clone());
             }
             tx.commit()?;
-            Ok(retested)
+            Ok(UpgradeOutcome {
+                config_ids: retested,
+                runs_archived,
+            })
         })
         .await
     }

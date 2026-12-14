@@ -125,6 +125,7 @@ async fn fetch_main_revision(st: &Arc<DaemonState>, repo: &str) -> Result<HfRevi
 
 /// An artifact whose files changed upstream, and the configs now re-testing the new files.
 #[derive(Debug)]
+#[allow(dead_code)]
 pub struct Upgrade {
     pub old_artifact_id: String,
     pub config_ids: Vec<String>,
@@ -136,6 +137,7 @@ pub struct Upgrade {
 /// changed artifact whose weights are not on disk. A repo whose check fails is tried again
 /// after [`RETRY_AFTER_FAILURE`]. Called by the serial worker between runs, so no run is using
 /// an artifact while it is replaced; the caller unloads and deletes the old weights.
+#[allow(dead_code)]
 pub async fn refresh_upstream(
     st: &Arc<DaemonState>,
     retry_after: &mut HashMap<String, Instant>,
@@ -253,17 +255,18 @@ pub async fn refresh_upstream(
                         short(&new.hf_commit_sha)
                     );
                     let new_id = new.id.clone();
-                    let config_ids = match st
+                    let outcome = match st
                         .db
                         .upgrade_artifact(art.id.clone(), *new, reason.clone())
                         .await
                     {
-                        Ok(ids) => ids,
+                        Ok(o) => o,
                         Err(e) => {
                             warn!(artifact_id = %art.id, error = %e, "failed to switch to new upstream weights");
                             continue;
                         }
                     };
+                    let config_ids = outcome.config_ids;
                     info!(
                         repo,
                         quant = %art.quantization,
