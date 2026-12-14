@@ -11,7 +11,7 @@ use chrono::Utc;
 use futures_util::StreamExt;
 use ms_core::scoring::median;
 use ms_core::types::LlmRequestRecord;
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::fd::AsRawFd;
@@ -196,6 +196,42 @@ impl ProxyStop {
     }
 }
 
+/// Maximum cycle length `k` checked for exact periodic tool-call loops
+/// (e.g. `shell -> read -> edit A->B -> read -> edit B->A` repeating identically).
+const MAX_CYCLE_PERIOD: usize = 8;
+
+/// Detect an exact repeating suffix cycle of length `k` in `2..=max_period` repeated at least
+/// `min_repeats` consecutive times at the end of `history`.
+///
+/// Single-turn identical repeats (`k = 1`) are tracked separately via `consecutive_repeats`.
+fn trailing_exact_cycle_period(
+    history: &[String],
+    max_period: usize,
+    min_repeats: usize,
+) -> Option<usize> {
+    if min_repeats < 2 || max_period < 2 {
+        return None;
+    }
+    let n = history.len();
+    for k in 2..=max_period {
+        let Some(needed) = k.checked_mul(min_repeats) else {
+            break;
+        };
+        if n < needed {
+            break;
+        }
+        let tail = &history[n - k..n];
+        let all_match = (1..min_repeats).all(|r| {
+            let start = n - (r + 1) * k;
+            &history[start..start + k] == tail
+        });
+        if all_match {
+            return Some(k);
+        }
+    }
+    None
+}
+
 #[derive(Default)]
 struct ProxyAccumulator {
     ttfts: Vec<f64>,
@@ -217,6 +253,7 @@ struct ProxyAccumulator {
     last_prompt_tokens: Option<u64>,
     last_tool_signature: Option<String>,
     consecutive_repeats: u32,
+    recent_tool_signatures: VecDeque<String>,
     last_non_mutating_tool: Option<String>,
     consecutive_same_tool: u32,
 }
@@ -1384,8 +1421,32 @@ async fn record_turn(
                     loop_triggered = true;
                 }
             } else {
-                acc.last_tool_signature = Some(s);
+                acc.last_tool_signature = Some(s.clone());
                 acc.consecutive_repeats = 1;
+            }
+
+            // Exact periodic tool-call cycle guard (k = 2..=MAX_CYCLE_PERIOD), e.g.
+            // `shell -> read -> edit A->B -> read -> edit B->A` repeating identically.
+            let min_reps = st.loop_limits.max_identical_repeats as usize;
+            if min_reps >= 2 {
+                let cap = MAX_CYCLE_PERIOD.saturating_mul(min_reps);
+                acc.recent_tool_signatures.push_back(s);
+                while acc.recent_tool_signatures.len() > cap {
+                    acc.recent_tool_signatures.pop_front();
+                }
+                if !loop_triggered
+                    && trailing_exact_cycle_period(
+                        acc.recent_tool_signatures.make_contiguous(),
+                        MAX_CYCLE_PERIOD,
+                        min_reps,
+                    )
+                    .is_some()
+                {
+                    acc.repeated_cmd_loops += 1;
+                    st.loop_aborted.store(true, Ordering::Relaxed);
+                    st.loop_abort_notify.notify_waiters();
+                    loop_triggered = true;
+                }
             }
 
             // Semantic non-mutating same-tool loop guard (e.g. repeating slightly reworded
@@ -1414,6 +1475,7 @@ async fn record_turn(
         } else {
             acc.last_tool_signature = None;
             acc.consecutive_repeats = 0;
+            acc.recent_tool_signatures.clear();
             acc.last_non_mutating_tool = None;
             acc.consecutive_same_tool = 0;
         }
@@ -2334,6 +2396,149 @@ mod tests {
         assert!(summary.decode_tok_s.unwrap() >= 90.0);
         assert!(summary.ttft_p50_ms.is_some());
         assert!(!sock.exists(), "proxy socket should be removed on stop");
+    }
+
+    #[tokio::test]
+    async fn proxy_aborts_exact_periodic_tool_call_cycle() {
+        // Bug (seen live on Qwen4-Uncensored 1M B01-rust-bst, 1064 turns / 104 min):
+        // an agent oscillating through an exact 5-turn cycle
+        // (shell -> read(100..114) -> edit(A) -> read(100..119) -> edit(B)) evaded period-1
+        // repeat detection and non-mutating same-tool detection indefinitely.
+        let cycle_steps: &[(&str, &str)] = &[
+            ("shell", r#"{"command":"cargo test"}"#),
+            ("read", r#"{"path":"src/lib.rs","offset":100,"limit":15}"#),
+            ("edit", r#"{"path":"src/lib.rs","old":"a","new":"b"}"#),
+            ("read", r#"{"path":"src/lib.rs","offset":100,"limit":20}"#),
+            ("edit", r#"{"path":"src/lib.rs","old":"b","new":"a"}"#),
+        ];
+
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_addr = upstream_listener.local_addr().unwrap();
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |body: Bytes| async move {
+                let val: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                let step: usize = val["messages"][0]["content"]
+                    .as_str()
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let (name, args) = cycle_steps[step % cycle_steps.len()];
+                let chunk = serde_json::json!({
+                    "choices": [{
+                        "delta": {
+                            "tool_calls": [{
+                                "index": 0,
+                                "function": { "name": name, "arguments": args }
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                });
+                let sse = format!(
+                    "data: {chunk}\n\ndata: {{\"usage\":{{\"prompt_tokens\":100,\"completion_tokens\":20}}}}\n\ndata: [DONE]\n\n"
+                );
+                (
+                    StatusCode::OK,
+                    [(
+                        HeaderName::from_static("content-type"),
+                        HeaderValue::from_static("text/event-stream"),
+                    )],
+                    sse,
+                )
+                    .into_response()
+            }),
+        );
+        tokio::spawn(async move {
+            let _ = axum::serve(upstream_listener, mock_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("proxy.sock");
+        let trace = dir.path().join("proxy_trace.jsonl");
+        let proxy = RunProxyHandle::start(
+            "run-cycle".into(),
+            sock.clone(),
+            format!("http://{upstream_addr}"),
+            trace,
+            RunSettings {
+                model: None,
+                seed: 42,
+                sampling: None,
+            },
+            LoopLimits {
+                max_identical_repeats: 3,
+                max_same_tool_repeats: 8,
+                max_turns: 80,
+            },
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        // 2 complete cycles (10 turns) must NOT abort (< max_identical_repeats = 3).
+        for i in 0..10 {
+            send_uds_chat(&sock, &i.to_string()).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(!proxy.is_loop_aborted(), "2 cycles must not trigger abort");
+
+        // Completing the 3rd exact cycle (turns 10..15) MUST trigger loop_aborted.
+        for i in 10..15 {
+            send_uds_chat(&sock, &i.to_string()).await;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            proxy.is_loop_aborted(),
+            "3rd exact 5-turn cycle must trigger loop_aborted"
+        );
+        assert!(!proxy.stop.turn_limited());
+
+        let summary = proxy.stop_and_summarize().await;
+        assert_eq!(summary.total_requests, 15);
+        assert!(summary.loop_aborted);
+        assert!(summary.repeated_cmd_loops >= 1);
+    }
+
+    #[test]
+    fn trailing_exact_cycle_period_edge_cases() {
+        let mk = |vals: &[&str]| vals.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+
+        // Prefix noise followed by 3 exact repeats of period 2 -> Some(2).
+        let h = mk(&["X", "Y", "A", "B", "A", "B", "A", "B"]);
+        assert_eq!(
+            trailing_exact_cycle_period(&h, MAX_CYCLE_PERIOD, 3),
+            Some(2)
+        );
+        assert_eq!(trailing_exact_cycle_period(&h, MAX_CYCLE_PERIOD, 4), None);
+
+        // Period 5 repeated 4 times -> Some(5).
+        let p5: Vec<String> = (0..20).map(|i| format!("s{}", i % 5)).collect();
+        assert_eq!(
+            trailing_exact_cycle_period(&p5, MAX_CYCLE_PERIOD, 4),
+            Some(5)
+        );
+
+        // One differing element breaks the cycle.
+        let mut broken = p5.clone();
+        broken[12] = "different".into();
+        assert_eq!(
+            trailing_exact_cycle_period(&broken, MAX_CYCLE_PERIOD, 4),
+            None
+        );
+
+        // Period 8 (upper boundary) matches; period 9 does not.
+        let p8: Vec<String> = (0..32).map(|i| format!("t{}", i % 8)).collect();
+        assert_eq!(
+            trailing_exact_cycle_period(&p8, MAX_CYCLE_PERIOD, 4),
+            Some(8)
+        );
+        let p9: Vec<String> = (0..36).map(|i| format!("t{}", i % 9)).collect();
+        assert_eq!(trailing_exact_cycle_period(&p9, MAX_CYCLE_PERIOD, 4), None);
+
+        // Degenerate min_repeats < 2 is disabled.
+        assert_eq!(trailing_exact_cycle_period(&p5, MAX_CYCLE_PERIOD, 1), None);
     }
 
     /// The sandbox sees the proxy socket's bound name: Linux creates the server end of a
