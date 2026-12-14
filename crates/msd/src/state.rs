@@ -194,7 +194,6 @@ impl DaemonState {
 
     /// Queue a deferred artifact upgrade for the scheduler worker to apply between runs.
     /// Replaces any prior queued upgrade for the same `old_artifact_id`.
-    #[allow(dead_code)]
     pub fn queue_update(&self, upgrade: PendingUpgrade) {
         if let Ok(mut q) = self.pending_updates.lock() {
             q.retain(|u| u.old_artifact_id != upgrade.old_artifact_id);
