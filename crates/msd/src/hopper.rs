@@ -3826,12 +3826,14 @@ async fn execute_single_run(
             log_writer.append(
                 LogStream::Msd,
                 format!(
-                    "[msd] sandbox finished status={} exit={} files_changed={} loop_aborted={} turn_limited={}",
+                    "[msd] sandbox finished status={} exit={} files_changed={} loop_aborted={} turn_limited={} upstream_errors={} upstream_aborted={}",
                     s.status.as_str(),
                     s.exit_code,
                     s.files_changed.len(),
                     proxy_sum.loop_aborted,
-                    proxy_sum.turn_limited
+                    proxy_sum.turn_limited,
+                    proxy_sum.upstream_errors,
+                    proxy_sum.upstream_aborted
                 ),
             );
             (

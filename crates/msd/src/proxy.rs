@@ -153,6 +153,10 @@ pub struct ProxySummary {
     pub loop_aborted: bool,
     /// Stopped at the turn cap (`LoopLimits::max_turns`), not for a loop.
     pub turn_limited: bool,
+    /// Turns where the upstream inference server could not be reached (HTTP 502 / broken stream).
+    pub upstream_errors: u64,
+    /// Stopped because consecutive upstream errors indicated a dead inference server.
+    pub upstream_aborted: bool,
     /// Prompt tokens the server reused from its cache, and those it had to process.
     pub prompt_cached_tokens: u64,
     pub prompt_processed_tokens: u64,
@@ -181,12 +185,13 @@ impl ProxySummary {
     }
 }
 
-/// How the proxy tells the sandbox to stop the agent: `notify` fires on a tool-call loop or on
-/// reaching the turn cap, and `turn_limited` says which.
+/// How the proxy tells the sandbox to stop the agent: `notify` fires on a tool-call loop,
+/// reaching the turn cap, or a dead upstream inference server; the flags say which.
 #[derive(Clone)]
 pub struct ProxyStop {
     pub notify: Arc<Notify>,
     turn_limited: Arc<AtomicBool>,
+    upstream_dead: Arc<AtomicBool>,
 }
 
 impl ProxyStop {
@@ -194,7 +199,16 @@ impl ProxyStop {
     pub fn turn_limited(&self) -> bool {
         self.turn_limited.load(Ordering::Relaxed)
     }
+
+    /// Whether the stop was triggered by consecutive upstream connection/stream failures.
+    pub fn upstream_dead(&self) -> bool {
+        self.upstream_dead.load(Ordering::Relaxed)
+    }
 }
+
+/// Consecutive upstream 502/transport failures before the proxy concludes the inference
+/// container died and aborts the sandbox immediately instead of letting the agent retry.
+const MAX_CONSECUTIVE_UPSTREAM_ERRORS: u32 = 3;
 
 /// Maximum cycle length `k` checked for exact periodic tool-call loops
 /// (e.g. `shell -> read -> edit A->B -> read -> edit B->A` repeating identically).
@@ -256,6 +270,8 @@ struct ProxyAccumulator {
     recent_tool_signatures: VecDeque<String>,
     last_non_mutating_tool: Option<String>,
     consecutive_same_tool: u32,
+    upstream_errors: u64,
+    consecutive_upstream_errors: u32,
 }
 
 type TurnCallback = Arc<dyn Fn(TurnNotification) + Send + Sync>;
@@ -274,6 +290,7 @@ struct ProxyState {
     acc: Mutex<ProxyAccumulator>,
     loop_aborted: AtomicBool,
     turn_limited: Arc<AtomicBool>,
+    upstream_aborted: Arc<AtomicBool>,
     loop_abort_notify: Arc<Notify>,
     cancel_notify: Arc<Notify>,
     on_turn: Option<TurnCallback>,
@@ -345,6 +362,7 @@ impl RunProxyHandle {
 
         let loop_abort_notify = Arc::new(Notify::new());
         let turn_limited = Arc::new(AtomicBool::new(false));
+        let upstream_aborted = Arc::new(AtomicBool::new(false));
         let cancel_notify = Arc::new(Notify::new());
         let state = Arc::new(ProxyState {
             run_id,
@@ -362,6 +380,7 @@ impl RunProxyHandle {
             acc: Mutex::new(ProxyAccumulator::default()),
             loop_aborted: AtomicBool::new(false),
             turn_limited: turn_limited.clone(),
+            upstream_aborted: upstream_aborted.clone(),
             loop_abort_notify: loop_abort_notify.clone(),
             cancel_notify,
             on_turn,
@@ -389,6 +408,7 @@ impl RunProxyHandle {
             stop: ProxyStop {
                 notify: loop_abort_notify,
                 turn_limited,
+                upstream_dead: upstream_aborted,
             },
         })
     }
@@ -427,6 +447,8 @@ impl RunProxyHandle {
             repeated_cmd_loops: acc.repeated_cmd_loops,
             loop_aborted: self.state.loop_aborted.load(Ordering::Relaxed),
             turn_limited: self.state.turn_limited.load(Ordering::Relaxed),
+            upstream_errors: acc.upstream_errors,
+            upstream_aborted: self.state.upstream_aborted.load(Ordering::Relaxed),
             prompt_cached_tokens: acc.prompt_cached_tokens,
             prompt_processed_tokens: acc.prompt_processed_tokens,
             cache_checked_turns: acc.cache_checked_turns,
@@ -867,6 +889,7 @@ async fn handle_chat_completion(
 
         tokio::spawn(async move {
             let mut parser = StreamParseState::default();
+            let mut stream_err = false;
             loop {
                 let next_item = tokio::select! {
                     biased;
@@ -884,6 +907,7 @@ async fn handle_chat_completion(
                         }
                     }
                     Err(e) => {
+                        stream_err = true;
                         let _ = tx.send(Err(std::io::Error::other(e.to_string()))).await;
                         break;
                     }
@@ -943,11 +967,12 @@ async fn handle_chat_completion(
                 ),
             )
             .await;
+            let recorded_status = if stream_err { 502 } else { http_status };
             record_turn(
                 &st_bg,
                 seq_idx,
                 started_at_ms,
-                http_status,
+                recorded_status,
                 ttft_ms,
                 total_ms,
                 parser.prompt_tokens,
@@ -1377,9 +1402,24 @@ async fn record_turn(
 
     let mut loop_triggered = false;
     let mut turn_limit_reached = false;
+    let mut upstream_abort_triggered = false;
     {
         let mut acc = st.acc.lock().unwrap();
         acc.total_requests += 1;
+        if http_status == 502 {
+            acc.upstream_errors += 1;
+            acc.consecutive_upstream_errors = acc.consecutive_upstream_errors.saturating_add(1);
+            if acc.consecutive_upstream_errors >= MAX_CONSECUTIVE_UPSTREAM_ERRORS
+                && !st.loop_aborted.load(Ordering::Relaxed)
+                && !st.turn_limited.load(Ordering::Relaxed)
+            {
+                st.upstream_aborted.store(true, Ordering::Relaxed);
+                st.loop_abort_notify.notify_waiters();
+                upstream_abort_triggered = true;
+            }
+        } else {
+            acc.consecutive_upstream_errors = 0;
+        }
         if let Some(t) = ttft_ms {
             acc.ttfts.push(t);
         }
@@ -1481,10 +1521,13 @@ async fn record_turn(
         }
 
         // The turn cap stops the agent too, but it is not a loop: it gets its own flag (and
-        // run status), and a loop found on the same turn still counts as the loop.
+        // run status), and a loop found on the same turn still counts as the loop. Never
+        // misclassify a dead-upstream 502 turn as hitting the turn cap.
         if st.loop_limits.max_turns > 0
             && acc.total_requests >= st.loop_limits.max_turns as u64
+            && http_status != 502
             && !st.loop_aborted.load(Ordering::Relaxed)
+            && !st.upstream_aborted.load(Ordering::Relaxed)
         {
             st.turn_limited.store(true, Ordering::Relaxed);
             st.loop_abort_notify.notify_waiters();
@@ -1510,6 +1553,9 @@ async fn record_turn(
         "turn_limit_reached": turn_limit_reached,
     });
     if let Some(obj) = trace_obj.as_object_mut() {
+        if upstream_abort_triggered {
+            obj.insert("upstream_aborted".into(), true.into());
+        }
         if let Some(c) = prompt_cache.cached {
             obj.insert("prompt_cached".into(), c.into());
         }
@@ -3470,5 +3516,152 @@ mod tests {
         assert_eq!(f.len(), 1);
         assert_eq!(f["finish_reason"], "tool_calls");
         assert!(turn_end_fields(None, "", "", &[]).is_empty());
+    }
+
+    #[tokio::test]
+    async fn proxy_aborts_on_consecutive_upstream_502_errors() {
+        // Bind then drop a TCP listener to obtain a guaranteed-closed loopback port.
+        let dead_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead_listener.local_addr().unwrap();
+        drop(dead_listener);
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("proxy-502.sock");
+        let proxy = RunProxyHandle::start(
+            "run-502".into(),
+            sock.clone(),
+            format!("http://{dead_addr}"),
+            dir.path().join("trace-502.jsonl"),
+            RunSettings::default(),
+            LoopLimits::default(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let payload = serde_json::json!({
+            "model": "test",
+            "stream": false,
+            "tools": [{"type":"function","function":{"name":"shell"}}],
+            "messages": [{"role":"user","content":"Solve the task"}]
+        });
+        let stop_notify = proxy.stop.notify.clone();
+        let notified = stop_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
+
+        for _ in 0..3 {
+            let stream = UnixStream::connect(&sock).await.unwrap();
+            let io = TokioIo::new(stream);
+            let (mut sender, conn) = http1::handshake(io).await.unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = hyper::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&payload).unwrap(),
+                )))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
+            let _ = resp.into_body().collect().await.unwrap();
+        }
+
+        // After 3 consecutive 502s, the proxy must signal stop immediately (not wait for retries).
+        tokio::time::timeout(std::time::Duration::from_millis(500), &mut notified)
+            .await
+            .expect("proxy must notify stop after consecutive upstream 502 errors");
+        assert!(proxy.stop.upstream_dead());
+        assert!(!proxy.is_loop_aborted());
+        assert!(!proxy.is_turn_limited());
+        let sum = proxy.stop_and_summarize().await;
+        assert_eq!(sum.total_requests, 3);
+        assert_eq!(sum.upstream_errors, 3);
+        assert!(sum.upstream_aborted);
+        assert!(!sum.loop_aborted);
+        assert!(!sum.turn_limited);
+    }
+
+    #[tokio::test]
+    async fn transient_upstream_502_resets_when_upstream_recovers() {
+        // Two 502s followed by a 200 must reset consecutive_upstream_errors and not abort.
+        let calls = Arc::new(AtomicU32::new(0));
+        let calls_bg = calls.clone();
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |_body: Bytes| {
+                let c = calls_bg.clone();
+                async move {
+                    let n = c.fetch_add(1, Ordering::Relaxed);
+                    if n < 2 || n == 3 || n == 4 {
+                        return (StatusCode::BAD_GATEWAY, "transient").into_response();
+                    }
+                    let body = serde_json::json!({
+                        "choices": [{"message": {"role": "assistant", "content": "ok"}}],
+                        "usage": {"prompt_tokens": 10, "completion_tokens": 5}
+                    });
+                    (StatusCode::OK, axum::Json(body)).into_response()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("proxy-transient-502.sock");
+        let proxy = RunProxyHandle::start(
+            "run-transient-502".into(),
+            sock.clone(),
+            format!("http://{addr}"),
+            dir.path().join("trace-transient-502.jsonl"),
+            RunSettings::default(),
+            LoopLimits::default(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+        let payload = serde_json::json!({
+            "model": "test",
+            "stream": false,
+            "messages": [{"role":"user","content":"hi"}]
+        });
+        for _ in 0..5 {
+            let stream = UnixStream::connect(&sock).await.unwrap();
+            let io = TokioIo::new(stream);
+            let (mut sender, conn) = http1::handshake(io).await.unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = hyper::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&payload).unwrap(),
+                )))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            let _ = resp.into_body().collect().await.unwrap();
+        }
+
+        // Pattern: 502, 502, 200 (resets), 502, 502 -> 4 total errors, never 3 consecutive.
+        assert!(!proxy.stop.upstream_dead());
+        let sum = proxy.stop_and_summarize().await;
+        assert_eq!(sum.total_requests, 5);
+        assert_eq!(sum.upstream_errors, 4);
+        assert!(!sum.upstream_aborted);
     }
 }
