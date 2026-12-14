@@ -107,12 +107,11 @@ pub fn apply_run_settings(obj: &mut serde_json::Map<String, serde_json::Value>, 
         }
         let ban_tokens = m.normalized_ban_tokens();
         if !ban_tokens.is_empty() {
-            // llama-server clears CLI --logit-bias on every HTTP request and accepts
-            // `[token_id, false]` as `-inf` bias on `/v1/chat/completions`.
-            let entries: Vec<serde_json::Value> = ban_tokens
-                .into_iter()
-                .map(|id| json!([id, false]))
-                .collect();
+            // Use a finite bias (-100.0), not `false` (-inf): llama.cpp rejects -inf on EOG
+            // tokens whenever a grammar (including tool-calling grammars) is active.
+            let bias = ms_core::model_settings::BAN_TOKEN_LOGIT_BIAS;
+            let entries: Vec<serde_json::Value> =
+                ban_tokens.into_iter().map(|id| json!([id, bias])).collect();
             obj.insert("logit_bias".to_string(), serde_json::Value::Array(entries));
         }
     }
@@ -2002,7 +2001,8 @@ mod tests {
             ..Sampling::default()
         };
 
-        // Qwen4 bans <|endoftext|> (248044) via -inf logit_bias and strips client logit_bias.
+        // Qwen4 suppresses <|endoftext|> (248044) via finite -100.0 logit_bias (not `false` / -inf,
+        // which llama.cpp rejects under tool-calling grammars) and strips client logit_bias.
         let q4 = for_model(["Qwen/Qwen4-35B-A3B"]).unwrap();
         let q4_settings = RunSettings::resolved(Some(q4), &gguf, None, 11);
         let mut req = serde_json::json!({
@@ -2010,7 +2010,7 @@ mod tests {
             "logit_bias": {"1": 5.0},
         });
         apply_run_settings(req.as_object_mut().unwrap(), &q4_settings);
-        assert_eq!(req["logit_bias"], serde_json::json!([[248_044, false]]));
+        assert_eq!(req["logit_bias"], serde_json::json!([[248_044, -100.0]]));
 
         // Unsorted / duplicate ban_tokens are normalized (sorted & deduped) even when sampling is None.
         let mut custom = q4.clone();
@@ -2024,7 +2024,7 @@ mod tests {
         apply_run_settings(req.as_object_mut().unwrap(), &custom_settings);
         assert_eq!(
             req["logit_bias"],
-            serde_json::json!([[100, false], [248_044, false]])
+            serde_json::json!([[100, -100.0], [248_044, -100.0]])
         );
 
         // Non-Qwen4 models (empty ban_tokens) strip client logit_bias and do not inject one.
@@ -2128,7 +2128,7 @@ mod tests {
 
         let _ = proxy.stop_and_summarize().await;
         let seen = captured.lock().unwrap().clone().expect("upstream request");
-        assert_eq!(seen["logit_bias"], serde_json::json!([[248_044, false]]));
+        assert_eq!(seen["logit_bias"], serde_json::json!([[248_044, -100.0]]));
         assert_eq!(seen["seed"], serde_json::json!(42));
     }
 
