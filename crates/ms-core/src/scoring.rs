@@ -114,7 +114,7 @@ pub fn score_configs(
 
     let mut runs_by_cfg: HashMap<&str, Vec<&RunRecord>> = HashMap::new();
     for r in runs {
-        if r.status.is_finished() {
+        if r.status.is_scored() {
             runs_by_cfg.entry(r.config_id.as_str()).or_default().push(r);
         }
     }
@@ -705,5 +705,36 @@ mod tests {
             .find(|r| r.quantization == "Q4_K_M")
             .unwrap();
         assert!(q4.cliff_flag.as_deref().unwrap_or("").contains("ACC_CLIFF"));
+    }
+
+    #[test]
+    fn interrupted_and_cancelled_runs_do_not_affect_scores() {
+        let tasks = vec![
+            mk_task("A01", TaskLevel::L1),
+            mk_task("B01", TaskLevel::L2),
+            mk_task("B02", TaskLevel::L2),
+        ];
+        let configs = vec![mk_cfg("c1", "Q8_0", ConfigStatus::Completed)];
+        let mut cancelled_b01 = mk_run("c1", "B01", false, 0.0, 50.0, 0);
+        cancelled_b01.id = "c1-B01-cancelled".into();
+        cancelled_b01.status = RunStatus::Cancelled;
+        let mut interrupted_b02 = mk_run("c1", "B02", false, 0.0, 10.0, 0);
+        interrupted_b02.id = "c1-B02-interrupted".into();
+        interrupted_b02.status = RunStatus::Interrupted;
+        let runs = vec![
+            mk_run("c1", "A01", true, 50.0, 10.0, 400),
+            cancelled_b01,
+            mk_run("c1", "B01", true, 50.0, 20.0, 800),
+            interrupted_b02,
+        ];
+
+        let (_, qual, disq) = score_configs(&configs, &tasks, &runs, 0.95, SortMode::Accuracy);
+        assert!(disq.is_empty());
+        assert_eq!(qual.len(), 1);
+        let s = &qual[0];
+        // Cancelled B01 must not drag B01's retry down to 50%; Interrupted B02 is not attempted.
+        assert_eq!(s.l2_attempted, 1);
+        assert_eq!(s.l2_passed, 1);
+        assert!((s.attempted_weighted_pass_rate - 1.0).abs() < 1e-6);
     }
 }

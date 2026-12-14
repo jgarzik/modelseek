@@ -498,6 +498,12 @@ impl RunStatus {
                 | Self::Cancelled
         )
     }
+
+    /// Whether this run represents a real model attempt that counts toward scores, stage
+    /// gates, and task completion (excludes in-flight, `Interrupted`, and `Cancelled` runs).
+    pub fn is_scored(&self) -> bool {
+        self.is_finished() && !matches!(self, Self::Interrupted | Self::Cancelled)
+    }
 }
 
 impl FromStr for RunStatus {

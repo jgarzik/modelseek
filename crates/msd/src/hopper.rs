@@ -1263,9 +1263,7 @@ fn next_task_for_config(
                 r.config_id == cfg.id
                     && r.task_id == t.id
                     && r.repeat_idx == rep
-                    && r.status.is_finished()
-                    && r.status != RunStatus::Interrupted
-                    && r.status != RunStatus::Cancelled
+                    && r.status.is_scored()
             });
             if !done {
                 return Some(WorkUnit {
@@ -1304,7 +1302,7 @@ fn stage2_scores(
             .iter()
             .filter(|r| {
                 r.config_id == c.id
-                    && r.status.is_finished()
+                    && r.status.is_scored()
                     && task_w.contains_key(r.task_id.as_str())
             })
             .collect();
@@ -1364,8 +1362,7 @@ fn l3_screen_scores(
             .filter(|r| {
                 r.config_id == c.id
                     && r.repeat_idx == 0
-                    && r.status.is_finished()
-                    && !matches!(r.status, RunStatus::Interrupted | RunStatus::Cancelled)
+                    && r.status.is_scored()
                     && l3.contains(r.task_id.as_str())
             })
             .collect();
@@ -1819,11 +1816,7 @@ fn stale_limit_reruns(
                     tasks.iter().filter(|t| t.level == TaskLevel::L1).collect();
                 let mine: Vec<&RunRecord> = runs
                     .iter()
-                    .filter(|r| {
-                        r.config_id == c.id
-                            && r.status.is_finished()
-                            && !matches!(r.status, RunStatus::Interrupted | RunStatus::Cancelled)
-                    })
+                    .filter(|r| r.config_id == c.id && r.status.is_scored())
                     .filter(|r| level.get(r.task_id.as_str()) == Some(&TaskLevel::L1))
                     .collect();
                 let real_fails = mine
@@ -2336,7 +2329,7 @@ pub fn stale_settings_reruns(
             .iter()
             .filter(|r| {
                 r.config_id == c.id
-                    && r.status.is_finished()
+                    && r.status.is_scored()
                     && r.settings_stamp.as_deref() != Some(stamp.as_str())
                     && !r.settings_stamp.as_deref().is_some_and(|s| {
                         s.starts_with(ms_core::model_settings::CARD_V1)
@@ -2678,12 +2671,7 @@ async fn evaluate_stage_transitions(st: &Arc<DaemonState>, config_id: &str) -> R
 
     let cfg_runs: Vec<&RunRecord> = runs
         .iter()
-        .filter(|r| {
-            r.config_id == cfg_rec.id
-                && r.status.is_finished()
-                && r.status != RunStatus::Interrupted
-                && r.status != RunStatus::Cancelled
-        })
+        .filter(|r| r.config_id == cfg_rec.id && r.status.is_scored())
         .collect();
 
     let stage = active_stage(&cfg_rec);
@@ -6329,6 +6317,47 @@ mod tests {
         assert!(
             scores.iter().all(|(_, s)| (*s - 1.0).abs() < 1e-9),
             "{scores:?}"
+        );
+    }
+
+    #[test]
+    fn stage2_scores_ignores_interrupted_and_cancelled_runs() {
+        let tasks = suite(true);
+        let cfgs = vec![mk_cfg(
+            "a",
+            "a1",
+            HardwareTarget::GpuNvidia,
+            2,
+            ConfigStatus::PassedL1,
+            100,
+        )];
+        // A01 + B00..B02 passed; B03 interrupted (server died) -> not done with L2 yet.
+        let mut b03_int = mk_run("a", "B03", false);
+        b03_int.id = "a-B03-int".into();
+        b03_int.status = RunStatus::Interrupted;
+        let mut b02_can = mk_run("a", "B02", false);
+        b02_can.id = "a-B02-can".into();
+        b02_can.status = RunStatus::Cancelled;
+        let mut runs = vec![
+            mk_run("a", "A01", true),
+            mk_run("a", "B00", true),
+            mk_run("a", "B01", true),
+            b02_can,
+            mk_run("a", "B02", true),
+            b03_int,
+        ];
+        assert!(
+            stage2_scores(&cfgs, &tasks, &runs).is_empty(),
+            "interrupted L2 run must not count as completing Stage 2"
+        );
+
+        // Once B03 is retried and passes, earlier Interrupted/Cancelled runs must not lower score.
+        runs.push(mk_run("a", "B03", true));
+        let scores = stage2_scores(&cfgs, &tasks, &runs);
+        assert_eq!(scores.len(), 1);
+        assert!(
+            (scores[0].1 - 1.0).abs() < 1e-9,
+            "interrupted/cancelled run lowered stage-2 score: {scores:?}"
         );
     }
 
