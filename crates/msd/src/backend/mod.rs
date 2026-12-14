@@ -196,6 +196,32 @@ impl RunningInference {
         }
     }
 
+    /// Verify that the warm inference container is still running and responds 2xx on `/health`.
+    /// Returns `Err(reason)` if the container exited/OOM-killed, disappeared, or `/health` fails.
+    pub async fn check_health(&self, docker: &DockerCtl) -> std::result::Result<(), String> {
+        match docker
+            .raw()
+            .inspect_container(&self.container_id, None)
+            .await
+        {
+            Ok(info) => {
+                if let Some(state) = info.state
+                    && state.running == Some(false)
+                {
+                    let code = state.exit_code.unwrap_or(-1);
+                    let oom = state.oom_killed.unwrap_or(false);
+                    return Err(format!(
+                        "inference container exited (exit_code={code}, oom_killed={oom})"
+                    ));
+                }
+            }
+            Err(e) => {
+                return Err(format!("inspect inference container failed: {e}"));
+            }
+        }
+        probe_endpoint_health(&self.endpoint, Duration::from_secs(5)).await
+    }
+
     pub async fn stop(mut self, docker: &DockerCtl, compress_log: bool) {
         self.attach_run_log(None);
         docker
@@ -211,5 +237,90 @@ impl RunningInference {
             let p = self.log_path.clone();
             let _ = tokio::task::spawn_blocking(move || compress_file_zst(&p)).await;
         }
+    }
+}
+
+/// Probe `GET {endpoint}/health` with a short timeout; succeeds iff the server answers 2xx.
+pub async fn probe_endpoint_health(
+    endpoint: &str,
+    timeout: Duration,
+) -> std::result::Result<(), String> {
+    let client = reqwest::Client::builder()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| format!("http client: {e}"))?;
+    let url = format!("{}/health", endpoint.trim_end_matches('/'));
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| format!("GET /health failed: {e}"))?;
+    if resp.status().is_success() {
+        Ok(())
+    } else {
+        Err(format!(
+            "GET /health returned HTTP {}",
+            resp.status().as_u16()
+        ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::Router;
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use tokio::net::TcpListener;
+
+    #[tokio::test]
+    async fn probe_endpoint_health_detects_healthy_unhealthy_and_dead_server() {
+        let healthy = Arc::new(AtomicBool::new(true));
+        let h_bg = healthy.clone();
+        let app = Router::new().route(
+            "/health",
+            get(move || {
+                let h = h_bg.clone();
+                async move {
+                    if h.load(Ordering::Relaxed) {
+                        StatusCode::OK
+                    } else {
+                        StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let base = format!("http://{addr}");
+        assert!(
+            probe_endpoint_health(&base, Duration::from_secs(2))
+                .await
+                .is_ok()
+        );
+
+        healthy.store(false, Ordering::Relaxed);
+        let err = probe_endpoint_health(&base, Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(err.contains("503"), "expected 503 reason, got: {err}");
+
+        server.abort();
+        // Also test a guaranteed-closed port (dead container).
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let err = probe_endpoint_health(&format!("http://{dead_addr}"), Duration::from_secs(2))
+            .await
+            .unwrap_err();
+        assert!(
+            err.contains("GET /health failed"),
+            "expected connection error, got: {err}"
+        );
     }
 }

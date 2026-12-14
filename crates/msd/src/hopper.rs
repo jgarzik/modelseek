@@ -2896,6 +2896,7 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
     let mut warm_stage: Option<u32> = None;
     let mut last_artifact_id: Option<String> = None;
     let mut consecutive_run_errors: u32 = 0;
+    let mut consecutive_upstream_crashes: HashMap<String, u32> = HashMap::new();
 
     loop {
         if st.shutting_down.load(Ordering::Relaxed) {
@@ -3061,11 +3062,22 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
         }
         st.schedule_notify.notify_waiters();
 
-        // Switch inference container if needed
-        let need_start = warm_inf
+        // Switch inference container if needed, or restart if the warm container died/hung.
+        let mut need_start = warm_inf
             .as_ref()
             .map(|i| i.config_id != cfg_rec.id)
             .unwrap_or(true);
+        if !need_start
+            && let Some(ref inf) = warm_inf
+            && let Err(why) = inf.check_health(&docker).await
+        {
+            warn!(
+                config_id = %inf.config_id,
+                reason = %why,
+                "warm inference container is unhealthy; restarting before next run"
+            );
+            need_start = true;
+        }
         if need_start {
             if let Some(prev) = warm_inf.take() {
                 st.set_phase(ActivePhase::TearingDown {
@@ -3232,11 +3244,19 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
             break;
         }
         let mut backoff = Duration::ZERO;
+        let mut upstream_died_reason: Option<String> = None;
         if let Some(ref inf) = warm_inf {
             match execute_single_run(&st, &docker, inf, &cfg_rec, &task_rec, next_wu.repeat_idx)
                 .await
             {
-                Ok(()) => consecutive_run_errors = 0,
+                Ok(RunExecutionOutcome::Finished) => {
+                    consecutive_run_errors = 0;
+                    consecutive_upstream_crashes.remove(&cfg_rec.id);
+                }
+                Ok(RunExecutionOutcome::UpstreamDied(reason)) => {
+                    consecutive_run_errors = 0;
+                    upstream_died_reason = Some(reason);
+                }
                 Err(e) => {
                     consecutive_run_errors = consecutive_run_errors.saturating_add(1);
                     backoff = run_error_backoff(consecutive_run_errors);
@@ -3248,6 +3268,64 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
                         retry_in_secs = backoff.as_secs(),
                         "run execution error"
                     );
+                }
+            }
+        }
+
+        if let Some(reason) = upstream_died_reason {
+            // The inference container died mid-run: tear it down immediately so it is never
+            // reused, and either retry on a fresh container or fail the config after repeated
+            // crashes (e.g. deterministic OOM).
+            warm_stage = None;
+            if let Some(inf) = warm_inf.take() {
+                st.set_phase(ActivePhase::TearingDown {
+                    config_id: inf.config_id.clone(),
+                    device: inf.device,
+                });
+                inf.stop(&docker, false).await;
+            }
+            match record_upstream_crash(&mut consecutive_upstream_crashes, &cfg_rec.id) {
+                UpstreamCrashAction::Retry {
+                    attempt,
+                    backoff: b,
+                } => {
+                    backoff = b;
+                    warn!(
+                        config_id = %cfg_rec.id,
+                        task_id = %task_rec.id,
+                        attempt,
+                        max_attempts = MAX_CONSECUTIVE_UPSTREAM_CRASHES,
+                        retry_in_secs = backoff.as_secs(),
+                        reason = %reason,
+                        "inference crashed mid-run; restarting container to retry task"
+                    );
+                }
+                UpstreamCrashAction::MarkError { attempts } => {
+                    let msg =
+                        format!("inference server crashed {attempts} times in a row ({reason})");
+                    error!(
+                        config_id = %cfg_rec.id,
+                        task_id = %task_rec.id,
+                        attempts,
+                        reason = %reason,
+                        "marking config Error after repeated mid-run inference crashes"
+                    );
+                    let marked = st
+                        .db
+                        .fail_config_if_running(cfg_rec.id.clone(), msg.clone())
+                        .await
+                        .unwrap_or(false);
+                    if marked {
+                        st.emit_event(DaemonEvent::ConfigTransition {
+                            ts_ms: Utc::now().timestamp_millis(),
+                            config_id: cfg_rec.id.clone(),
+                            status: ConfigStatus::Error,
+                            reason: Some(msg),
+                        });
+                        update_parent_model_completion(&st, &cfg_rec.model_id).await;
+                        *st.active_artifact_id.write().await = None;
+                        let _ = artifacts::reap_unreferenced_models(&st, None).await;
+                    }
                 }
             }
         }
@@ -3550,6 +3628,60 @@ pub fn config_model_settings(
     ms_core::model_settings::for_model([model_id, artifact_repo]).cloned()
 }
 
+/// Consecutive mid-run inference crashes on the same config before marking it `Error`
+/// instead of restarting indefinitely (e.g. a config that deterministically OOMs).
+const MAX_CONSECUTIVE_UPSTREAM_CRASHES: u32 = 3;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RunExecutionOutcome {
+    /// Run finished normally (scored model attempt, or cancelled/shutting down).
+    Finished,
+    /// Inference server died/became unreachable mid-run; run was recorded as
+    /// `RunStatus::Interrupted` (not scored) and `warm_inf` must be torn down.
+    UpstreamDied(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum UpstreamCrashAction {
+    /// Tear down the dead container, back off, and retry on a fresh container.
+    Retry { attempt: u32, backoff: Duration },
+    /// Too many consecutive crashes on this config: mark it `ConfigStatus::Error`.
+    MarkError { attempts: u32 },
+}
+
+fn record_upstream_crash(
+    crashes: &mut HashMap<String, u32>,
+    config_id: &str,
+) -> UpstreamCrashAction {
+    let count = crashes.entry(config_id.to_string()).or_insert(0);
+    *count = count.saturating_add(1);
+    let attempts = *count;
+    if attempts >= MAX_CONSECUTIVE_UPSTREAM_CRASHES {
+        crashes.remove(config_id);
+        UpstreamCrashAction::MarkError { attempts }
+    } else {
+        UpstreamCrashAction::Retry {
+            attempt: attempts,
+            backoff: run_error_backoff(attempts),
+        }
+    }
+}
+
+/// Decide whether a run must be treated as a dead-upstream harness interruption rather
+/// than a scored model attempt.
+fn is_upstream_failure(
+    sand_status: RunStatus,
+    proxy_sum: &crate::proxy::ProxySummary,
+    upstream_healthy: bool,
+) -> bool {
+    if sand_status == RunStatus::Cancelled {
+        return false;
+    }
+    proxy_sum.upstream_aborted
+        || (proxy_sum.upstream_errors > 0 && !upstream_healthy)
+        || (!upstream_healthy && proxy_sum.total_requests == 0)
+}
+
 async fn execute_single_run(
     st: &Arc<DaemonState>,
     docker: &DockerCtl,
@@ -3557,7 +3689,7 @@ async fn execute_single_run(
     cfg_rec: &ConfigRecord,
     task_rec: &TaskRecord,
     repeat_idx: u32,
-) -> Result<()> {
+) -> Result<RunExecutionOutcome> {
     // Checked before a run record exists, so a bad fixture never leaves a `running` row behind.
     let loaded = load_active_fixture(task_rec)?;
     let run_id = format!(
@@ -3850,32 +3982,51 @@ async fn execute_single_run(
         }
     };
 
-    // Independent Evaluation (skip if daemon is shutting down or run was cancelled)
-    let eval_outcome =
-        if sand_status == RunStatus::Cancelled || st.shutting_down.load(Ordering::Relaxed) {
-            None
-        } else {
-            st.set_phase(ActivePhase::Evaluating {
-                run_id: run_id.clone(),
-                config_id: cfg_rec.id.clone(),
-                task_id: task_rec.id.clone(),
-                elapsed_s: 0.0,
-            });
-            run_evaluator(
-                docker,
-                &st.cfg,
-                &run_id,
-                &loaded.dir,
-                &st.cfg.work_dir(),
-                Some(&patch_diff),
-                loaded.meta.sandbox_image.as_deref(),
-                Some(&run_dir.join("eval.log")),
-                Some(log_writer.clone()),
-                300,
-            )
-            .await
-            .ok()
-        };
+    // If the proxy saw HTTP 502s (or zero requests reached the model), check whether the
+    // inference container died so we never score a dead-server failure against the model.
+    let should_probe_health = sand_status != RunStatus::Cancelled
+        && (proxy_sum.upstream_aborted
+            || proxy_sum.upstream_errors > 0
+            || proxy_sum.total_requests == 0);
+    let health_res = if should_probe_health {
+        inf.check_health(docker).await
+    } else {
+        Ok(())
+    };
+    let upstream_failed = is_upstream_failure(sand_status, &proxy_sum, health_res.is_ok());
+    let sand_status = if upstream_failed {
+        RunStatus::Interrupted
+    } else {
+        sand_status
+    };
+
+    // Independent Evaluation (skip if daemon is shutting down, cancelled, or upstream died)
+    let eval_outcome = if matches!(sand_status, RunStatus::Cancelled | RunStatus::Interrupted)
+        || st.shutting_down.load(Ordering::Relaxed)
+    {
+        None
+    } else {
+        st.set_phase(ActivePhase::Evaluating {
+            run_id: run_id.clone(),
+            config_id: cfg_rec.id.clone(),
+            task_id: task_rec.id.clone(),
+            elapsed_s: 0.0,
+        });
+        run_evaluator(
+            docker,
+            &st.cfg,
+            &run_id,
+            &loaded.dir,
+            &st.cfg.work_dir(),
+            Some(&patch_diff),
+            loaded.meta.sandbox_image.as_deref(),
+            Some(&run_dir.join("eval.log")),
+            Some(log_writer.clone()),
+            300,
+        )
+        .await
+        .ok()
+    };
 
     inf.attach_run_log(None);
     let inf_log_end = inf.current_log_offset();
@@ -3907,7 +4058,11 @@ async fn execute_single_run(
     run_rec.energy_wh = telem.energy_wh;
     run_rec.unrelated_files = Some(unrelated_files);
     run_rec.inf_log_end_offset = Some(inf_log_end);
-    run_rec.passed = Some(passed);
+    run_rec.passed = if sand_status.is_scored() {
+        Some(passed)
+    } else {
+        None
+    };
 
     if let Some(ref ev) = eval_outcome {
         log_writer.append(
@@ -3927,8 +4082,36 @@ async fn execute_single_run(
         }
     }
 
+    let upstream_died_reason = if upstream_failed {
+        let reason = health_res.err().unwrap_or_else(|| {
+            format!(
+                "upstream aborted after {} HTTP 502 errors",
+                proxy_sum.upstream_errors
+            )
+        });
+        log_writer.append(
+            LogStream::Msd,
+            format!(
+                "[msd] inference server died mid-run ({reason}, upstream_errors={}); \
+                 marking run interrupted for retry (not scored)",
+                proxy_sum.upstream_errors
+            ),
+        );
+        Some(reason)
+    } else {
+        None
+    };
+
     st.db.upsert_run(run_rec).await?;
-    let outcome_label = if passed { "PASS" } else { "FAIL" };
+    let outcome_label = if upstream_died_reason.is_some() {
+        "INTERRUPTED: upstream died"
+    } else if sand_status == RunStatus::Cancelled {
+        "CANCELLED"
+    } else if passed {
+        "PASS"
+    } else {
+        "FAIL"
+    };
     log_writer.finish(&format!("{} ({outcome_label})", sand_status.as_str()));
 
     st.emit_event(DaemonEvent::RunFinished {
@@ -3940,15 +4123,27 @@ async fn execute_single_run(
         passed,
         wall_secs,
     });
-    info!(
-        run_id = %run_id,
-        config_id = %cfg_rec.id,
-        task_id = %task_rec.id,
-        passed,
-        wall_secs = format!("{wall_secs:.1}"),
-        decode_tok_s = format!("{:.1}", proxy_sum.decode_tok_s.unwrap_or(0.0)),
-        "completed qualification run"
-    );
+    if let Some(ref reason) = upstream_died_reason {
+        warn!(
+            run_id = %run_id,
+            config_id = %cfg_rec.id,
+            task_id = %task_rec.id,
+            upstream_errors = proxy_sum.upstream_errors,
+            wall_secs = format!("{wall_secs:.1}"),
+            reason = %reason,
+            "inference server died mid-run; run marked interrupted (not scored)"
+        );
+    } else {
+        info!(
+            run_id = %run_id,
+            config_id = %cfg_rec.id,
+            task_id = %task_rec.id,
+            passed,
+            wall_secs = format!("{wall_secs:.1}"),
+            decode_tok_s = format!("{:.1}", proxy_sum.decode_tok_s.unwrap_or(0.0)),
+            "completed qualification run"
+        );
+    }
 
     // Background zstd compression of finished run logs
     let db_zst = st.db.clone();
@@ -3960,7 +4155,10 @@ async fn execute_single_run(
         }
     });
 
-    Ok(())
+    match upstream_died_reason {
+        Some(reason) => Ok(RunExecutionOutcome::UpstreamDied(reason)),
+        None => Ok(RunExecutionOutcome::Finished),
+    }
 }
 
 fn canonical_model_id(spec: &str) -> String {
@@ -6361,6 +6559,106 @@ mod tests {
             (scores[0].1 - 1.0).abs() < 1e-9,
             "interrupted/cancelled run lowered stage-2 score: {scores:?}"
         );
+    }
+
+    #[test]
+    fn upstream_failure_classification_covers_aborted_unhealthy_and_cancelled() {
+        use crate::proxy::ProxySummary;
+
+        // 1. Proxy aborted due to consecutive 502s -> always upstream failure.
+        let aborted = ProxySummary {
+            total_requests: 5,
+            upstream_errors: 3,
+            upstream_aborted: true,
+            ..Default::default()
+        };
+        assert!(is_upstream_failure(RunStatus::Interrupted, &aborted, false));
+        assert!(is_upstream_failure(RunStatus::Completed, &aborted, true));
+
+        // 2. Agent gave up after 1-2 502s (below fast-abort cap) and container is dead -> failure.
+        let partial_502 = ProxySummary {
+            total_requests: 4,
+            upstream_errors: 1,
+            upstream_aborted: false,
+            ..Default::default()
+        };
+        assert!(is_upstream_failure(
+            RunStatus::Completed,
+            &partial_502,
+            false
+        ));
+        // Same 1 transient 502, but container is healthy -> real scored run.
+        assert!(!is_upstream_failure(
+            RunStatus::Completed,
+            &partial_502,
+            true
+        ));
+
+        // 3. Zero LLM requests reached the server and container is dead -> failure.
+        let zero_req = ProxySummary::default();
+        assert!(is_upstream_failure(RunStatus::Completed, &zero_req, false));
+        assert!(!is_upstream_failure(RunStatus::Completed, &zero_req, true));
+
+        // 4. Normal healthy run -> never flagged.
+        let normal = ProxySummary {
+            total_requests: 10,
+            ..Default::default()
+        };
+        assert!(!is_upstream_failure(RunStatus::Completed, &normal, true));
+        // Even if server died later during eval after 0 upstream errors, run stays scored.
+        assert!(!is_upstream_failure(RunStatus::Completed, &normal, false));
+
+        // 5. Explicit user cancellation always stays Cancelled.
+        assert!(!is_upstream_failure(RunStatus::Cancelled, &aborted, false));
+    }
+
+    #[test]
+    fn upstream_crash_counter_retries_then_marks_error() {
+        let mut crashes = HashMap::new();
+        assert!(matches!(
+            record_upstream_crash(&mut crashes, "cfg-a"),
+            UpstreamCrashAction::Retry { attempt: 1, .. }
+        ));
+        assert!(matches!(
+            record_upstream_crash(&mut crashes, "cfg-a"),
+            UpstreamCrashAction::Retry { attempt: 2, .. }
+        ));
+        assert_eq!(
+            record_upstream_crash(&mut crashes, "cfg-a"),
+            UpstreamCrashAction::MarkError { attempts: 3 }
+        );
+        // Counter cleared after marking Error so a later manual reopen gets a fresh budget.
+        assert!(!crashes.contains_key("cfg-a"));
+    }
+
+    #[test]
+    fn interrupted_dead_upstream_run_retries_same_task_without_pruning() {
+        let tasks = suite(true);
+        let cfg = mk_cfg(
+            "cfg-q4",
+            "art-q4",
+            HardwareTarget::GpuNvidia,
+            2,
+            ConfigStatus::PassedL1,
+            100,
+        );
+        let mut b02_dead = mk_run("cfg-q4", "B02", false);
+        b02_dead.id = "cfg-q4-B02-dead".into();
+        b02_dead.status = RunStatus::Interrupted;
+        b02_dead.passed = None;
+        let runs = vec![
+            mk_run("cfg-q4", "A01", true),
+            mk_run("cfg-q4", "B00", true),
+            mk_run("cfg-q4", "B01", true),
+            b02_dead,
+        ];
+
+        // Scheduler must pick B02 again to retry it on a fresh container.
+        let next = next_task_for_config(&cfg, &tasks, &runs, 1).unwrap();
+        assert_eq!(next.task_id, "B02");
+        assert_eq!(next.repeat_idx, 0);
+        // Stage-2 gate must not treat the config as having finished Stage 2.
+        assert!(stage2_scores(&[cfg], &tasks, &runs).is_empty());
     }
 
     #[test]
