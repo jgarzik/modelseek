@@ -25,7 +25,7 @@ chat_template_kwargs = { preserve_thinking = true }
 [[model]]
 match = ["Qwen/Qwen4-35B-A3B", "unsloth/Qwen4-35B-A3B-GGUF", "AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF"]
 source = "https://huggingface.co/Qwen/Qwen4-35B-A3B"
-note = "GGUF = card thinking preset; card min_p 0; preserve_thinking and reasoning_effort high are template defaults. The Uncensored fork's chat preset (temp 0.35, 1024 tokens) is not for agentic use. Ban <|endoftext|> (248044) via -inf logit_bias: Qwen4's generation_config/GGUF marks both <|im_end|> (248046) and <|endoftext|> (248044) as EOG, causing premature mid-reasoning stops on long turns while <|im_end|> remains the real turn stop token"
+note = "GGUF = card thinking preset; card min_p 0; preserve_thinking and reasoning_effort high are template defaults. The Uncensored fork's chat preset (temp 0.35, 1024 tokens) is not for agentic use. Suppress <|endoftext|> (248044) via -100.0 logit_bias: Qwen4's generation_config/GGUF marks both <|im_end|> (248046) and <|endoftext|> (248044) as EOG, causing premature mid-reasoning stops on long turns while <|im_end|> remains the real turn stop token (must be finite because llama.cpp rejects -inf on EOG tokens under tool-calling grammars)"
 min_p = 0.0
 ban_tokens = [248044]
 

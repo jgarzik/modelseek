@@ -18,6 +18,15 @@ use std::sync::OnceLock;
 
 const TABLE: &str = include_str!("../model-settings.toml");
 
+/// Finite logit bias applied to tokens listed in [`ModelSettings::ban_tokens`].
+///
+/// `llama.cpp` (`common/sampling.cpp`) rejects `-INFINITY` (`false` in JSON / `-inf` on CLI) on
+/// any EOG token whenever a grammar is active (including `/v1/chat/completions` tool-calling
+/// grammars), failing with HTTP 400 `"EOG tokens cannot be banned when a grammar is set"`.
+/// `-100.0` is finite, matches the OpenAI `[-100, 100]` `logit_bias` convention, and pushes the
+/// banned token's probability below float32 underflow (`exp(-100) ≈ 3.7e-44`).
+pub const BAN_TOKEN_LOGIT_BIAS: f32 = -100.0;
+
 /// One model's card overrides, as listed in `model-settings.toml` (unset: the GGUF default).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -40,8 +49,9 @@ pub struct ModelSettings {
     /// Passed to the chat template (e.g. enable_thinking, preserve_thinking, reasoning_effort).
     #[serde(default)]
     pub chat_template_kwargs: Map<String, Value>,
-    /// Token IDs banned via `-inf` logit bias on every request (e.g. a spurious EOG token such
-    /// as Qwen4's `<|endoftext|>` 248044, while preserving the real chat stop token `<|im_end|>`).
+    /// Token IDs suppressed via [`BAN_TOKEN_LOGIT_BIAS`] (`-100.0`) on every request (e.g. a
+    /// spurious EOG token such as Qwen4's `<|endoftext|>` 248044, while preserving the real chat
+    /// stop token `<|im_end|>`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ban_tokens: Vec<u32>,
 }
@@ -162,7 +172,7 @@ impl ModelSettings {
         }
     }
 
-    /// Sorted, deduplicated token IDs banned via `-inf` logit bias.
+    /// Sorted, deduplicated token IDs suppressed via [`BAN_TOKEN_LOGIT_BIAS`].
     pub fn normalized_ban_tokens(&self) -> Vec<u32> {
         let mut ids = self.ban_tokens.clone();
         ids.sort_unstable();
@@ -524,5 +534,14 @@ mod tests {
             RunSettings::resolved(Some(&b), &gguf, None, 2).stamp()
         );
         assert_eq!(stamp_of(Some(&a)), stamp_of(Some(&b)));
+    }
+
+    #[test]
+    fn ban_token_logit_bias_is_finite_for_grammar_compatibility() {
+        // Reproduces llama.cpp HTTP 400 ("EOG tokens cannot be banned when a grammar is set"):
+        // llama.cpp rejects `-INFINITY` (`false` / `-inf`) on EOG tokens whenever tool-calling
+        // grammars are active, so the ban bias must be a finite negative float (`-100.0`).
+        assert!(BAN_TOKEN_LOGIT_BIAS.is_finite());
+        assert_eq!(BAN_TOKEN_LOGIT_BIAS, -100.0);
     }
 }
