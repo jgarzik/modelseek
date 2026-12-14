@@ -3276,15 +3276,17 @@ pub async fn run_serial_worker(st: Arc<DaemonState>) {
             // The inference container died mid-run: tear it down immediately so it is never
             // reused, and either retry on a fresh container or fail the config after repeated
             // crashes (e.g. deterministic OOM).
+            let action = record_upstream_crash(&mut consecutive_upstream_crashes, &cfg_rec.id);
+            let compress_log = matches!(action, UpstreamCrashAction::MarkError { .. });
             warm_stage = None;
             if let Some(inf) = warm_inf.take() {
                 st.set_phase(ActivePhase::TearingDown {
                     config_id: inf.config_id.clone(),
                     device: inf.device,
                 });
-                inf.stop(&docker, false).await;
+                inf.stop(&docker, compress_log).await;
             }
-            match record_upstream_crash(&mut consecutive_upstream_crashes, &cfg_rec.id) {
+            match action {
                 UpstreamCrashAction::Retry {
                     attempt,
                     backoff: b,

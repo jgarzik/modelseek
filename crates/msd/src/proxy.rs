@@ -1413,9 +1413,9 @@ async fn record_turn(
                 && !st.loop_aborted.load(Ordering::Relaxed)
                 && !st.turn_limited.load(Ordering::Relaxed)
             {
-                st.upstream_aborted.store(true, Ordering::Relaxed);
+                let first = !st.upstream_aborted.swap(true, Ordering::Relaxed);
                 st.loop_abort_notify.notify_waiters();
-                upstream_abort_triggered = true;
+                upstream_abort_triggered = first;
             }
         } else {
             acc.consecutive_upstream_errors = 0;
