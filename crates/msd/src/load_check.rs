@@ -298,6 +298,6 @@ mod tests {
             7,
         );
         let q4_body = tool_smoke_request(&q4);
-        assert_eq!(q4_body["logit_bias"], json!([[248_044, false]]));
+        assert_eq!(q4_body["logit_bias"], json!([[248_044, -100.0]]));
     }
 }
