@@ -50,9 +50,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - uses: rustsec/audit-check@v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+      - uses: taiki-e/install-action@cargo-audit
+
+      - name: Audit Cargo.lock for known vulnerabilities
+        run: cargo audit
 
   docker-e2e-and-suites:
     name: Docker Sandbox E2E & Built-in Suite Validation
