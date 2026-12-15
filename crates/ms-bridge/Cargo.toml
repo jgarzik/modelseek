@@ -1,7 +1,12 @@
 [package]
 name = "ms-bridge"
+description = "Minimal TCP-to-Unix-domain-socket relay for ModelSeek offline agent sandboxes"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]

@@ -1,8 +1,13 @@
 [package]
 name = "msc"
+description = "CLI client for managing and inspecting ModelSeek LLM qualification campaigns"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+categories.workspace = true
 
 [dependencies]
 anyhow.workspace = true
