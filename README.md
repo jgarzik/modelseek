@@ -1,6 +1,7 @@
 # ModelSeek
 
 [![CI](https://github.com/jgarzik/modelseek/actions/workflows/ci.yml/badge.svg)](https://github.com/jgarzik/modelseek/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/jgarzik/modelseek)](https://github.com/jgarzik/modelseek/releases)
 [![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![Rust](https://img.shields.io/badge/rust-edition%202024-orange.svg)](Cargo.toml)
 
@@ -43,7 +44,8 @@ RANK  PARETO  CONFIG                                 CTX   L1   L2     L3   W-SC
   1. **Inference Container**: `llama-server` (`cpu`, `gpu:nvidia` CUDA, or `gpu:intel` Vulkan) with read-only weight mounts and `--read-only` rootfs.
   2. **Agent Sandbox Container**: ephemeral `--network none --read-only` container running OpenCode against a clean repo copy; its only egress is a Unix socket bridged by `ms-bridge` to `msd`'s OpenAI telemetry proxy.
   3. **Independent Evaluator Container**: fresh base repo + candidate `git diff` + read-only `/hidden` test suite. The agent can never see or tamper with grading tests.
-- **Fail-fast live hopper & hands-off disk hygiene**: Add models mid-campaign (`msc add`); broken configs fail fast in minutes during L1; downloads support resumable HTTP `Range` retries; unreferenced multi-gigabyte GGUFs are deleted automatically on completion (pinning only the `#1` champion); finished run logs compress cleanly with `zstd`.
+- **Fail-fast live hopper & budget-bounded cache**: Add models mid-campaign (`msc add`); broken configs fail fast in minutes during L1; downloads support resumable SHA-256 verified HTTP `Range` retries; completed GGUFs stay cached within your storage budget (pinning the `#1` champion, finalists, and Pareto frontier) and evict incrementally by priority/LRU; weights stay frozen until you run `msc update`; finished run logs compress cleanly with `zstd`.
+- **Reproducible sampling & harness integrity**: Resolves recommended sampling parameters from model cards (`model-settings.toml`), Hugging Face `generation_config.json`, and GGUF defaults (including `ban_tokens` logit bias where needed), probes every loaded server's served context and tool-call parsing before scoring, detects tool-call cycles and read-only shell loops, and health-checks warm inference containers so dead-server `502`s retry cleanly instead of counting as model failures.
 - **Instant offline & live queries**: `status`, `leaderboard`, `runs`, `inspect`, `logs`, and `report quant-cliff` work in milliseconds both mid-run (over Unix socket/SSE) and offline (directly from SQLite WAL) without spawning the daemon.
 
 ---
@@ -66,7 +68,7 @@ git clone https://github.com/jgarzik/modelseek.git
 cd modelseek
 
 # Build msd (daemon), msc (CLI), and ms-bridge
-cargo build --release --workspace
+cargo build --release --workspace --locked
 
 # Build the offline agent sandbox & evaluator image (pinned OpenCode + Rust/C/asm/Python)
 docker build -f docker/sandbox.Dockerfile -t modelseek/sandbox-dev:v1 .
@@ -133,6 +135,12 @@ msc logs --active -f
 # it is queued like other work. Or re-run every run that did not pass at a level.
 msc rerun Uncensored C05
 msc rerun --level L3 --model Qwen/Qwen3.6-35B-A3B --dry-run
+
+# Check Hugging Face for newer weights or newly published quants (like `cargo update`;
+# model weights stay frozen until you explicitly run `msc update`)
+msc update --dry-run
+msc update
+msc update Uncensored --new-quants
 
 # Export leaderboard as Markdown, JSON, or CSV (add --ids to show config IDs)
 msc leaderboard --sort productivity --format md
@@ -247,10 +255,10 @@ For the full system specification, database schema, and scoring formulas, see [d
 ```bash
 # Formatting + strict lints (CI enforced)
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # Unit tests + Docker mock-LLM sandbox/evaluator E2E test
-cargo test --workspace
+cargo test --workspace --locked
 
 # Offline validation of all built-in L1/L2/L3 fixtures
 ./target/release/msc suite validate
@@ -262,7 +270,7 @@ Contributions, new L2/L3 benchmark fixtures, and Phase 2 backend adapters (`Back
 
 ## Roadmap
 
-- **Phase 1 (Implemented)**: `msd` / `msc` / `ms-bridge`, `LlamaCppAdapter` (`cpu`, `gpu:nvidia` CUDA + hybrid `--fit on`, `gpu:intel` Vulkan), `--quant best` auto-selection, resumable HF downloads & auto-GC, built-in L1 (`A01–A08`), L2 (`B01–B12`) and L3 (`suites/l3-systems`) suites, drained restarts, telemetry proxy with loop guards, Pareto leaderboard & quant-cliff reports.
+- **Phase 1 (Implemented)**: `msd` / `msc` / `ms-bridge`, `LlamaCppAdapter` (`cpu`, `gpu:nvidia` CUDA + hybrid `--fit on`, `gpu:intel` Vulkan), accuracy-first `--quant best` at full native context (`1M+`), speed-normalized run clock, resumable SHA-256 verified HF downloads & budget-bounded LRU cache, explicit `msc update` & `msc rerun`, `msc winner` & `msc export` Dockerfiles, model-card sampling & `ban_tokens`, built-in L1 (`A01–A08`), L2 (`B01–B12`) and L3 (`C01–C10`) suites with immutable snapshots, drained restarts & auto-switching to updated binaries, telemetry proxy with loop/cycle guards & prompt-cache tracking, pre-scoring load checks & warm container health checks, Pareto leaderboard & quant-cliff reports.
 - **Phase 2a**: `OpenVinoAdapter` for `npu:intel` (`/dev/accel/accel0`) and OpenVINO iGPU with persistent NPU compile caching.
 - **Phase 2b**: `VllmAdapter` (`FP8` / `NVFP4` / `AWQ` / `GPTQ` / safetensors) and `OllamaAdapter`.
 - **Phase 3**: Concurrent workstation load testing (background compilation alongside NPU/GPU inference) and multi-device `SlotScheduler` parallelism.
