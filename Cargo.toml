@@ -8,9 +8,13 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.1"
+version = "0.6.0"
 edition = "2024"
 license = "MIT"
+repository = "https://github.com/jgarzik/modelseek"
+readme = "README.md"
+keywords = ["llm", "benchmark", "evaluation", "coding-agent", "llama-cpp"]
+categories = ["command-line-utilities", "development-tools::testing"]
 
 [workspace.dependencies]
 anyhow = "1"
@@ -29,7 +33,7 @@ hyper-util = { version = "0.1", features = ["tokio", "client-legacy", "http1", "
 nix = { version = "0.29", features = ["fs", "process", "signal", "user"] }
 nvml-wrapper = "0.10"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"] }
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
