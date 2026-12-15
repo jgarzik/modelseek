@@ -3916,12 +3916,15 @@ async fn execute_single_run(
         );
         lw_cb.append(LogStream::Proxy, msg);
         let next_turn = tn.seq_idx + 1;
-        if let Ok(mut g) = last_turn_cb.lock() {
+        let (eff_turn, eff_tps) = if let Ok(mut g) = last_turn_cb.lock() {
             g.0 = g.0.max(next_turn);
             if tn.decode_tok_s.is_some() {
                 g.1 = tn.decode_tok_s;
             }
-        }
+            *g
+        } else {
+            (next_turn, tn.decode_tok_s)
+        };
         st_cb.update_live_phase(build_running_phase(
             &rid_cb,
             &cid_cb,
@@ -3932,8 +3935,8 @@ async fn execute_single_run(
             timeout_cb,
             wall_t0.elapsed().as_secs_f64(),
             clock_cb.charged_secs(),
-            next_turn,
-            tn.decode_tok_s,
+            eff_turn,
+            eff_tps,
             None,
         ));
         st_cb.emit_event(DaemonEvent::TurnCompleted {
