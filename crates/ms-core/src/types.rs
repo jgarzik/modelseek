@@ -665,6 +665,13 @@ pub enum ActivePhase {
         /// without it).
         #[serde(default)]
         charged_s: Option<f64>,
+        /// Streamed tokens generated so far in the active in-flight turn (`None` between turns
+        /// or from an older daemon).
+        #[serde(default)]
+        in_flight_tokens: Option<u64>,
+        /// Elapsed wall seconds of the active in-flight turn (`None` between turns).
+        #[serde(default)]
+        in_flight_secs: Option<f64>,
     },
     Evaluating {
         run_id: String,

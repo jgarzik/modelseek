@@ -3684,6 +3684,54 @@ fn is_upstream_failure(
         || (!upstream_healthy && proxy_sum.total_requests == 0)
 }
 
+/// Build the `ActivePhase::RunningSandbox` snapshot from the run's clock, last completed
+/// turn, and any currently streaming in-flight turn from the proxy.
+#[allow(clippy::too_many_arguments)]
+fn build_running_phase(
+    run_id: &str,
+    config_id: &str,
+    model_id: &str,
+    device: HardwareTarget,
+    task_id: &str,
+    repeat_idx: u32,
+    timeout_s: u64,
+    elapsed_s: f64,
+    charged_s: f64,
+    last_completed_next_turn: u32,
+    last_completed_decode_tok_s: Option<f64>,
+    in_flight: Option<crate::proxy::InFlightSnapshot>,
+) -> ActivePhase {
+    let turn_idx = in_flight
+        .map(|f| f.turn_idx.max(last_completed_next_turn))
+        .unwrap_or(last_completed_next_turn);
+    let live_decode_tok_s = in_flight
+        .and_then(|f| f.live_decode_tok_s)
+        .or(last_completed_decode_tok_s);
+    ActivePhase::RunningSandbox {
+        run_id: run_id.to_string(),
+        config_id: config_id.to_string(),
+        model_id: model_id.to_string(),
+        device,
+        task_id: task_id.to_string(),
+        repeat_idx,
+        turn_idx,
+        live_decode_tok_s,
+        elapsed_s,
+        timeout_s,
+        charged_s: Some(charged_s),
+        in_flight_tokens: in_flight.map(|f| f.streamed_tokens),
+        in_flight_secs: in_flight.map(|f| f.elapsed_secs),
+    }
+}
+
+struct AbortOnDrop(tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 async fn execute_single_run(
     st: &Arc<DaemonState>,
     docker: &DockerCtl,
@@ -3833,6 +3881,11 @@ async fn execute_single_run(
     let clock =
         crate::budget::RunClock::new(st.cfg.llm_ref_prefill_tok_s, st.cfg.llm_ref_decode_tok_s);
     let clock_cb = clock.clone();
+    // Shared between `turn_cb` and the 2s live ticker so live snapshots never regress turn_idx
+    // or lose the last completed turn's decode tok/s between turns.
+    let last_turn_state: Arc<std::sync::Mutex<(u32, Option<f64>)>> =
+        Arc::new(std::sync::Mutex::new((0, None)));
+    let last_turn_cb = last_turn_state.clone();
     let turn_cb = Arc::new(move |tn: crate::proxy::TurnNotification| {
         let msg = format!(
             "[proxy] turn={} status={} ttft={:.0}ms pre={:.1}t/s dec={:.1}t/s in={} out={} tools={} malformed={}{}{}{}",
@@ -3862,19 +3915,30 @@ async fn execute_single_run(
             },
         );
         lw_cb.append(LogStream::Proxy, msg);
-        st_cb.update_live_phase(ActivePhase::RunningSandbox {
-            run_id: rid_cb.clone(),
-            config_id: cid_cb.clone(),
-            model_id: mid_cb.clone(),
-            device: dev_cb,
-            task_id: tid_cb.clone(),
+        let next_turn = tn.seq_idx + 1;
+        let (eff_turn, eff_tps) = if let Ok(mut g) = last_turn_cb.lock() {
+            g.0 = g.0.max(next_turn);
+            if tn.decode_tok_s.is_some() {
+                g.1 = tn.decode_tok_s;
+            }
+            *g
+        } else {
+            (next_turn, tn.decode_tok_s)
+        };
+        st_cb.update_live_phase(build_running_phase(
+            &rid_cb,
+            &cid_cb,
+            &mid_cb,
+            dev_cb,
+            &tid_cb,
             repeat_idx,
-            turn_idx: tn.seq_idx + 1,
-            live_decode_tok_s: tn.decode_tok_s,
-            elapsed_s: wall_t0.elapsed().as_secs_f64(),
-            timeout_s: timeout_cb,
-            charged_s: Some(clock_cb.charged_secs()),
-        });
+            timeout_cb,
+            wall_t0.elapsed().as_secs_f64(),
+            clock_cb.charged_secs(),
+            eff_turn,
+            eff_tps,
+            None,
+        ));
         st_cb.emit_event(DaemonEvent::TurnCompleted {
             ts_ms: Utc::now().timestamp_millis(),
             run_id: rid_cb.clone(),
@@ -3908,19 +3972,58 @@ async fn execute_single_run(
     )
     .await?;
 
-    st.set_phase(ActivePhase::RunningSandbox {
-        run_id: run_id.clone(),
-        config_id: cfg_rec.id.clone(),
-        model_id: cfg_rec.model_id.clone(),
-        device: cfg_rec.device,
-        task_id: task_rec.id.clone(),
+    st.set_phase(build_running_phase(
+        &run_id,
+        &cfg_rec.id,
+        &cfg_rec.model_id,
+        cfg_rec.device,
+        &task_rec.id,
         repeat_idx,
-        turn_idx: 0,
-        live_decode_tok_s: None,
-        elapsed_s: 0.0,
-        timeout_s: task_rec.timeout_secs,
-        charged_s: Some(0.0),
-    });
+        task_rec.timeout_secs,
+        0.0,
+        0.0,
+        0,
+        None,
+        None,
+    ));
+
+    // Keep ActivePhase::RunningSandbox fresh every 2s so `msc status` shows live elapsed,
+    // charged time, and streaming token progress during multi-minute reasoning turns.
+    let live_ticker = {
+        let st_t = st.clone();
+        let clock_t = clock.clone();
+        let proxy_live = proxy.live_handle();
+        let last_turn_t = last_turn_state.clone();
+        let rid_t = run_id.clone();
+        let cid_t = cfg_rec.id.clone();
+        let mid_t = cfg_rec.model_id.clone();
+        let dev_t = cfg_rec.device;
+        let tid_t = task_rec.id.clone();
+        let timeout_t = task_rec.timeout_secs;
+        AbortOnDrop(tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(2));
+            interval.tick().await; // skip immediate tick; initial phase was just set
+            loop {
+                interval.tick().await;
+                let (next_turn, last_tps) = last_turn_t.lock().map(|g| *g).unwrap_or((0, None));
+                let in_flight = proxy_live.in_flight_snapshot();
+                st_t.update_live_phase(build_running_phase(
+                    &rid_t,
+                    &cid_t,
+                    &mid_t,
+                    dev_t,
+                    &tid_t,
+                    repeat_idx,
+                    timeout_t,
+                    wall_t0.elapsed().as_secs_f64(),
+                    clock_t.charged_secs(),
+                    next_turn,
+                    last_tps,
+                    in_flight,
+                ));
+            }
+        }))
+    };
 
     let sampler =
         TelemetrySamplerHandle::start(Some(docker.raw().clone()), Some(inf.container_id.clone()));
@@ -3946,6 +4049,8 @@ async fn execute_single_run(
         Some(log_writer.clone()),
     )
     .await;
+
+    drop(live_ticker);
 
     let proxy_sum = proxy.stop_and_summarize().await;
     if let Some(line) = proxy_sum.prompt_cache_line() {
@@ -6661,6 +6766,114 @@ mod tests {
         assert_eq!(next.repeat_idx, 0);
         // Stage-2 gate must not treat the config as having finished Stage 2.
         assert!(stage2_scores(&[cfg], &tasks, &runs).is_empty());
+    }
+
+    #[test]
+    fn build_running_phase_surfaces_live_in_flight_progress_and_falls_back_cleanly() {
+        // 1. Mid-stream on turn 2: prefers live streaming tok/s and surfaces streamed tokens.
+        let streaming = build_running_phase(
+            "run-1",
+            "cfg-1",
+            "model-1",
+            HardwareTarget::GpuNvidia,
+            "C03",
+            0,
+            1200,
+            2000.0,
+            610.0,
+            2,
+            Some(79.7),
+            Some(crate::proxy::InFlightSnapshot {
+                turn_idx: 2,
+                elapsed_secs: 1980.0,
+                streamed_tokens: 140_305,
+                live_decode_tok_s: Some(69.0),
+            }),
+        );
+        match streaming {
+            ActivePhase::RunningSandbox {
+                turn_idx,
+                live_decode_tok_s,
+                elapsed_s,
+                charged_s,
+                in_flight_tokens,
+                in_flight_secs,
+                ..
+            } => {
+                assert_eq!(turn_idx, 2);
+                assert_eq!(live_decode_tok_s, Some(69.0));
+                assert!((elapsed_s - 2000.0).abs() < 1e-6);
+                assert_eq!(charged_s, Some(610.0));
+                assert_eq!(in_flight_tokens, Some(140_305));
+                assert_eq!(in_flight_secs, Some(1980.0));
+            }
+            other => panic!("expected RunningSandbox, got {other:?}"),
+        }
+
+        // 2. Prefilling (0 tokens yet, live_decode_tok_s = None): falls back to last turn tok/s.
+        let prefilling = build_running_phase(
+            "run-1",
+            "cfg-1",
+            "model-1",
+            HardwareTarget::GpuNvidia,
+            "C03",
+            0,
+            1200,
+            20.0,
+            12.0,
+            2,
+            Some(79.7),
+            Some(crate::proxy::InFlightSnapshot {
+                turn_idx: 2,
+                elapsed_secs: 15.0,
+                streamed_tokens: 0,
+                live_decode_tok_s: None,
+            }),
+        );
+        match prefilling {
+            ActivePhase::RunningSandbox {
+                live_decode_tok_s,
+                in_flight_tokens,
+                in_flight_secs,
+                ..
+            } => {
+                assert_eq!(live_decode_tok_s, Some(79.7));
+                assert_eq!(in_flight_tokens, Some(0));
+                assert_eq!(in_flight_secs, Some(15.0));
+            }
+            other => panic!("expected RunningSandbox, got {other:?}"),
+        }
+
+        // 3. Between turns (in_flight = None): clears in_flight_* while advancing elapsed/charged.
+        let idle_turn = build_running_phase(
+            "run-1",
+            "cfg-1",
+            "model-1",
+            HardwareTarget::GpuNvidia,
+            "C03",
+            0,
+            1200,
+            35.0,
+            28.0,
+            3,
+            Some(72.0),
+            None,
+        );
+        match idle_turn {
+            ActivePhase::RunningSandbox {
+                turn_idx,
+                live_decode_tok_s,
+                in_flight_tokens,
+                in_flight_secs,
+                ..
+            } => {
+                assert_eq!(turn_idx, 3);
+                assert_eq!(live_decode_tok_s, Some(72.0));
+                assert_eq!(in_flight_tokens, None);
+                assert_eq!(in_flight_secs, None);
+            }
+            other => panic!("expected RunningSandbox, got {other:?}"),
+        }
     }
 
     #[test]
