@@ -276,6 +276,98 @@ struct ProxyAccumulator {
 
 type TurnCallback = Arc<dyn Fn(TurnNotification) + Send + Sync>;
 
+/// Live progress of an active in-flight LLM request, polled periodically so `msc status`
+/// stays fresh during multi-minute reasoning or generation turns.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct InFlightSnapshot {
+    pub turn_idx: u32,
+    pub elapsed_secs: f64,
+    pub streamed_tokens: u64,
+    pub live_decode_tok_s: Option<f64>,
+}
+
+struct InFlightCall {
+    seq_idx: u32,
+    started_at: Instant,
+    first_token_at: Option<Instant>,
+    streamed_tokens: u64,
+}
+
+type InFlightMap = Arc<Mutex<HashMap<u32, InFlightCall>>>;
+
+/// Lightweight cloneable handle to read live in-flight streaming progress while
+/// [`RunProxyHandle`] remains owned by the caller.
+#[derive(Clone)]
+pub struct ProxyLiveHandle {
+    in_flight: InFlightMap,
+}
+
+impl ProxyLiveHandle {
+    pub fn in_flight_snapshot(&self) -> Option<InFlightSnapshot> {
+        let g = self.in_flight.lock().ok()?;
+        let call = g.values().max_by(|a, b| {
+            a.streamed_tokens
+                .cmp(&b.streamed_tokens)
+                .then_with(|| b.started_at.cmp(&a.started_at))
+        })?;
+        let live_decode_tok_s = call.first_token_at.and_then(|t_ft| {
+            let gen_secs = t_ft.elapsed().as_secs_f64();
+            if call.streamed_tokens > 1 && gen_secs > 0.1 {
+                Some((call.streamed_tokens - 1) as f64 / gen_secs)
+            } else {
+                None
+            }
+        });
+        Some(InFlightSnapshot {
+            turn_idx: call.seq_idx,
+            elapsed_secs: call.started_at.elapsed().as_secs_f64(),
+            streamed_tokens: call.streamed_tokens,
+            live_decode_tok_s,
+        })
+    }
+}
+
+struct InFlightGuard {
+    map: InFlightMap,
+    seq_idx: u32,
+}
+
+impl InFlightGuard {
+    fn begin(map: InFlightMap, seq_idx: u32, started_at: Instant) -> Self {
+        if let Ok(mut g) = map.lock() {
+            g.insert(
+                seq_idx,
+                InFlightCall {
+                    seq_idx,
+                    started_at,
+                    first_token_at: None,
+                    streamed_tokens: 0,
+                },
+            );
+        }
+        Self { map, seq_idx }
+    }
+
+    fn update(&self, streamed_tokens: u64, first_token_at: Option<Instant>) {
+        if let Ok(mut g) = self.map.lock()
+            && let Some(call) = g.get_mut(&self.seq_idx)
+        {
+            call.streamed_tokens = streamed_tokens;
+            if call.first_token_at.is_none() {
+                call.first_token_at = first_token_at;
+            }
+        }
+    }
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut g) = self.map.lock() {
+            g.remove(&self.seq_idx);
+        }
+    }
+}
+
 struct ProxyState {
     run_id: String,
     upstream_base: String,
@@ -288,6 +380,7 @@ struct ProxyState {
     db: Option<Db>,
     seq_counter: AtomicU32,
     acc: Mutex<ProxyAccumulator>,
+    in_flight: InFlightMap,
     loop_aborted: AtomicBool,
     turn_limited: Arc<AtomicBool>,
     upstream_aborted: Arc<AtomicBool>,
@@ -378,6 +471,7 @@ impl RunProxyHandle {
             db,
             seq_counter: AtomicU32::new(0),
             acc: Mutex::new(ProxyAccumulator::default()),
+            in_flight: Arc::new(Mutex::new(HashMap::new())),
             loop_aborted: AtomicBool::new(false),
             turn_limited: turn_limited.clone(),
             upstream_aborted: upstream_aborted.clone(),
@@ -411,6 +505,12 @@ impl RunProxyHandle {
                 upstream_dead: upstream_aborted,
             },
         })
+    }
+
+    pub fn live_handle(&self) -> ProxyLiveHandle {
+        ProxyLiveHandle {
+            in_flight: self.state.in_flight.clone(),
+        }
     }
 
     #[cfg(test)]
@@ -831,6 +931,7 @@ async fn handle_chat_completion(
     // Charged on the run's normalized clock; a call that ends early (error, cancel) is charged
     // at real time when the guard drops.
     let llm_call = st.clock.as_ref().map(|c| c.begin(seq_idx));
+    let in_flight_guard = InFlightGuard::begin(st.in_flight.clone(), seq_idx, t_start);
 
     let url = format!("{}{}", st.upstream_base, path_and_q);
     let send_fut = st
@@ -890,6 +991,7 @@ async fn handle_chat_completion(
         tokio::spawn(async move {
             let mut parser = StreamParseState::default();
             let mut stream_err = false;
+            let mut last_reported_chunks = 0_u64;
             loop {
                 let next_item = tokio::select! {
                     biased;
@@ -902,6 +1004,10 @@ async fn handle_chat_completion(
                 match item {
                     Ok(chunk) => {
                         parser.feed_bytes(&chunk);
+                        if parser.chunk_count != last_reported_chunks {
+                            last_reported_chunks = parser.chunk_count;
+                            in_flight_guard.update(parser.chunk_count, parser.t_first_token);
+                        }
                         if tx.send(Ok(chunk)).await.is_err() {
                             break;
                         }
@@ -913,6 +1019,7 @@ async fn handle_chat_completion(
                     }
                 }
             }
+            drop(in_flight_guard);
             let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
             let ttft_ms = parser
                 .t_first_token
@@ -1006,6 +1113,7 @@ async fn handle_chat_completion(
 
     // Non-streaming JSON response
     let bytes = resp.bytes().await.unwrap_or_default();
+    drop(in_flight_guard);
     let total_ms = t_start.elapsed().as_secs_f64() * 1000.0;
     let mut prompt_tokens = None;
     let mut completion_tokens = None;
@@ -3663,5 +3771,128 @@ mod tests {
         assert_eq!(sum.total_requests, 5);
         assert_eq!(sum.upstream_errors, 4);
         assert!(!sum.upstream_aborted);
+    }
+
+    #[tokio::test]
+    async fn proxy_reports_live_in_flight_streaming_progress() {
+        let release = Arc::new(Notify::new());
+        let sent_chunks = Arc::new(Notify::new());
+        let rel_bg = release.clone();
+        let sent_bg = sent_chunks.clone();
+
+        let mock_app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |_body: Bytes| {
+                let rel = rel_bg.clone();
+                let sent = sent_bg.clone();
+                async move {
+                    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+                    tokio::spawn(async move {
+                        for i in 0..5 {
+                            let line = format!(
+                                "data: {{\"choices\":[{{\"delta\":{{\"reasoning_content\":\"tok{i} \"}}}}]}}\n\n"
+                            );
+                            let _ = tx.send(Ok(Bytes::from(line))).await;
+                        }
+                        sent.notify_one();
+                        rel.notified().await;
+                        let done = "data: {\"choices\":[{\"delta\":{},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+                        let _ = tx.send(Ok(Bytes::from(done))).await;
+                    });
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        HeaderName::from_static("content-type"),
+                        HeaderValue::from_static("text/event-stream"),
+                    );
+                    (
+                        StatusCode::OK,
+                        headers,
+                        Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(rx)),
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock = dir.path().join("proxy-live.sock");
+        let proxy = RunProxyHandle::start(
+            "run-live".into(),
+            sock.clone(),
+            format!("http://{addr}"),
+            dir.path().join("trace-live.jsonl"),
+            RunSettings::default(),
+            LoopLimits::default(),
+            None,
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let live = proxy.live_handle();
+        assert!(live.in_flight_snapshot().is_none());
+
+        let payload = serde_json::json!({
+            "model": "test",
+            "stream": true,
+            "messages": [{"role":"user","content":"think"}]
+        });
+        let client_task = tokio::spawn(async move {
+            let stream = UnixStream::connect(&sock).await.unwrap();
+            let io = TokioIo::new(stream);
+            let (mut sender, conn) = http1::handshake(io).await.unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = hyper::Request::builder()
+                .method("POST")
+                .uri("/v1/chat/completions")
+                .header("host", "localhost")
+                .header("content-type", "application/json")
+                .body(Full::new(Bytes::from(
+                    serde_json::to_vec(&payload).unwrap(),
+                )))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let _ = resp.into_body().collect().await.unwrap();
+        });
+
+        sent_chunks.notified().await;
+        // Poll briefly until the proxy has parsed all 5 chunks from the upstream SSE stream.
+        let mut snap = None;
+        for _ in 0..40 {
+            if let Some(s) = live.in_flight_snapshot()
+                && s.streamed_tokens >= 5
+            {
+                snap = Some(s);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        let snap = snap.expect("expected live in-flight snapshot while SSE stream is open");
+        assert_eq!(snap.turn_idx, 0);
+        assert_eq!(snap.streamed_tokens, 5);
+        assert!(snap.elapsed_secs > 0.0);
+
+        release.notify_one();
+        client_task.await.unwrap();
+        // Once the turn finishes, the in-flight entry must be cleared automatically.
+        for _ in 0..40 {
+            if live.in_flight_snapshot().is_none() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert!(
+            live.in_flight_snapshot().is_none(),
+            "in_flight_snapshot must clear after turn completes"
+        );
+        let _ = proxy.stop_and_summarize().await;
     }
 }
