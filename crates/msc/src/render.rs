@@ -149,11 +149,25 @@ pub fn format_phase(phase: &ActivePhase) -> String {
             elapsed_s,
             timeout_s,
             charged_s,
+            in_flight_tokens,
+            in_flight_secs,
             ..
         } => {
             let tps = live_decode_tok_s
                 .map(|v| format!("{v:.1} tok/s"))
                 .unwrap_or_else(|| "-".into());
+            let in_flight = match (in_flight_tokens, in_flight_secs) {
+                (Some(toks), _) if *toks > 0 => {
+                    let tok_label = if *toks >= 1_000 {
+                        format!("{:.1}K", *toks as f64 / 1_000.0)
+                    } else {
+                        format!("{toks}")
+                    };
+                    format!(" (streaming {tok_label} tok)")
+                }
+                (Some(0), Some(secs)) if *secs >= 5.0 => format!(" (prefilling {secs:.0}s)"),
+                _ => String::new(),
+            };
             // Time against the limit is charged time; real time too when they differ.
             let clock = match charged_s {
                 Some(c) if elapsed_s - c >= 10.0 => {
@@ -163,7 +177,7 @@ pub fn format_phase(phase: &ActivePhase) -> String {
                 None => format!("[{elapsed_s:.0}s/{timeout_s}s]"),
             };
             format!(
-                "running {task_id} ({model_id} @ {device}) run={run_id} turn={turn_idx} {tps} {clock}"
+                "running {task_id} ({model_id} @ {device}) run={run_id} turn={turn_idx}{in_flight} {tps} {clock}"
             )
         }
         ActivePhase::Evaluating {
@@ -1068,6 +1082,8 @@ mod tests {
             elapsed_s: 300.0,
             timeout_s: 1200,
             charged_s: Some(120.0),
+            in_flight_tokens: None,
+            in_flight_secs: None,
         };
         assert!(
             format_phase(&phase).ends_with("[120s/1200s, 300s real]"),
@@ -1084,6 +1100,68 @@ mod tests {
             *charged_s = None;
         }
         assert!(format_phase(&phase).ends_with("[300s/1200s]"));
+    }
+
+    #[test]
+    fn running_phase_surfaces_in_flight_streaming_and_prefill_progress() {
+        let mut phase = ActivePhase::RunningSandbox {
+            run_id: "r1".into(),
+            config_id: "c1".into(),
+            model_id: "m1".into(),
+            device: HardwareTarget::GpuNvidia,
+            task_id: "C03".into(),
+            repeat_idx: 0,
+            turn_idx: 2,
+            live_decode_tok_s: Some(69.0),
+            elapsed_s: 2000.0,
+            timeout_s: 1200,
+            charged_s: Some(610.0),
+            in_flight_tokens: Some(140_305),
+            in_flight_secs: Some(1980.0),
+        };
+        let rendered = format_phase(&phase);
+        assert!(
+            rendered.contains("turn=2 (streaming 140.3K tok) 69.0 tok/s [610s/1200s, 2000s real]"),
+            "{rendered}"
+        );
+
+        // Long prefill before first token arrives:
+        if let ActivePhase::RunningSandbox {
+            in_flight_tokens,
+            in_flight_secs,
+            ..
+        } = &mut phase
+        {
+            *in_flight_tokens = Some(0);
+            *in_flight_secs = Some(14.2);
+        }
+        let prefilling = format_phase(&phase);
+        assert!(
+            prefilling.contains("turn=2 (prefilling 14s)"),
+            "{prefilling}"
+        );
+
+        // Backwards compatibility: older daemon JSON without in_flight_* fields deserializes cleanly.
+        let legacy_json = serde_json::json!({
+            "phase": "running_sandbox",
+            "run_id": "r1",
+            "config_id": "c1",
+            "model_id": "m1",
+            "device": "gpu:nvidia",
+            "task_id": "C03",
+            "repeat_idx": 0,
+            "turn_idx": 2,
+            "live_decode_tok_s": 70.0,
+            "elapsed_s": 12.0,
+            "timeout_s": 1200,
+            "charged_s": 10.0
+        });
+        let decoded: ActivePhase = serde_json::from_value(legacy_json).unwrap();
+        let legacy_rendered = format_phase(&decoded);
+        assert!(
+            legacy_rendered.contains("turn=2 70.0 tok/s [10s/1200s]"),
+            "{legacy_rendered}"
+        );
     }
 
     #[test]
@@ -1157,6 +1235,8 @@ mod tests {
                 elapsed_s: 0.0,
                 timeout_s: 300,
                 charged_s: None,
+                in_flight_tokens: None,
+                in_flight_secs: None,
             },
         };
         let sand2 = DaemonEvent::PhaseChanged {
@@ -1173,6 +1253,8 @@ mod tests {
                 elapsed_s: 1.0,
                 timeout_s: 300,
                 charged_s: None,
+                in_flight_tokens: None,
+                in_flight_secs: None,
             },
         };
         assert!(wf.format_event(&sand1).is_some());

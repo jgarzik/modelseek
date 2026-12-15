@@ -3874,6 +3874,8 @@ async fn execute_single_run(
             elapsed_s: wall_t0.elapsed().as_secs_f64(),
             timeout_s: timeout_cb,
             charged_s: Some(clock_cb.charged_secs()),
+            in_flight_tokens: None,
+            in_flight_secs: None,
         });
         st_cb.emit_event(DaemonEvent::TurnCompleted {
             ts_ms: Utc::now().timestamp_millis(),
@@ -3920,6 +3922,8 @@ async fn execute_single_run(
         elapsed_s: 0.0,
         timeout_s: task_rec.timeout_secs,
         charged_s: Some(0.0),
+        in_flight_tokens: None,
+        in_flight_secs: None,
     });
 
     let sampler =

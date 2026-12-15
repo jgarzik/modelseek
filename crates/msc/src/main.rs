@@ -1916,6 +1916,8 @@ mod tests {
             elapsed_s: 720.0,
             timeout_s: 1200,
             charged_s: None,
+            in_flight_tokens: None,
+            in_flight_secs: None,
         });
         assert_eq!(
             describe_activity(&st).as_deref(),
